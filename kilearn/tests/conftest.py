@@ -17,6 +17,9 @@ from kilearn import w2
 
 # Tiny models: many threads only contend. One thread is also fully deterministic across runs.
 torch.set_num_threads(1)
+# The processes a test starts (ranks, writers, commands) run on one thread as well. On Linux the number of threads
+# decides how a sum is shared out, so a process on more threads than this one rounds apart from it.
+os.environ["OMP_NUM_THREADS"] = os.environ["MKL_NUM_THREADS"] = "1"
 
 from kilearn.testing import tiny_config
 
