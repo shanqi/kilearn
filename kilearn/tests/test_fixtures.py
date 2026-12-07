@@ -13,7 +13,8 @@ import pytest
 pytestmark = pytest.mark.t0
 
 TESTS = Path(__file__).resolve().parent / "fixtures"
-RUNTIME = {"accelerator/mps_tiny_fp32.json", "gemma-4-12b/release_config.json", "qwen3.5-0.8b-base/release_config.json"}
+RUNTIME = {"accelerator/mps_tiny_fp32.json", "gemma-4-12b/release_config.json", "qwen3.5-0.8b-base/release_config.json",
+           "qwen4-35b-a3b/release_config.json"}
 
 
 def _tree(root) -> dict[str, bytes]:
@@ -80,5 +81,5 @@ def test_no_fixture_is_kept_twice():
 def test_the_onboarding_gate_reads_its_release_configs_from_the_package():
     from kilearn.cli import onboard as cli
 
-    for name in ("gemma-4-12b", "qwen3.5-0.8b-base"):
+    for name in ("gemma-4-12b", "qwen3.5-0.8b-base", "qwen4-35b-a3b"):
         assert (cli.FIXTURES / name / "release_config.json").is_file()
