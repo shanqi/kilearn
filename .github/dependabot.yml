@@ -1,8 +1,0 @@
-# Only the pinned actions in .github/workflows/. The Python pins are deliberate (one patch set per upstream,
-# design §5) and change only with a re-gate, so they are not watched here.
-version: 2
-updates:
-  - package-ecosystem: github-actions
-    directory: /
-    schedule:
-      interval: monthly
