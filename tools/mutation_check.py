@@ -243,9 +243,15 @@ MUTATIONS = [
      "    mismatches = mf.diff_tensors(described(km.stored_state(model)), described(tensors), content=False)",
      "    mismatches = []"),
     ("a load onto a device leaves what the artifact does not store on the host (needs an accelerator to catch)",
-     "kilearn/checkpoint.py", "            owners[name].data = t.to(device)  # a tied weight is one parameter under two "
-     "names: both follow\n    model.to(device)",
-     "            owners[name].data = t.to(device)  # a tied weight is one parameter under two names: both follow\n"),
+     "kilearn/checkpoint.py", "    km.place(model, device, host=host)", "    pass"),
+    ("a load onto a device moves a host-resident table to the device (needs an accelerator to catch)",
+     "kilearn/checkpoint.py",
+     "            owners[name].data = t if any(name.startswith(h + \".\") for h in host) else t.to(device)",
+     "            owners[name].data = t.to(device)"),
+    ("placing a model moves a host-resident table with the rest", "kilearn/model.py",
+     '        if not any(name == h or name.startswith(h + ".") for h in held):', "        if True:"),
+    ("a module that is not a lookup table is admitted as host-resident", "kilearn/onboard.py",
+     "        if not isinstance(model.get_submodule(name), nn.Embedding):", "        if False:"),
     ("an adapter on a held base is saved in its masters' dtype", "kilearn/adapters.py",
      "    if kp.base_dtype(model) is not None:", "    if False:"),
     ("a held adapter save fingerprints trainable weights in the held dtype", "kilearn/adapters.py",
@@ -606,7 +612,7 @@ MUTATIONS = [
      '                   or e["gates"][g].get("passed") is not True]',
      '                   or not e["gates"][g].get("passed")]'),
     ("support baseline admits unmaterialized or mixed tensors", "kilearn/onboard.py",
-     '    if not devices or any(device.type == "meta" for device in devices):\n'
+     '    if not devices or any(device.type == "meta" for device in devices | held_on):\n'
      '        raise NotOnboarded("a baseline requires materialized model tensors on a single device")\n'
      '    if len(devices) != 1:\n'
      '        raise NotOnboarded(f"a baseline requires model tensors on a single device, got {sorted(map(str, devices))}")',

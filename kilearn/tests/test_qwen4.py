@@ -168,3 +168,76 @@ def test_training_all_non_expert_moves_only_the_adapter(tmp_path):
     assert all(torch.equal(before[n], after[n]) for n in before)  # the base, experts and table untouched
     moved = [n for n, p in ka.adapter_state(model).items() if n.endswith("lora_B.weight") and torch.count_nonzero(p)]
     assert moved
+
+
+# --- the n-gram table in host memory ------------------------------------------------------------------------------
+
+TABLE = "ple.ple_embedding.ngram_embedding"
+
+
+def _fresh(tmp_path, name):
+    folder = tmp_path / name
+    folder.mkdir()
+    return _model(folder)[0]
+
+
+def test_the_ngram_table_is_declared_to_stay_in_host_memory(tmp_path):
+    model = _fresh(tmp_path, "m")
+    held = onboard.host_resident(model)
+    assert held and all(n.endswith("." + TABLE) for n in held)
+    assert len(held) == len(model.config.ple_layer_ids)  # one table a per-layer-embedding layer
+
+
+def test_placing_the_model_moves_everything_but_the_table(tmp_path):
+    """`meta` stands in for an accelerator: every parameter and buffer moves there but the declared table's."""
+    model = _fresh(tmp_path, "m")
+    held = onboard.host_resident(model)
+    km.place(model, "meta", host=held)
+    on_host = {n for n, t in [*model.named_parameters(), *model.named_buffers()] if t.device.type == "cpu"}
+    assert on_host == {f"{h}.weight" for h in held}
+    negative = _fresh(tmp_path, "n")  # negative control: placed without the declaration, the table moves too
+    km.place(negative, "meta")
+    assert all(t.device.type == "meta" for t in (*negative.parameters(), *negative.buffers()))
+
+
+def test_a_declared_table_that_is_not_a_lookup_is_refused(tmp_path, monkeypatch):
+    model = _fresh(tmp_path, "m")
+    monkeypatch.setitem(onboard.HOST_RESIDENT, QWEN4, {"ple.key_proj": "a linear, not a table"})
+    with pytest.raises(onboard.NotOnboarded, match="not a lookup table"):
+        onboard.host_resident(model)
+
+
+@pytest.mark.parametrize("device", ["cuda", "mps"])
+def test_a_load_onto_a_device_keeps_the_table_on_the_host(tmp_path, device):
+    from kilearn import checkpoint as ck
+
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA hardware unavailable")
+    if device == "mps" and not torch.backends.mps.is_available():
+        pytest.skip("MPS hardware unavailable")
+    model = _fresh(tmp_path, "m")
+    ck.save(model, tmp_path / "artifact", precision="fp32")
+    loaded, _ = ck.load(tmp_path / "artifact", device=device)
+    assert {t.device.type for t in loaded.parameters()} == {"cpu", device}
+    on_host = {n for n, t in [*loaded.named_parameters(), *loaded.named_buffers()] if t.device.type == "cpu"}
+    assert on_host == {f"{h}.weight" for h in onboard.host_resident(loaded)}
+    table = next(n for n in on_host)
+    assert torch.equal(dict(loaded.named_parameters())[table], dict(model.named_parameters())[table])
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS hardware unavailable")
+def test_with_the_table_on_the_host_the_model_computes_as_on_one_device(tmp_path, monkeypatch):
+    """And the baseline admits it (onboard.require), where a model on two devices is otherwise refused."""
+    model = _fresh(tmp_path, "m")
+    ids = torch.randint(0, model.config.vocab_size, (2, 16), generator=torch.Generator().manual_seed(0))
+    with torch.no_grad():
+        want = model(input_ids=ids).logits
+    km.place(model, "mps", host=onboard.host_resident(model))
+    assert dict(model.named_parameters())[f"{onboard.host_resident(model)[0]}.weight"].device.type == "cpu"
+    with torch.no_grad():
+        got = model(input_ids=ids.to("mps")).logits.cpu()
+    assert torch.allclose(got, want, rtol=1e-4, atol=1e-5), float((got - want).abs().max())
+    assert onboard.require(model, "fp32")["architecture"] == QWEN4
+    monkeypatch.setitem(onboard.HOST_RESIDENT, QWEN4, {})  # negative control: undeclared, two devices are refused
+    with pytest.raises(onboard.NotOnboarded, match="single device"):
+        onboard.require(model, "fp32")

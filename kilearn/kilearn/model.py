@@ -8,7 +8,7 @@ from __future__ import annotations
 import functools
 import sys
 from dataclasses import dataclass
-from typing import Mapping
+from typing import Mapping, Sequence
 
 import torch
 from torch import nn
@@ -18,7 +18,7 @@ from transformers.initialization import no_init_weights
 
 from kilearn import manifest as mf
 
-__all__ = ["Recompute", "StrictLoadError", "architecture", "build", "config_sha256", "load_state_strict",
+__all__ = ["Recompute", "StrictLoadError", "architecture", "build", "config_sha256", "load_state_strict", "place",
            "recompute_layers", "recomputed", "stored_state"]
 
 
@@ -172,6 +172,20 @@ def architecture(model: nn.Module) -> str:
     keyed by. torch's fully_shard regroups a module under a subclass it names FSDP<Class> (kilearn/mesh.py); the
     architecture is the class underneath, and a sharded model is the model it was."""
     return next(c for c in type(model).__mro__ if not issubclass(c, FSDPModule)).__name__
+
+
+def place(model: nn.Module, device: str | torch.device, *, host: Sequence[str] = ()) -> None:
+    """`model.to(device)`, except that the modules named in `host` (full module names) keep their tensors in host
+    memory. Such a module computes on its own tensors' device, as a lookup table does whose caller moves the ids to it
+    and the rows back (onboard.HOST_RESIDENT declares them, onboard.host_resident finds them in a model)."""
+    device = torch.device(device)
+    if not host:
+        model.to(device)
+        return
+    held = tuple(host)
+    for name, module in model.named_modules():
+        if not any(name == h or name.startswith(h + ".") for h in held):
+            module._apply(lambda t: t.to(device), recurse=False)
 
 
 def stored_state(model: nn.Module) -> dict[str, torch.Tensor]:

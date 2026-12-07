@@ -175,6 +175,7 @@ module kilearn.model
   build: def kilearn.model.build(config: 'PretrainedConfig | Mapping', *, dtype: 'torch.dtype' = torch.float32, seed: 'int' = 0, init: 'bool' = True) -> 'nn.Module'
   config_sha256: def kilearn.model.config_sha256(config: 'PretrainedConfig | Mapping') -> 'str'
   load_state_strict: def kilearn.model.load_state_strict(model: 'nn.Module', tensors: 'Mapping[str, torch.Tensor]') -> 'None'
+  place: def kilearn.model.place(model: 'nn.Module', device: 'str | torch.device', *, host: 'Sequence[str]' = ()) -> 'None'
   recompute_layers: def kilearn.model.recompute_layers(model: 'nn.Module', every: 'int | None' = None, *, keep_every: 'int | None' = None) -> 'int'
   recomputed: def kilearn.model.recomputed(model: 'nn.Module') -> 'tuple[int, ...]'
   stored_state: def kilearn.model.stored_state(model: 'nn.Module') -> 'dict[str, torch.Tensor]'
@@ -182,6 +183,7 @@ module kilearn.model
 module kilearn.onboard
   DECLARATIONS: dict
   Declaration: class kilearn.onboard.Declaration(object)(ignored: 'Mapping[str, str]' = <factory>, mirrors: 'Mapping[str, str]' = <factory>, fixed: 'Mapping[str, Any]' = <factory>, drop: 'Mapping[str, str]' = <factory>, rename: 'Mapping[str, str]' = <factory>, fp32_modules: 'Mapping[str, str]' = <factory>) -> None
+  HOST_RESIDENT: dict
   LOWERED_IN_ISLANDS: dict
   METADATA: dict
   NO_GRADIENT: dict
@@ -196,6 +198,7 @@ module kilearn.onboard
   extend: def kilearn.onboard.extend(name: 'str', *, by: 'str', ignored: 'Mapping[str, str] | None' = None, fixed: 'Mapping[str, Any] | None' = None) -> 'None'
   fp32_modules: def kilearn.onboard.fp32_modules(model: 'nn.Module', precision: 'str' = 'fp32') -> 'tuple[str, ...]'
   gate: def kilearn.onboard.gate(checkpoint: 'str | Path', precision: 'str', *, source: 'str', records: 'Path | None' = None, write: 'bool' = True) -> 'dict'
+  host_resident: def kilearn.onboard.host_resident(model: 'nn.Module') -> 'tuple[str, ...]'
   install: def kilearn.onboard.install(model: 'nn.Module', precision: 'str', *, seed: 'int' = 0, offsets: 'str' = 'zero') -> 'tuple[str, ...]'
   lowered: def kilearn.onboard.lowered(model: 'nn.Module', precision: 'str' = 'fp32') -> 'dict[str, tuple[str, ...]]'
   measured_on: def kilearn.onboard.measured_on() -> 'dict'

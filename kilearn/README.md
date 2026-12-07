@@ -191,7 +191,9 @@ this repository, and CONTRIBUTING lists what each covers. Runnable examples are 
   `qwen4_exp` (the release names its type `qwen4_moe`): G0 needed three more declarations, G1 loads a checkpoint
   after transformers' own merges (each layer's experts stacked, the n-gram table joined from its shards), and the
   sparse-attention selector, which picks tokens by a top-k and so receives no gradient, is declared as such
-  (`onboard.NO_GRADIENT`) rather than failing G8.
+  (`onboard.NO_GRADIENT`) rather than failing G8. Its n-gram table (20.5B weights, read a few rows a token) is
+  declared host-resident (`onboard.HOST_RESIDENT`): placed on an accelerator (`model.place`, a checkpoint load onto a
+  device, kilearn-run's backends), the model leaves the table in host memory and the rest goes to the card.
 - Precision. bf16 keeps fp32 master weights; stored in bf16, updates below bf16 precision are lost, which a test
   shows. Under bf16 autocast, Qwen3.5's linear-attention recurrence reports float32 but computes in bf16 (state off
   by 4e-3 in 128 tokens); declared fp32 islands make it match fp32 exactly.

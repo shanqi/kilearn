@@ -30,10 +30,11 @@ from kilearn import params as kp
 from kilearn import signals as ks
 from kilearn import w2
 
-__all__ = ["DECLARATIONS", "Declaration", "LOWERED_IN_ISLANDS", "METADATA", "NO_GRADIENT", "NotOnboarded", "RECORDS",
-           "RELEASES", "Release", "TABLES", "W2_LINEARS", "certifies_packing", "contract_entry", "extend",
-           "fp32_modules", "gate", "install", "lowered", "measured_on", "no_gradient", "read_hf", "record_dirs",
-           "register", "registered", "reproduces", "require", "resolve", "transform", "w2_linears"]
+__all__ = ["DECLARATIONS", "Declaration", "HOST_RESIDENT", "LOWERED_IN_ISLANDS", "METADATA", "NO_GRADIENT",
+           "NotOnboarded", "RECORDS", "RELEASES", "Release", "TABLES", "W2_LINEARS", "certifies_packing",
+           "contract_entry", "extend", "fp32_modules", "gate", "host_resident", "install", "lowered", "measured_on",
+           "no_gradient", "read_hf", "record_dirs", "register", "registered", "reproduces", "require", "resolve",
+           "transform", "w2_linears"]
 
 
 RECORDS = Path(__file__).parent / "support"  # records are checked in and reviewed like code
@@ -342,6 +343,30 @@ def no_gradient(model: nn.Module) -> tuple[str, ...]:
 
 def _no_gradient_entry(architecture: str) -> dict | None:
     return json.loads(json.dumps(NO_GRADIENT[architecture])) if architecture in NO_GRADIENT else None
+
+
+# Lookup tables kept in host memory when a model is placed on an accelerator (model.place): per architecture, a module
+# path inside a decoder layer and why. Only a table qualifies: an nn.Embedding whose caller looks rows up on the
+# table's own device and moves them to the hidden states', so the rest of the model runs on the accelerator and a
+# step reads a few rows of the table, never the whole of it. Placement only: what is computed is unchanged.
+HOST_RESIDENT: dict[str, dict[str, str]] = {
+    "Qwen4ExpForCausalLM": {
+        "ple.ple_embedding.ngram_embedding": "the hashed n-gram table: 20.5B weights (41 GB in bf16), frozen, read a "
+                                             "few rows a token; Qwen4ExpTextNGramEmbedding looks the rows up on the "
+                                             "table's device and moves them to the input's",
+    },
+}
+
+
+def host_resident(model: nn.Module) -> tuple[str, ...]:
+    """The modules of `model` that HOST_RESIDENT keeps in host memory, by full name. Each must be an nn.Embedding."""
+    paths = HOST_RESIDENT.get(km.architecture(model), {})
+    found = tuple(n for n, _ in model.named_modules() if any(n == p or n.endswith("." + p) for p in paths))
+    for name in found:
+        if not isinstance(model.get_submodule(name), nn.Embedding):
+            raise NotOnboarded(f"{name} is declared host-resident and is a {type(model.get_submodule(name)).__name__}, "
+                               "not a lookup table: only an nn.Embedding computes on its own device")
+    return found
 
 
 def lowered(model: nn.Module, precision: str = "fp32") -> dict[str, tuple[str, ...]]:
@@ -957,13 +982,20 @@ def require(model: nn.Module, precision: str, records: Path | None = None) -> di
     """Require the CPU architecture/configuration/pins baseline, not proof of accelerator correctness.
 
     Materialized single-device accelerator models may use this baseline for experimental execution. Their exact
-    device/backend qualification must come from a separate measured accelerator gate.
+    device/backend qualification must come from a separate measured accelerator gate. A table the architecture keeps
+    in host memory (HOST_RESIDENT) is the one exception to a single device: it may be on the host or with the rest.
     """
-    devices = {t.device for t in (*model.parameters(), *model.buffers())}
-    if not devices or any(device.type == "meta" for device in devices):
+    held = host_resident(model)
+    named = [*model.named_parameters(), *model.named_buffers()]
+    devices = {t.device for n, t in named if not any(n.startswith(h + ".") for h in held)}
+    held_on = {t.device for n, t in named if any(n.startswith(h + ".") for h in held)}
+    if not devices or any(device.type == "meta" for device in devices | held_on):
         raise NotOnboarded("a baseline requires materialized model tensors on a single device")
     if len(devices) != 1:
         raise NotOnboarded(f"a baseline requires model tensors on a single device, got {sorted(map(str, devices))}")
+    if held_on - devices - {torch.device("cpu")}:
+        raise NotOnboarded(f"a host-resident table is on {sorted(map(str, held_on))}: in host memory or with the "
+                           f"rest of the model ({sorted(map(str, devices))}) only")
     architecture = km.architecture(model)
     places = [record_path(architecture, precision, directory) for directory in record_dirs(records)]
     path = next((place for place in places if place.exists()), None)

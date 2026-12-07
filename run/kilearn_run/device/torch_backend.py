@@ -166,7 +166,7 @@ class TorchBackend:
             raise ValueError(f"{error}; the recipe declares base_dtype {base_dtype!r}: import the release in the "
                              "declared dtype, nothing is cast here") from None
         t0 = time.perf_counter()
-        model.to(self.device)
+        km.place(model, self.device, host=onboard.host_resident(model))  # a declared table stays in host memory
         self.synchronize()
         seconds["to_device"] = time.perf_counter() - t0
         if self.device.type == "mps" and self.device_options.mps_fp32_rotary:

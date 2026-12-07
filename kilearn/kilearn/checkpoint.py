@@ -291,7 +291,8 @@ def _build_dtype(config: Mapping) -> torch.dtype:
 def _place_strict(model: nn.Module, tensors: Mapping[str, torch.Tensor], device: torch.device) -> None:
     """The strict load, onto `device`: names, shapes and dtypes must match exactly, never partial, never cast. Each
     tensor goes to the device and its parameter or buffer takes it as its data, so the built model's host memory is
-    never written; what an artifact does not store (non-persistent buffers) follows with the module."""
+    never written; what an artifact does not store (non-persistent buffers) follows with the module. A table the
+    architecture keeps in host memory (onboard.HOST_RESIDENT) keeps its tensors there."""
     def described(state: Mapping[str, torch.Tensor]) -> dict[str, dict]:
         return {n: {"dtype": str(t.dtype).removeprefix("torch."), "shape": list(t.shape)} for n, t in state.items()}
 
@@ -299,10 +300,11 @@ def _place_strict(model: nn.Module, tensors: Mapping[str, torch.Tensor], device:
     if mismatches:
         raise km.StrictLoadError(mismatches)
     owners = {**dict(model.named_buffers()), **dict(model.named_parameters())}
+    host = onboard.host_resident(model)
     with torch.no_grad():
-        for name, t in tensors.items():
-            owners[name].data = t.to(device)  # a tied weight is one parameter under two names: both follow
-    model.to(device)
+        for name, t in tensors.items():  # a tied weight is one parameter under two names: both follow
+            owners[name].data = t if any(name.startswith(h + ".") for h in host) else t.to(device)
+    km.place(model, device, host=host)
 
 
 def load(artifact_dir: str | Path, *, stored_dtypes: bool = False,
