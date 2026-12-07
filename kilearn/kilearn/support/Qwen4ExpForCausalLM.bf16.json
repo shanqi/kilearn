@@ -163,6 +163,9 @@
    }
   }
  },
+ "host_resident": {
+  "ple.ple_embedding.ngram_embedding": "the hashed n-gram table: 20.5B weights (41 GB in bf16), frozen, read a few rows a token; Qwen4ExpTextNGramEmbedding looks the rows up on the table's device and moves them to the input's"
+ },
  "no_gradient": {
   "self_attn.indexer": "the sparse-attention selector: it scores the earlier tokens and keeps the top indexer_budget of them by a top-k, which passes no gradient to its own weights; the attention trains on the tokens it keeps"
  },

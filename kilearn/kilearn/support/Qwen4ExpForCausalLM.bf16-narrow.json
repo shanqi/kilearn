@@ -163,6 +163,9 @@
    }
   }
  },
+ "host_resident": {
+  "ple.ple_embedding.ngram_embedding": "the hashed n-gram table: 20.5B weights (41 GB in bf16), frozen, read a few rows a token; Qwen4ExpTextNGramEmbedding looks the rows up on the table's device and moves them to the input's"
+ },
  "lowered": {
   "Qwen4ExpTextGatedDeltaNet": {
    "in_proj_qkv": "the q/k/v projection: a plain matmul ahead of the recurrence, as Qwen3.5's",

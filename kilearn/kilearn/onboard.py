@@ -348,7 +348,8 @@ def _no_gradient_entry(architecture: str) -> dict | None:
 # Lookup tables kept in host memory when a model is placed on an accelerator (model.place): per architecture, a module
 # path inside a decoder layer and why. Only a table qualifies: an nn.Embedding whose caller looks rows up on the
 # table's own device and moves them to the hidden states', so the rest of the model runs on the accelerator and a
-# step reads a few rows of the table, never the whole of it. Placement only: what is computed is unchanged.
+# step reads a few rows of the table, never the whole of it. Placement only: what is computed is unchanged. A record
+# of an architecture with an entry carries it (gate), and require refuses a change, as for NO_GRADIENT.
 HOST_RESIDENT: dict[str, dict[str, str]] = {
     "Qwen4ExpForCausalLM": {
         "ple.ple_embedding.ngram_embedding": "the hashed n-gram table: 20.5B weights (41 GB in bf16), frozen, read a "
@@ -356,6 +357,10 @@ HOST_RESIDENT: dict[str, dict[str, str]] = {
                                              "table's device and moves them to the input's",
     },
 }
+
+
+def _host_resident_entry(architecture: str) -> dict | None:
+    return json.loads(json.dumps(HOST_RESIDENT[architecture])) if architecture in HOST_RESIDENT else None
 
 
 def host_resident(model: nn.Module) -> tuple[str, ...]:
@@ -938,6 +943,7 @@ def gate(checkpoint: str | Path, precision: str, *, source: str, records: Path |
               and previous.get("contract") == contract_entry(precision)
               and previous.get("tables") == _tables_entry(architecture, precision)
               and previous.get("no_gradient") == _no_gradient_entry(architecture)
+              and previous.get("host_resident") == _host_resident_entry(architecture)
               and isinstance(previous.get("evidence"), dict)
               and all(isinstance(e, dict) and _cpu_scope(e.get("scope")) for e in previous["evidence"].values()))
     evidence = {src: e for src, e in previous["evidence"].items() if _release_holds(e)} if retain else {}
@@ -967,6 +973,7 @@ def gate(checkpoint: str | Path, precision: str, *, source: str, records: Path |
               **({"w2": _w2_entry(architecture)} if kp.contract(precision).w2 else {}),
               **({"tables": _tables_entry(architecture, precision)} if kp.contract(precision).tables else {}),
               **({"no_gradient": _no_gradient_entry(architecture)} if architecture in NO_GRADIENT else {}),
+              **({"host_resident": _host_resident_entry(architecture)} if architecture in HOST_RESIDENT else {}),
               **({"contract": contract_entry(precision)} if contract_entry(precision) is not None else {}),
               "required": list(REQUIRED), "evidence": evidence,
               "passed": all(e["passed"] is True and isinstance(e.get("gates"), dict)
@@ -1034,6 +1041,9 @@ def require(model: nn.Module, precision: str, records: Path | None = None) -> di
         raise NotOnboarded(f"{architecture} evidence {moved} was gated through a release wrapper a caller declared "
                            "(onboard.register or onboard.extend), and it is declared otherwise now, or not at all — "
                            "re-run the gate")
+    if record.get("host_resident") != _host_resident_entry(architecture):
+        raise NotOnboarded(f"{architecture}'s tables kept in host memory changed since its {precision!r} record was "
+                           "written — re-run the gate")
     if record.get("no_gradient") != _no_gradient_entry(architecture):
         raise NotOnboarded(f"{architecture}'s parameters that receive no gradient by design changed since its "
                            f"{precision!r} record was written — re-run the gate")

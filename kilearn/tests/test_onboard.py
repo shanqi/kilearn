@@ -272,6 +272,9 @@ def test_the_committed_record_is_what_the_gate_produces_now(tmp_path, arch, make
     assert onboard.reproduces(fresh["evidence"][source], committed["evidence"][source]) == []
     assert fresh["declaration"] == committed["declaration"]
     assert fresh.get("w2") == committed.get("w2") == (onboard.W2_LINEARS[arch] if kp.contract(precision).w2 else None)
+    # the per-architecture declarations a record carries, as the gate writes them now
+    assert fresh.get("no_gradient") == committed.get("no_gradient") == onboard.NO_GRADIENT.get(arch)
+    assert fresh.get("host_resident") == committed.get("host_resident") == onboard.HOST_RESIDENT.get(arch)
     assert set(fresh["evidence"][source]["measured_on"]) == {"system", "machine", "cpu", "threads"}
 
 

@@ -225,19 +225,49 @@ def test_a_load_onto_a_device_keeps_the_table_on_the_host(tmp_path, device):
     assert torch.equal(dict(loaded.named_parameters())[table], dict(model.named_parameters())[table])
 
 
-@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS hardware unavailable")
-def test_with_the_table_on_the_host_the_model_computes_as_on_one_device(tmp_path, monkeypatch):
-    """And the baseline admits it (onboard.require), where a model on two devices is otherwise refused."""
-    model = _fresh(tmp_path, "m")
-    ids = torch.randint(0, model.config.vocab_size, (2, 16), generator=torch.Generator().manual_seed(0))
-    with torch.no_grad():
-        want = model(input_ids=ids).logits
-    km.place(model, "mps", host=onboard.host_resident(model))
-    assert dict(model.named_parameters())[f"{onboard.host_resident(model)[0]}.weight"].device.type == "cpu"
-    with torch.no_grad():
-        got = model(input_ids=ids.to("mps")).logits.cpu()
-    assert torch.allclose(got, want, rtol=1e-4, atol=1e-5), float((got - want).abs().max())
-    assert onboard.require(model, "fp32")["architecture"] == QWEN4
+@pytest.mark.parametrize("device", ["cuda", "mps"])
+def test_with_the_table_on_the_host_logits_and_gradients_are_those_on_one_device(tmp_path, monkeypatch, device):
+    """The same checkpoint twice, every parameter trainable (the table's too): one on the CPU, one placed on the device
+    with its table left on the host. Logits and every gradient agree, the table's gradient computed on the host; the
+    baseline admits the placed model (onboard.require) and, without the declaration, refuses it."""
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA hardware unavailable")
+    if device == "mps" and not torch.backends.mps.is_available():
+        pytest.skip("MPS hardware unavailable")
+    one, split = _fresh(tmp_path, "one"), _fresh(tmp_path, "split")
+    held = onboard.host_resident(split)
+    km.place(split, device, host=held)
+    ids = torch.randint(0, one.config.vocab_size, (2, 16), generator=torch.Generator().manual_seed(0))
+
+    def run(model, ids):
+        model.requires_grad_(True)
+        model.zero_grad(set_to_none=True)
+        logits = model(input_ids=ids).logits
+        loss = torch.nn.functional.cross_entropy(logits[:, :-1].reshape(-1, logits.shape[-1]).float(),
+                                                 ids[:, 1:].reshape(-1))
+        loss.backward()
+        return logits.detach().cpu(), {n: p.grad.detach().cpu() for n, p in model.named_parameters()
+                                       if p.grad is not None}
+
+    logits_one, grads_one = run(one, ids)
+    logits_split, grads_split = run(split, ids.to(device))
+    assert torch.allclose(logits_split, logits_one, rtol=1e-4, atol=1e-5), float((logits_split - logits_one).abs().max())
+    assert grads_split.keys() == grads_one.keys() and {f"{h}.weight" for h in held} <= grads_split.keys()
+    assert all(dict(split.named_parameters())[f"{h}.weight"].grad.device.type == "cpu" for h in held)
+    far = {n: float((grads_split[n] - grads_one[n]).abs().max()) for n in grads_one
+           if not torch.allclose(grads_split[n], grads_one[n], rtol=1e-3, atol=1e-6)}
+    assert not far, far
+    split.requires_grad_(False)
+    assert onboard.require(split, "fp32")["architecture"] == QWEN4
     monkeypatch.setitem(onboard.HOST_RESIDENT, QWEN4, {})  # negative control: undeclared, two devices are refused
     with pytest.raises(onboard.NotOnboarded, match="single device"):
+        onboard.require(split, "fp32")
+
+
+def test_the_record_carries_the_host_table_and_require_refuses_a_change(tmp_path, monkeypatch):
+    model = _fresh(tmp_path, "m")
+    record = onboard.require(model, "fp32")
+    assert record["host_resident"] == onboard.HOST_RESIDENT[QWEN4]
+    monkeypatch.setitem(onboard.HOST_RESIDENT, QWEN4, {TABLE: "reworded"})
+    with pytest.raises(onboard.NotOnboarded, match="kept in host memory changed"):
         onboard.require(model, "fp32")
