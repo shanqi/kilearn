@@ -51,6 +51,24 @@ SHRINK = {
                                     "num_attention_heads": 2, "num_key_value_heads": 1, "linear_key_head_dim": 8,
                                     "linear_value_head_dim": 8, "linear_num_key_heads": 2,
                                     "linear_num_value_heads": 4},
+    "qwen4-35b-a3b": lambda t: {**t, "num_hidden_layers": 4, "layer_types": t["layer_types"][:4], "vocab_size": 256,
+                                "hidden_size": 64, "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 16,
+                                "linear_num_key_heads": 2, "linear_num_value_heads": 4, "linear_key_head_dim": 16,
+                                "linear_value_head_dim": 16, "num_experts": 8, "num_experts_per_tok": 2,
+                                "moe_intermediate_size": 32, "shared_expert_intermediate_size": 32, "hc_lowrank": 16,
+                                "indexer_n_heads": 2, "indexer_head_dim": 16, "indexer_budget": 8,
+                                "ngram_vocab_size_base": 1000, "make_ngram_vocab_size_divisible_by": 8,
+                                "split_ngram_parts": 4, "ple_embed_dim": 64, "ple_layer_ids": [1],
+                                "rope_parameters": {**t["rope_parameters"], "mrope_section": [1, 1, 0]}},
+}
+
+
+# Tensors a release holds trained that transformers initialises to zero, which a shrunk checkpoint fills with small
+# seeded values instead: left at zero, they would hide the gradient of what feeds them from G8's "every parameter
+# receives a gradient", which a real release's values give.
+FILL = {
+    "qwen4-35b-a3b": {"ple.conv1d.weight": "the per-layer embedding's short convolution, initialised to zero, which "
+                                           "leaves the norm ahead of it (ple.norm_conv) without a gradient"},
 }
 
 
@@ -71,6 +89,11 @@ def write_shrunk(name: str, out: Path) -> Path:
     _, _, config, _, _ = onboard.resolve(out)
     torch.manual_seed(0)
     model = AutoModelForCausalLM.from_config(config)
+    filled = torch.Generator().manual_seed(1)
+    with torch.no_grad():
+        for parameter_name, parameter in model.named_parameters():
+            if any(parameter_name.endswith("." + suffix) for suffix in FILL.get(name, {})):
+                parameter.copy_(0.02 * torch.randn(parameter.shape, generator=filled, dtype=parameter.dtype))
     model.save_pretrained(out)  # a text-only checkpoint, as HF writes one
     return out
 

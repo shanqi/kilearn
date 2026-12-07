@@ -187,7 +187,11 @@ this repository, and CONTRIBUTING lists what each covers. Runnable examples are 
   the class hardcodes (among them the fp32 linear-attention state). They are now declared and checked. G1 matches the
   release's 320 text tensors after a declared rename, and drops 168 (vision, MTP) by declaration. Gemma 4 12B needed
   no new declaration field: its class lacks the MoE and per-layer-input features its config carries (now declared
-  off), and G1 checks its global-attention shapes against the real header.
+  off), and G1 checks its global-attention shapes against the real header. Qwen4-35B-A3B is transformers'
+  `qwen4_exp` (the release names its type `qwen4_moe`): G0 needed three more declarations, G1 loads a checkpoint
+  after transformers' own merges (each layer's experts stacked, the n-gram table joined from its shards), and the
+  sparse-attention selector, which picks tokens by a top-k and so receives no gradient, is declared as such
+  (`onboard.NO_GRADIENT`) rather than failing G8.
 - Precision. bf16 keeps fp32 master weights; stored in bf16, updates below bf16 precision are lost, which a test
   shows. Under bf16 autocast, Qwen3.5's linear-attention recurrence reports float32 but computes in bf16 (state off
   by 4e-3 in 128 tokens); declared fp32 islands make it match fp32 exactly.
@@ -201,7 +205,8 @@ this repository, and CONTRIBUTING lists what each covers. Runnable examples are 
 - Packing several people in one row is checked per architecture (G7). On Gemma 4 a person's adapter gradient is
   bit-identical whatever the other person's text. On Qwen3.5 a mask cannot isolate segments, because the
   linear-attention recurrence runs across the boundary (7.3 nats on the 0.8B-Base weights), so `train()` refuses
-  packed rows there.
+  packed rows there, and on Qwen 4 for the same reason. Batches of whole rows up to a positions budget are not
+  packing in this sense and run on every architecture.
 - The adapter bank. K adapters train in one loop with no special case in it. Adapter A in a bank of 1, 8 or 32 is
   bit-for-bit A trained alone on the same batches; a slot absent from a step does not move; a diverging slot is
   quarantined while the others train on, unaffected; an exported slot attaches as an ordinary adapter. The negative

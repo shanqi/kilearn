@@ -12,6 +12,7 @@ import dataclasses
 import hashlib
 import json
 import platform
+import re
 import subprocess
 from dataclasses import asdict, dataclass, field
 from importlib.metadata import version
@@ -29,10 +30,10 @@ from kilearn import params as kp
 from kilearn import signals as ks
 from kilearn import w2
 
-__all__ = ["DECLARATIONS", "Declaration", "LOWERED_IN_ISLANDS", "METADATA", "NotOnboarded", "RECORDS", "RELEASES",
-           "Release", "TABLES", "W2_LINEARS", "certifies_packing", "contract_entry", "extend", "fp32_modules", "gate",
-           "install", "lowered", "measured_on", "read_hf", "record_dirs", "register", "registered", "reproduces",
-           "require", "resolve", "transform", "w2_linears"]
+__all__ = ["DECLARATIONS", "Declaration", "LOWERED_IN_ISLANDS", "METADATA", "NO_GRADIENT", "NotOnboarded", "RECORDS",
+           "RELEASES", "Release", "TABLES", "W2_LINEARS", "certifies_packing", "contract_entry", "extend",
+           "fp32_modules", "gate", "install", "lowered", "measured_on", "no_gradient", "read_hf", "record_dirs",
+           "register", "registered", "reproduces", "require", "resolve", "transform", "w2_linears"]
 
 
 RECORDS = Path(__file__).parent / "support"  # records are checked in and reviewed like code
@@ -130,6 +131,30 @@ DECLARATIONS: dict[str, Declaration] = {
         rename={"model.language_model.": "model."},
         drop={"model.embed_vision.": _VISION, "model.vision_embedder.": _VISION, "model.embed_audio.": _AUDIO},
     ),
+    # Measured against the release configuration of Qwen/Qwen4-35B-A3B (fixtures/qwen4-35b-a3b), transformers 5.17.
+    # The release names its type qwen4_moe (written by a transformers 5.8 pre-release); transformers 5.17 implements
+    # the architecture as qwen4_exp, so the fixture and an imported checkpoint carry 5.17's names for the type and
+    # the class, and every other key as released.
+    "Qwen4ExpForCausalLM": Declaration(
+        ignored={**METADATA,
+                 "mtp_num_hidden_layers": "the multi-token-prediction head is not trained (its tensors are dropped)",
+                 "mtp_use_dedicated_embeddings": "the multi-token-prediction head is not trained",
+                 "mtp": "the multi-token-prediction head's own settings: it is not trained",
+                 "split_ngram_parts": "how the release splits the n-gram embedding table into files; this class "
+                                      "holds the table as one tensor"},
+        # As for Qwen3.5: transformers 5 reads partial rotary from rope_parameters, and the top-level copy is dead.
+        # `type` is the older name of rope_type: transformers copies it into rope_type, which the class reads.
+        mirrors={"partial_rotary_factor": "rope_parameters.partial_rotary_factor",
+                 "rope_parameters.type": "rope_parameters.rope_type"},
+        fixed={"mamba_ssm_dtype": "float32",  # the linear-attention recurrence runs in fp32, as Qwen3.5's
+               "full_attention_interval": 4,  # only generates layer_types when absent; layer_types wins silently
+               "rope_parameters.mrope_interleaved": True},  # the interleaved M-RoPE layout is hardcoded
+        rename={"model.language_model.": "model."},
+        drop={"mtp.": "multi-token-prediction head: not trained, so speculative-decoding acceptance must be "
+                      "re-measured after training",
+              "model.visual.": "vision tower: text training only"},
+        fp32_modules={"Qwen4ExpTextGatedDeltaNet": "linear-attention recurrence: fp32 state (mamba_ssm_dtype)"},
+    ),
 }
 
 
@@ -148,6 +173,13 @@ RELEASES: dict[str, Release] = {
         trains="Qwen3_5ForCausalLM", text_config="text_config",
         ignored={**METADATA, "vision_config": _VISION, "image_token_id": _VISION, "video_token_id": _VISION,
                  "vision_start_token_id": _VISION, "vision_end_token_id": _VISION},
+        mirrors={"tie_word_embeddings": "tie_word_embeddings"}),
+    "Qwen4ExpForConditionalGeneration": Release(
+        trains="Qwen4ExpForCausalLM", text_config="text_config",
+        ignored={**METADATA, "vision_config": _VISION, "image_token_id": _VISION, "video_token_id": _VISION,
+                 "vision_start_token_id": _VISION, "vision_end_token_id": _VISION,
+                 "language_model_only": "whether the release holds the text model alone: text training reads "
+                                        "only the text model either way"},
         mirrors={"tie_word_embeddings": "tie_word_embeddings"}),
     "Gemma4UnifiedForConditionalGeneration": Release(
         trains="Gemma4UnifiedForCausalLM", text_config="text_config",
@@ -282,7 +314,34 @@ LOWERED_IN_ISLANDS: dict[str, dict[str, dict[str, str]]] = {
         "in_proj_z": "the output-gate projection: a plain matmul, as above (5.6% of the 27B)",
         "out_proj": "the output projection after the gated norm: a plain matmul, as above (5.6% of the 27B)",
     }},
+    "Qwen4ExpForCausalLM": {"Qwen4ExpTextGatedDeltaNet": {
+        "in_proj_qkv": "the q/k/v projection: a plain matmul ahead of the recurrence, as Qwen3.5's",
+        "in_proj_z": "the output-gate projection: a plain matmul, as above",
+        "out_proj": "the output projection after the gated norm: a plain matmul, as above",
+    }},
 }
+
+
+# Parameters that receive no gradient by design: per architecture, a module path inside a decoder layer and why. G8's
+# "every parameter receives a gradient" leaves them out and names them; a record of an architecture with an entry
+# carries it (gate, require). Kept apart from Declaration for the same reason as LOWERED_IN_ISLANDS.
+NO_GRADIENT: dict[str, dict[str, str]] = {
+    "Qwen4ExpForCausalLM": {
+        "self_attn.indexer": "the sparse-attention selector: it scores the earlier tokens and keeps the top "
+                             "indexer_budget of them by a top-k, which passes no gradient to its own weights; the "
+                             "attention trains on the tokens it keeps",
+    },
+}
+
+
+def no_gradient(model: nn.Module) -> tuple[str, ...]:
+    """The parameters of `model` that NO_GRADIENT declares receive no gradient by design."""
+    paths = NO_GRADIENT.get(km.architecture(model), {})
+    return tuple(n for n, _ in model.named_parameters() if any(f".{path}." in f".{n}" for path in paths))
+
+
+def _no_gradient_entry(architecture: str) -> dict | None:
+    return json.loads(json.dumps(NO_GRADIENT[architecture])) if architecture in NO_GRADIENT else None
 
 
 def lowered(model: nn.Module, precision: str = "fp32") -> dict[str, tuple[str, ...]]:
@@ -650,8 +709,10 @@ def read_hf(checkpoint: Path) -> dict[str, torch.Tensor]:
     return tensors
 
 
-def transform(tensors: Mapping[str, torch.Tensor], decl: Declaration) -> tuple[dict[str, torch.Tensor], list[str]]:
-    """Apply the declared renames, then the declared drops. Returns the tensors and the dropped names."""
+def transform(tensors: Mapping[str, torch.Tensor], decl: Declaration,
+              model_type: str | None = None) -> tuple[dict[str, torch.Tensor], list[str]]:
+    """Apply the declared renames, then the declared drops, then, given the text model's `model_type`, the merges
+    transformers' loader makes for it (`_merged`). Returns the tensors and the dropped names."""
     out, dropped = {}, []
     for name, t in tensors.items():
         for old, new in decl.rename.items():
@@ -662,12 +723,69 @@ def transform(tensors: Mapping[str, torch.Tensor], decl: Declaration) -> tuple[d
             dropped.append(name)
         else:
             out[name] = t
-    return out, sorted(dropped)
+    return (_merged(out, model_type) if model_type else out), sorted(dropped)
+
+
+def _merges(model_type: str) -> list[tuple[tuple[str, ...], str, tuple[tuple[str, int], ...]]]:
+    """transformers' merges for checkpoints of `model_type`: (source patterns, target, operations). transformers holds
+    some tensors in another form than it saves them: a model with experts stacks each layer's experts into one tensor
+    and saves one tensor per expert. Its loader converts by rules registered per model type
+    (conversion_mapping.get_checkpoint_conversion_mapping); kilearn's strict loads read a checkpoint as saved and merge
+    it by the same rules, so it loads into the tensors transformers would give it. Its renaming rules are not taken
+    here: a release's names are the declaration's (`rename`), stated and checked there."""
+    from transformers.conversion_mapping import WeightConverter, get_checkpoint_conversion_mapping
+
+    rules = []
+    for rule in get_checkpoint_conversion_mapping(model_type) or []:
+        if not isinstance(rule, WeightConverter):
+            continue
+        operations = tuple((type(op).__name__, op.dim) for op in rule.operations)
+        if any(name not in ("MergeModulelist", "Concatenate") for name, _ in operations) or len(rule.target_patterns) != 1:
+            raise NotOnboarded(f"{model_type}: transformers merges checkpoint tensors with {operations} into "
+                               f"{rule.target_patterns}, which kilearn does not apply")
+        rules.append((tuple(rule.source_patterns), rule.target_patterns[0], operations))
+    return rules
+
+
+def _merged(tensors: Mapping[str, torch.Tensor], model_type: str) -> dict[str, torch.Tensor]:
+    """`tensors` with transformers' merges for `model_type` applied (`_merges`): each source pattern's `*` is an index;
+    the tensors one prefix and pattern share are taken in index order, which must run 0, 1, ... with none missing.
+    MergeModulelist stacks each pattern's list; Concatenate joins, in the order of the patterns, what is there by then
+    (a list's tensors in index order), as transformers' operations of those names do."""
+    out = dict(tensors)
+    for sources, target, operations in _merges(model_type):
+        found: dict[str, dict[str, dict[int, str]]] = {}  # prefix -> source pattern -> index -> name
+        for pattern in sources:
+            regex = re.compile(r"^((?:.*\.)?)" + re.escape(pattern).replace(r"\*", r"(\d+)") + "$")
+            for name in out:
+                m = regex.match(name)
+                if m:
+                    found.setdefault(m.group(1), {}).setdefault(pattern, {})[int(m.group(2))] = name
+        for prefix, by_pattern in sorted(found.items()):
+            missing = [p for p in sources if p not in by_pattern]
+            if missing:
+                raise ValueError(f"{prefix}{target}: no tensors for {missing}")
+            lists = {}
+            for pattern in sources:
+                indices = sorted(by_pattern[pattern])
+                if indices != list(range(len(indices))):
+                    raise ValueError(f"{prefix}{pattern}: indices {indices} do not run 0, 1, ... with none missing")
+                lists[pattern] = [out.pop(by_pattern[pattern][i]) for i in indices]
+            values: dict[str, torch.Tensor | list[torch.Tensor]] = dict(lists)
+            for name, dim in operations:
+                if name == "MergeModulelist":
+                    values = {p: torch.stack(v, dim=dim) for p, v in values.items()}
+                else:  # Concatenate
+                    parts = [t for p in sources for t in (values[p] if isinstance(values[p], list) else [values[p]])]
+                    values = {sources[0]: torch.cat(parts, dim=dim)}
+            (result,) = values.values()
+            out[prefix + target] = result
+    return out
 
 
 def g1(checkpoint: Path, decl: Declaration, model: nn.Module) -> dict:
     """Checkpoint names after declared transforms == the module's parameters, with equal shapes. No skip, no drop."""
-    tensors, dropped = transform(read_hf(checkpoint), decl)
+    tensors, dropped = transform(read_hf(checkpoint), decl, model.config.model_type)
     names_and_shapes = lambda d: {n: {"shape": list(t.shape), "dtype": "-"} for n, t in d.items()}
     mismatches = mf.diff_tensors(names_and_shapes(km.stored_state(model)), names_and_shapes(tensors), content=False)
     if not mismatches:
@@ -696,7 +814,9 @@ def g8(model: nn.Module, reference: float | None = None, steps: int = 100, band:
         p.requires_grad_(True)
     model.zero_grad(set_to_none=True)
     loop.step_loss(model, [batch], [ks.CrossEntropy()], precision=precision)
-    no_grad = sorted(n for n, p in model.named_parameters() if p.grad is None or not torch.count_nonzero(p.grad))
+    declared = set(no_gradient(model))
+    no_grad = sorted(n for n, p in model.named_parameters()
+                     if n not in declared and (p.grad is None or not torch.count_nonzero(p.grad)))
     model.zero_grad(set_to_none=True)
 
     opt = torch.optim.AdamW(model.parameters(), lr=3e-3)
@@ -709,7 +829,8 @@ def g8(model: nn.Module, reference: float | None = None, steps: int = 100, band:
     learned = last < 0.5 * first
     in_band = reference is None or abs(last - reference) <= band * reference
     return {"passed": not no_grad and learned and in_band, "no_gradient": no_grad, "first_loss": round(first, 4),
-            "final_loss": round(last, 4), "reference": reference}
+            "final_loss": round(last, 4), "reference": reference,
+            **({"no_gradient_declared": len(declared)} if declared else {})}
 
 
 # --- G7: segment isolation (packing) --------------------------------------------------------------------------
@@ -791,6 +912,7 @@ def gate(checkpoint: str | Path, precision: str, *, source: str, records: Path |
               and previous.get("w2") == (_w2_entry(architecture) if kp.contract(precision).w2 else None)
               and previous.get("contract") == contract_entry(precision)
               and previous.get("tables") == _tables_entry(architecture, precision)
+              and previous.get("no_gradient") == _no_gradient_entry(architecture)
               and isinstance(previous.get("evidence"), dict)
               and all(isinstance(e, dict) and _cpu_scope(e.get("scope")) for e in previous["evidence"].values()))
     evidence = {src: e for src, e in previous["evidence"].items() if _release_holds(e)} if retain else {}
@@ -819,6 +941,7 @@ def gate(checkpoint: str | Path, precision: str, *, source: str, records: Path |
               **({"lowered": _lowered_entry(architecture)} if kp.contract(precision).narrow else {}),
               **({"w2": _w2_entry(architecture)} if kp.contract(precision).w2 else {}),
               **({"tables": _tables_entry(architecture, precision)} if kp.contract(precision).tables else {}),
+              **({"no_gradient": _no_gradient_entry(architecture)} if architecture in NO_GRADIENT else {}),
               **({"contract": contract_entry(precision)} if contract_entry(precision) is not None else {}),
               "required": list(REQUIRED), "evidence": evidence,
               "passed": all(e["passed"] is True and isinstance(e.get("gates"), dict)
@@ -879,6 +1002,9 @@ def require(model: nn.Module, precision: str, records: Path | None = None) -> di
         raise NotOnboarded(f"{architecture} evidence {moved} was gated through a release wrapper a caller declared "
                            "(onboard.register or onboard.extend), and it is declared otherwise now, or not at all — "
                            "re-run the gate")
+    if record.get("no_gradient") != _no_gradient_entry(architecture):
+        raise NotOnboarded(f"{architecture}'s parameters that receive no gradient by design changed since its "
+                           f"{precision!r} record was written — re-run the gate")
     if record.get("contract") != contract_entry(precision):
         raise NotOnboarded(f"contract {precision!r} is not defined as it was when {architecture}'s record was written "
                            "— re-run the gate under the definition in use")

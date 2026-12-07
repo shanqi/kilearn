@@ -1,0 +1,182 @@
+{
+ "architecture": "Qwen4ExpForCausalLM",
+ "declaration": {
+  "drop": {
+   "model.visual.": "vision tower: text training only",
+   "mtp.": "multi-token-prediction head: not trained, so speculative-decoding acceptance must be re-measured after training"
+  },
+  "fixed": {
+   "full_attention_interval": 4,
+   "mamba_ssm_dtype": "float32",
+   "rope_parameters.mrope_interleaved": true
+  },
+  "fp32_modules": {
+   "Qwen4ExpTextGatedDeltaNet": "linear-attention recurrence: fp32 state (mamba_ssm_dtype)"
+  },
+  "ignored": {
+   "architectures": "names the class; the gate resolves it from model_type",
+   "bos_token_id": "tokenizer and generation, not the network",
+   "dtype": "the stored dtype; the precision contract decides the training dtype",
+   "eos_token_id": "tokenizer and generation, not the network",
+   "model_type": "selects the config class",
+   "mtp": "the multi-token-prediction head's own settings: it is not trained",
+   "mtp_num_hidden_layers": "the multi-token-prediction head is not trained (its tensors are dropped)",
+   "mtp_use_dedicated_embeddings": "the multi-token-prediction head is not trained",
+   "pad_token_id": "tokenizer and generation, not the network",
+   "split_ngram_parts": "how the release splits the n-gram embedding table into files; this class holds the table as one tensor",
+   "transformers_version": "the writer's version; the pins are what count",
+   "use_cache": "inference only"
+  },
+  "mirrors": {
+   "partial_rotary_factor": "rope_parameters.partial_rotary_factor",
+   "rope_parameters.type": "rope_parameters.rope_type"
+  },
+  "rename": {
+   "model.language_model.": "model."
+  }
+ },
+ "evidence": {
+  "qwen4-35b-a3b release config (tests/fixtures), shrunk to small sizes, random weights, written by HF save_pretrained": {
+   "config_sha256": "c47b01dd579522be146f205d29b5e647a043ba679b7df7ba24f7ebdd862b48be",
+   "gates": {
+    "G0": {
+     "mirror_conflicts": [],
+     "passed": true,
+     "read": [
+      "attention_bias",
+      "attention_dropout",
+      "dtype",
+      "eos_token_id",
+      "hc_count",
+      "hc_lowrank",
+      "head_dim",
+      "heads_per_ngram",
+      "hidden_act",
+      "hidden_size",
+      "indexer_budget",
+      "indexer_compress_ratio",
+      "indexer_head_dim",
+      "indexer_kv_heads",
+      "indexer_n_heads",
+      "initializer_range",
+      "layer_types",
+      "linear_conv_kernel_dim",
+      "linear_key_head_dim",
+      "linear_num_key_heads",
+      "linear_num_value_heads",
+      "linear_value_head_dim",
+      "make_ngram_vocab_size_divisible_by",
+      "max_position_embeddings",
+      "moe_intermediate_size",
+      "ngram_size",
+      "ngram_vocab_size_base",
+      "norm_topk_prob",
+      "num_attention_heads",
+      "num_experts",
+      "num_experts_per_tok",
+      "num_hidden_layers",
+      "num_key_value_heads",
+      "number_of_conv_states",
+      "output_gate_type",
+      "output_router_logits",
+      "pad_token_id",
+      "ple_conv_kernel_size",
+      "ple_embed_dim",
+      "ple_layer_ids",
+      "rms_norm_eps",
+      "rope_parameters",
+      "rope_parameters.mrope_section",
+      "rope_parameters.partial_rotary_factor",
+      "rope_parameters.rope_theta",
+      "rope_parameters.rope_type",
+      "router_aux_loss_coef",
+      "seed",
+      "shared_expert_intermediate_size",
+      "tie_word_embeddings",
+      "use_cache",
+      "vocab_size"
+     ],
+     "tracking_vacuous": false,
+     "undeclared": [],
+     "unread": [
+      "architectures",
+      "bos_token_id",
+      "full_attention_interval",
+      "mamba_ssm_dtype",
+      "model_type",
+      "mtp",
+      "mtp_num_hidden_layers",
+      "mtp_use_dedicated_embeddings",
+      "partial_rotary_factor",
+      "rope_parameters.mrope_interleaved",
+      "rope_parameters.type",
+      "split_ngram_parts",
+      "transformers_version"
+     ]
+    },
+    "G1": {
+     "buffers": [
+      "model.layers.0.ple.ple_embedding.layer_multipliers",
+      "model.layers.0.ple.ple_embedding.ngram_heads_offsets",
+      "model.layers.0.ple.ple_embedding.ngram_heads_vocab_sizes"
+     ],
+     "dropped": 0,
+     "loaded": 111,
+     "mismatches": [],
+     "passed": true
+    },
+    "G7": {
+     "leak": 0.04290437698364258,
+     "passed": false,
+     "probe": {
+      "first": 10,
+      "second": 12,
+      "sliding_window": null
+     },
+     "vs_alone": 0.05067253112792969
+    },
+    "G8": {
+     "final_loss": 0.0079,
+     "first_loss": 5.5466,
+     "no_gradient": [],
+     "no_gradient_declared": 3,
+     "passed": true,
+     "reference": 0.0079
+    }
+   },
+   "measured_on": {
+    "cpu": "Apple M5 Max",
+    "machine": "arm64",
+    "system": "Darwin",
+    "threads": 6
+   },
+   "passed": true,
+   "pins": {
+    "safetensors": "0.8.0",
+    "torch": "2.14.0",
+    "transformers": "5.17.0"
+   },
+   "scope": {
+    "device_type": "cpu",
+    "kind": "architecture_config_baseline",
+    "world_size": 1
+   }
+  }
+ },
+ "no_gradient": {
+  "self_attn.indexer": "the sparse-attention selector: it scores the earlier tokens and keeps the top indexer_budget of them by a top-k, which passes no gradient to its own weights; the attention trains on the tokens it keeps"
+ },
+ "passed": true,
+ "precision": "bf16",
+ "required": [
+  "G0",
+  "G1",
+  "G8"
+ ],
+ "schema": "kiln.support/2",
+ "scope": {
+  "device_type": "cpu",
+  "kind": "architecture_config_baseline",
+  "world_size": 1
+ }
+}

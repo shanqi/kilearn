@@ -184,6 +184,7 @@ module kilearn.onboard
   Declaration: class kilearn.onboard.Declaration(object)(ignored: 'Mapping[str, str]' = <factory>, mirrors: 'Mapping[str, str]' = <factory>, fixed: 'Mapping[str, Any]' = <factory>, drop: 'Mapping[str, str]' = <factory>, rename: 'Mapping[str, str]' = <factory>, fp32_modules: 'Mapping[str, str]' = <factory>) -> None
   LOWERED_IN_ISLANDS: dict
   METADATA: dict
+  NO_GRADIENT: dict
   NotOnboarded: class kilearn.onboard.NotOnboarded(RuntimeError)
   RECORDS: PosixPath
   RELEASES: dict
@@ -198,6 +199,7 @@ module kilearn.onboard
   install: def kilearn.onboard.install(model: 'nn.Module', precision: 'str', *, seed: 'int' = 0, offsets: 'str' = 'zero') -> 'tuple[str, ...]'
   lowered: def kilearn.onboard.lowered(model: 'nn.Module', precision: 'str' = 'fp32') -> 'dict[str, tuple[str, ...]]'
   measured_on: def kilearn.onboard.measured_on() -> 'dict'
+  no_gradient: def kilearn.onboard.no_gradient(model: 'nn.Module') -> 'tuple[str, ...]'
   read_hf: def kilearn.onboard.read_hf(checkpoint: 'Path') -> 'dict[str, torch.Tensor]'
   record_dirs: def kilearn.onboard.record_dirs(records: 'Path | None' = None) -> 'list[Path]'
   register: def kilearn.onboard.register(name: 'str', entry: 'Declaration | Release', *, by: 'str') -> 'None'
@@ -205,7 +207,7 @@ module kilearn.onboard
   reproduces: def kilearn.onboard.reproduces(fresh: 'Mapping', committed: 'Mapping') -> 'list[str]'
   require: def kilearn.onboard.require(model: 'nn.Module', precision: 'str', records: 'Path | None' = None) -> 'dict'
   resolve: def kilearn.onboard.resolve(checkpoint: 'Path') -> 'tuple[str, dict, PretrainedConfig, list[str], list[str]]'
-  transform: def kilearn.onboard.transform(tensors: 'Mapping[str, torch.Tensor]', decl: 'Declaration') -> 'tuple[dict[str, torch.Tensor], list[str]]'
+  transform: def kilearn.onboard.transform(tensors: 'Mapping[str, torch.Tensor]', decl: 'Declaration', model_type: 'str | None' = None) -> 'tuple[dict[str, torch.Tensor], list[str]]'
   w2_linears: def kilearn.onboard.w2_linears(model: 'nn.Module', precision: 'str') -> 'tuple[str, ...]'
 
 module kilearn.params

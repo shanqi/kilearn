@@ -8,7 +8,7 @@ project and is not tied to any company.
 
 Research code, version 0.0.1. Interfaces may change between versions.
 
-The tests run on a CPU, with small random models that have the Qwen3.5 and Gemma 4 architectures; on a Mac, some
+The tests run on a CPU, with small random models that have the Qwen3.5, Qwen 4 and Gemma 4 architectures; on a Mac, some
 also run on its GPU (MPS). CUDA GPUs, serving engines and full-size models are not covered by the tests. [VERIFICATION.md](VERIFICATION.md) lists what is
 checked and what is not.
 

@@ -231,13 +231,14 @@ def _script():
 
 
 # The check below re-runs the whole gate once per committed record: the slowest test in T0, and one that grows with
-# every record. T0 re-runs these five, one for each thing a record can differ in — the reference contract, lowered
+# every record. T0 re-runs these six, one for each thing a record can differ in — the reference contract, lowered
 # compute with narrowed fp32 islands, two-bit weights in a rotated basis, two-bit weights with the vocabulary tables
-# on a grid in bf16 on a released configuration, and the second architecture — and conftest.py deselects the other
-# cases. With KILEARN_ALL_RECORDS=1 every case runs: `make records`, and the Records workflow, a job of its own on every pull
+# on a grid in bf16 on a released configuration, the second architecture, and the third, whose experts are merged on
+# load and whose record declares parameters that receive no gradient — and conftest.py deselects the other cases. With KILEARN_ALL_RECORDS=1 every case runs: `make records`, and the Records workflow, a job of its own on every pull
 # request and every push to main.
 T0_RECORDS = [(QWEN, "tiny", "fp32"), (QWEN, "tiny", "bf16-narrow"), (QWEN, "tiny", "w2-h32-fp32"),
-              (QWEN, "qwen3.5-0.8b-base", "w2-h32-v4-bf16"), ("Gemma4UnifiedForCausalLM", "gemma-4-12b", "fp32")]
+              (QWEN, "qwen3.5-0.8b-base", "w2-h32-v4-bf16"), ("Gemma4UnifiedForCausalLM", "gemma-4-12b", "fp32"),
+              ("Qwen4ExpForCausalLM", "qwen4-35b-a3b", "fp32")]
 
 
 @pytest.mark.t0_records(T0_RECORDS)
@@ -253,7 +254,10 @@ T0_RECORDS = [(QWEN, "tiny", "fp32"), (QWEN, "tiny", "bf16-narrow"), (QWEN, "tin
                                                  (QWEN, "tiny", "w2-h32-v4-fp32"), (QWEN, "tiny", "w2-h32-v4-bf16"),
                                                  (QWEN, "qwen3.5-0.8b-base", "w2-h32-v4-fp32"),
                                                  (QWEN, "qwen3.5-0.8b-base", "w2-h32-v4-bf16"),
-                                                 ("Gemma4UnifiedForCausalLM", "gemma-4-12b", "fp32")])
+                                                 ("Gemma4UnifiedForCausalLM", "gemma-4-12b", "fp32"),
+                                                 ("Qwen4ExpForCausalLM", "qwen4-35b-a3b", "fp32"),
+                                                 ("Qwen4ExpForCausalLM", "qwen4-35b-a3b", "bf16"),
+                                                 ("Qwen4ExpForCausalLM", "qwen4-35b-a3b", "bf16-narrow")])
 def test_the_committed_record_is_what_the_gate_produces_now(tmp_path, arch, make, precision):
     """The checked-in record is evidence, so it must be reproducible: re-run the gate and compare everything."""
     script = _script()

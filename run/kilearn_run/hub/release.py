@@ -141,7 +141,7 @@ def _release_template(release_dir: Path, variant: str) -> str:
 
 def _import(release_dir: Path, out_dir: Path, *, dtype: str, source: Mapping, architecture: str, config, decl,
             codec, tokenizer_source: Path, chat_template: dict | None, extensions: dict) -> dict:
-    tensors, dropped = onboard.transform(onboard.read_hf(release_dir), decl)
+    tensors, dropped = onboard.transform(onboard.read_hf(release_dir), decl, config.model_type)
     source_dtypes = sorted({str(t.dtype).removeprefix("torch.") for t in tensors.values() if t.is_floating_point()})
     with torch.device("cpu"):
         model = km.build(config, dtype=DTYPES[dtype])

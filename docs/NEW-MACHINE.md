@@ -17,7 +17,7 @@ repository into a fresh Python 3.13 environment installed from PyPI.
 | CPython 3.12, 3.13 or 3.14; 3.13 is what the maintainer runs | 3.15 installs the records API and kilearn-cloud only: torch 2.14.0, the training pin, has no 3.15 wheels. Any build: the suite and the records do not care where the interpreter came from. Make the venv from the real interpreter: through a `python3.13` that is a symlink into a uv-managed install, `python3.13 -m venv` produced an environment that could not find its standard library. |
 | macOS on Apple silicon, or Linux | Windows is not a target. MPS cases run on a Mac; CUDA cases skip unless a GPU is present. |
 | About 3 GB of disk and network for the first install | torch 2.14.0, transformers 5.17.0, safetensors 0.8.0, peft 0.21.0 and pytest come from PyPI; the install took 23 s with warm caches. |
-| No GPU, no model weights, no dataset | The suite uses tiny random models with the real Qwen3.5 and Gemma 4 architectures from fixtures in the repository. |
+| No GPU, no model weights, no dataset | The suite uses tiny random models with the real Qwen3.5, Qwen 4 and Gemma 4 architectures from fixtures in the repository. |
 
 ## 2. Install and verify
 
@@ -61,6 +61,7 @@ what they write.
 .venv/bin/python -m kilearn.cli.onboard --tiny                   # Qwen3.5 architecture, tiny random config, fp32
 .venv/bin/python -m kilearn.cli.onboard --tiny --precision bf16  # each precision contract has its own record
 .venv/bin/python -m kilearn.cli.onboard --shrunk gemma-4-12b     # the Gemma 4 release config, shrunk, random weights
+.venv/bin/python -m kilearn.cli.onboard --shrunk qwen4-35b-a3b   # the Qwen 4 35B-A3B release config, shrunk
 .venv/bin/python -m kilearn.cli.onboard --tiny --precision NAME --records DIR  # a contract an installed package contributes
 ```
 
