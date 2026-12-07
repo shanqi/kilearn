@@ -124,8 +124,8 @@ The test step of each job times out at twenty minutes; that is the T0 budget fro
 [contributing](../kilearn/docs/CONTRIBUTING.md) made a gate, per job. torch is installed from the PyTorch CPU index so the runner does not download the CUDA build; its
 `2.14.0+cpu` compares as the release `2.14.0`, which the committed support records admit (`kilearn/kilearn/onboard.py`). The
 suite runs with the Hub offline (`HF_HUB_OFFLINE`, `TRANSFORMERS_OFFLINE`), so a test that reaches for a download
-fails rather than fetching. The actions are pinned to commits; [`dependabot.yml`](../.github/dependabot.yml)
-proposes their updates monthly and watches nothing else, because the Python pins change only with a re-gate.
+fails rather than fetching. The actions are pinned to commits and are updated by hand; the Python pins change only
+with a re-gate.
 
 T0 re-runs the onboarding gate for five of the committed support records, one for each thing a record can differ
 in (`T0_RECORDS` in `kilearn/tests/test_onboard.py`), and deselects the other cases of that check: it costs a few

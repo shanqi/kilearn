@@ -29,7 +29,7 @@
 #
 # torch comes from the PyTorch CPU index so the runner does not download the CUDA build; the pin compares as a
 # release (2.14.0+cpu is 2.14.0, see kilearn/onboard.py), so the committed support records admit it.
-# Actions are pinned to commits; .github/dependabot.yml proposes their updates.
+# Actions are pinned to commits and updated by hand.
 
 name: T0
 
