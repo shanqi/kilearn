@@ -1,0 +1,251 @@
+{
+ "architecture": "Qwen3_5ForCausalLM",
+ "declaration": {
+  "drop": {
+   "model.visual.": "vision tower: text training only",
+   "mtp.": "multi-token-prediction head: not trained, so speculative-decoding acceptance must be re-measured after training"
+  },
+  "fixed": {
+   "attn_output_gate": true,
+   "full_attention_interval": 4,
+   "mamba_ssm_dtype": "float32",
+   "mlp_only_layers": [],
+   "output_gate_type": "swish",
+   "rope_parameters.mrope_interleaved": true
+  },
+  "fp32_modules": {
+   "Qwen3_5GatedDeltaNet": "linear-attention recurrence: fp32 state (mamba_ssm_dtype)"
+  },
+  "ignored": {
+   "architectures": "names the class; the gate resolves it from model_type",
+   "bos_token_id": "tokenizer and generation, not the network",
+   "dtype": "the stored dtype; the precision contract decides the training dtype",
+   "eos_token_id": "tokenizer and generation, not the network",
+   "model_type": "selects the config class",
+   "mtp_num_hidden_layers": "the multi-token-prediction head is not trained (its tensors are dropped)",
+   "mtp_use_dedicated_embeddings": "the multi-token-prediction head is not trained",
+   "pad_token_id": "tokenizer and generation, not the network",
+   "transformers_version": "the writer's version; the pins are what count",
+   "use_cache": "inference only"
+  },
+  "mirrors": {
+   "partial_rotary_factor": "rope_parameters.partial_rotary_factor"
+  },
+  "rename": {
+   "model.language_model.": "model."
+  }
+ },
+ "evidence": {
+  "qwen3.5-0.8b-base release config (tests/fixtures), shrunk to small sizes, random weights, written by HF save_pretrained": {
+   "config_sha256": "8b7bebc602067be7f1a290c0502dc3aa4db5ef327628926538ba46cfdb21b381",
+   "gates": {
+    "G0": {
+     "mirror_conflicts": [],
+     "passed": true,
+     "read": [
+      "attention_bias",
+      "attention_dropout",
+      "dtype",
+      "head_dim",
+      "hidden_act",
+      "hidden_size",
+      "initializer_range",
+      "intermediate_size",
+      "layer_types",
+      "linear_conv_kernel_dim",
+      "linear_key_head_dim",
+      "linear_num_key_heads",
+      "linear_num_value_heads",
+      "linear_value_head_dim",
+      "max_position_embeddings",
+      "num_attention_heads",
+      "num_hidden_layers",
+      "num_key_value_heads",
+      "pad_token_id",
+      "rms_norm_eps",
+      "rope_parameters",
+      "rope_parameters.mrope_section",
+      "rope_parameters.partial_rotary_factor",
+      "rope_parameters.rope_theta",
+      "rope_parameters.rope_type",
+      "tie_word_embeddings",
+      "use_cache",
+      "vocab_size"
+     ],
+     "tracking_vacuous": false,
+     "undeclared": [],
+     "unread": [
+      "architectures",
+      "attn_output_gate",
+      "bos_token_id",
+      "eos_token_id",
+      "full_attention_interval",
+      "mamba_ssm_dtype",
+      "mlp_only_layers",
+      "model_type",
+      "mtp_num_hidden_layers",
+      "mtp_use_dedicated_embeddings",
+      "partial_rotary_factor",
+      "rope_parameters.mrope_interleaved",
+      "transformers_version"
+     ]
+    },
+    "G1": {
+     "buffers": [],
+     "dropped": 0,
+     "loaded": 55,
+     "mismatches": [],
+     "passed": true
+    },
+    "G7": {
+     "leak": 0.01253652572631836,
+     "passed": false,
+     "probe": {
+      "first": 10,
+      "second": 12,
+      "sliding_window": null
+     },
+     "vs_alone": 0.002007007598876953
+    },
+    "G8": {
+     "final_loss": 0.1363,
+     "first_loss": 5.5494,
+     "no_gradient": [],
+     "passed": true,
+     "reference": 0.1363
+    }
+   },
+   "measured_on": {
+    "cpu": "Apple M5 Max",
+    "machine": "arm64",
+    "system": "Darwin",
+    "threads": 6
+   },
+   "passed": true,
+   "pins": {
+    "safetensors": "0.8.0",
+    "torch": "2.14.0",
+    "transformers": "5.17.0"
+   },
+   "scope": {
+    "device_type": "cpu",
+    "kind": "architecture_config_baseline",
+    "world_size": 1
+   }
+  },
+  "tiny random config from tests/conftest.py (every Qwen3.5 layer type), written by HF save_pretrained": {
+   "config_sha256": "fadeaab9b4865ed540a2ac973afa0a0ea1c5082a005c0b565ec3aaef37788f94",
+   "gates": {
+    "G0": {
+     "mirror_conflicts": [],
+     "passed": true,
+     "read": [
+      "attention_bias",
+      "attention_dropout",
+      "dtype",
+      "head_dim",
+      "hidden_act",
+      "hidden_size",
+      "initializer_range",
+      "intermediate_size",
+      "layer_types",
+      "linear_conv_kernel_dim",
+      "linear_key_head_dim",
+      "linear_num_key_heads",
+      "linear_num_value_heads",
+      "linear_value_head_dim",
+      "max_position_embeddings",
+      "num_attention_heads",
+      "num_hidden_layers",
+      "num_key_value_heads",
+      "pad_token_id",
+      "rms_norm_eps",
+      "rope_parameters",
+      "rope_parameters.partial_rotary_factor",
+      "rope_parameters.rope_theta",
+      "rope_parameters.rope_type",
+      "tie_word_embeddings",
+      "use_cache",
+      "vocab_size"
+     ],
+     "tracking_vacuous": false,
+     "undeclared": [],
+     "unread": [
+      "architectures",
+      "bos_token_id",
+      "eos_token_id",
+      "model_type",
+      "partial_rotary_factor",
+      "transformers_version"
+     ]
+    },
+    "G1": {
+     "buffers": [],
+     "dropped": 0,
+     "loaded": 56,
+     "mismatches": [],
+     "passed": true
+    },
+    "G7": {
+     "leak": 0.006499290466308594,
+     "passed": false,
+     "probe": {
+      "first": 10,
+      "second": 12,
+      "sliding_window": null
+     },
+     "vs_alone": 0.0029625892639160156
+    },
+    "G8": {
+     "final_loss": 0.0699,
+     "first_loss": 5.5396,
+     "no_gradient": [],
+     "passed": true,
+     "reference": 0.0699
+    }
+   },
+   "measured_on": {
+    "cpu": "Apple M5 Max",
+    "machine": "arm64",
+    "system": "Darwin",
+    "threads": 6
+   },
+   "passed": true,
+   "pins": {
+    "safetensors": "0.8.0",
+    "torch": "2.14.0",
+    "transformers": "5.17.0"
+   },
+   "scope": {
+    "device_type": "cpu",
+    "kind": "architecture_config_baseline",
+    "world_size": 1
+   }
+  }
+ },
+ "passed": true,
+ "precision": "w2-h32-fp32",
+ "required": [
+  "G0",
+  "G1",
+  "G8"
+ ],
+ "schema": "kiln.support/2",
+ "scope": {
+  "device_type": "cpu",
+  "kind": "architecture_config_baseline",
+  "world_size": 1
+ },
+ "w2": {
+  "linear_attn.in_proj_qkv": "a large plain matmul with no bias ahead of the recurrence, as in LOWERED_IN_ISLANDS",
+  "linear_attn.in_proj_z": "a large plain matmul with no bias: the output-gate projection",
+  "linear_attn.out_proj": "a large plain matmul with no bias after the gated norm",
+  "mlp.down_proj": "a large plain matmul with no bias; its input is the gated product inside the MLP, which nothing else consumes",
+  "mlp.gate_proj": "a large plain matmul with no bias",
+  "mlp.up_proj": "a large plain matmul with no bias",
+  "self_attn.k_proj": "a large plain matmul with no bias",
+  "self_attn.o_proj": "a large plain matmul with no bias; its input is the gated attention output, which nothing else consumes",
+  "self_attn.q_proj": "a large plain matmul with no bias; its input is the normed hidden state, shared with k_proj and v_proj",
+  "self_attn.v_proj": "a large plain matmul with no bias"
+ }
+}

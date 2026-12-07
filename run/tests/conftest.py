@@ -1,0 +1,83 @@
+"""Fixtures the tests share: kilearn's tiny model as an artifact, its word-level tokenizer, support records for the tiny
+architecture gated here, an admission through them (admission is the caller's, `prepare(admit=)`), and the site the
+tests run as, whose admission a runner or a rollout trainer gets through `kilearn_run.site`."""
+
+from __future__ import annotations
+
+import functools
+
+import pytest
+import torch
+from kilearn import checkpoint as ck
+from kilearn import model as km
+from kilearn import onboard
+from kilearn.codec import Codec
+from kilearn.testing import tiny_config, word_level_tokenizer
+
+from kilearn_run import site, testing
+
+
+def pytest_configure(config):
+    config.addinivalue_line("markers", "slow: an end-to-end run on the tiny model (tens of seconds)")
+
+
+def _admit(model, precision, *, records):
+    """A strict admission through support records in `records`: kilearn's `onboard.require`, its record kept."""
+    return onboard.require(model, precision, records=records)
+
+
+@pytest.fixture(scope="session")
+def tiny_records(tmp_path_factory):
+    """Support records for the tiny architecture, fp32 and bf16, gated once in the session by kilearn's own gate."""
+    from safetensors.torch import save_file
+
+    root = tmp_path_factory.mktemp("tiny-records")
+    checkpoint = root / "checkpoint"
+    checkpoint.mkdir()
+    model = km.build(tiny_config(), dtype=torch.float32, seed=0)
+    model.config.architectures = [type(model).__name__]  # kilearn's resolver reads it, as HF's save_pretrained writes it
+    model.config.save_pretrained(checkpoint)
+    save_file({n: t.contiguous() for n, t in km.stored_state(model).items()}, str(checkpoint / "model.safetensors"))
+    for precision in ("fp32", "bf16"):
+        onboard.gate(checkpoint, precision, source="tiny (kilearn-run tests)", records=root / "support")
+    return root / "support"
+
+
+@pytest.fixture(scope="module")
+def admit(tiny_records):
+    """Admission for the tiny architecture, fp32 and bf16, through the records gated in the session. A partial of a
+    module-level function, as a replicated backend needs."""
+    return functools.partial(_admit, records=tiny_records)
+
+
+def _admission(policy, records_dir, *, records):
+    """The tests' site's admission: `kilearn_run.testing.admit` under a recipe's policy, through the records folder a run
+    is given, or else the tiny records gated in the session."""
+    return testing.admitter(policy, records_dir if records_dir is not None else records)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def site_of_the_tests(tiny_records):
+    """The tests run as a project: a site whose admission goes through support records, so that a runner or a rollout
+    trainer given `records_dir=tiny_records` admits through them. The site there was before is back afterwards (a
+    registration lasts for the process)."""
+    held = list(site._SITE)
+    site._SITE.clear()
+    site.register(site.Site(name="kilearn-run-tests", admission=functools.partial(_admission, records=tiny_records)))
+    yield site.current()
+    site._SITE[:] = held
+
+
+@pytest.fixture
+def word_tokenizer(tmp_path):
+    return word_level_tokenizer(tmp_path / "tok")
+
+
+@pytest.fixture
+def tiny_base(tmp_path, word_tokenizer):
+    """A kilearn checkpoint artifact of the tiny model, with the word tokenizer's codec identity."""
+    codec = Codec.load(word_tokenizer)
+    model = km.build(tiny_config(), dtype=torch.float32, seed=0)
+    (tmp_path / "base").mkdir()
+    ck.save(model, tmp_path / "base" / "artifact", precision="fp32", codec=codec.identity)
+    return tmp_path / "base" / "artifact"

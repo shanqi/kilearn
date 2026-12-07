@@ -1,0 +1,21 @@
+{
+  "schema": "kiln.cloud.target/1",
+  "name": "local-example",
+  "provider": "local",
+  "backend": "process",
+  "region": null,
+  "cluster": null,
+  "namespace": null,
+  "service_account": null,
+  "image_repository": null,
+  "artifact_root": "file:///tmp/kilearn-artifacts",
+  "accelerator_model": null,
+  "resources": {
+    "device": "cpu",
+    "nodes": 1,
+    "accelerators": 0,
+    "cpu_cores": 2,
+    "memory_bytes": 4294967296,
+    "accelerator_memory_bytes": 0
+  }
+}

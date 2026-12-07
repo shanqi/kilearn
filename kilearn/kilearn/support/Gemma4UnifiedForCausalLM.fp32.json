@@ -1,0 +1,154 @@
+{
+ "architecture": "Gemma4UnifiedForCausalLM",
+ "declaration": {
+  "drop": {
+   "model.embed_audio.": "audio: text training only",
+   "model.embed_vision.": "vision: text training only",
+   "model.vision_embedder.": "vision: text training only"
+  },
+  "fixed": {
+   "enable_moe_block": false,
+   "hidden_size_per_layer_input": 0,
+   "moe_intermediate_size": null,
+   "num_experts": null,
+   "top_k_experts": null
+  },
+  "fp32_modules": {},
+  "ignored": {
+   "architectures": "names the class; the gate resolves it from model_type",
+   "bos_token_id": "tokenizer and generation, not the network",
+   "dtype": "the stored dtype; the precision contract decides the training dtype",
+   "eos_token_id": "tokenizer and generation, not the network",
+   "global_head_dim": "translated at config construction into per_layer_config for full-attention layers; a wrong value changes their q/k/o shapes, which G1 checks",
+   "model_type": "selects the config class",
+   "num_global_key_value_heads": "translated at config construction into per_layer_config; checked by G1 through the full-attention k_proj shape",
+   "pad_token_id": "tokenizer and generation, not the network",
+   "per_layer_config": "derived from the two keys above and written back by save_pretrained; applied at config construction (a setter); G1 checks the resulting shapes",
+   "transformers_version": "the writer's version; the pins are what count",
+   "use_cache": "inference only",
+   "vocab_size_per_layer_input": "per-layer input embeddings are not implemented by this class; hidden_size_per_layer_input is fixed at 0"
+  },
+  "mirrors": {},
+  "rename": {
+   "model.language_model.": "model."
+  }
+ },
+ "evidence": {
+  "gemma-4-12b release config (tests/fixtures), shrunk to small sizes, random weights, written by HF save_pretrained": {
+   "config_sha256": "57c407ada6df8b94bedeff5bdbb2d0557bbdeb3bcc4f99eb5a45d4484e9e48c6",
+   "gates": {
+    "G0": {
+     "mirror_conflicts": [],
+     "passed": true,
+     "read": [
+      "attention_bias",
+      "attention_dropout",
+      "attention_k_eq_v",
+      "dtype",
+      "final_logit_softcapping",
+      "head_dim",
+      "hidden_activation",
+      "hidden_size",
+      "initializer_range",
+      "intermediate_size",
+      "layer_types",
+      "max_position_embeddings",
+      "num_attention_heads",
+      "num_hidden_layers",
+      "num_key_value_heads",
+      "num_kv_shared_layers",
+      "pad_token_id",
+      "per_layer_config",
+      "rms_norm_eps",
+      "rope_parameters",
+      "rope_parameters.full_attention",
+      "rope_parameters.sliding_attention",
+      "sliding_window",
+      "tie_word_embeddings",
+      "use_bidirectional_attention",
+      "use_cache",
+      "use_double_wide_mlp",
+      "vocab_size"
+     ],
+     "tracking_vacuous": false,
+     "undeclared": [],
+     "unread": [
+      "architectures",
+      "bos_token_id",
+      "enable_moe_block",
+      "eos_token_id",
+      "hidden_size_per_layer_input",
+      "model_type",
+      "moe_intermediate_size",
+      "num_experts",
+      "per_layer_config.5",
+      "top_k_experts",
+      "transformers_version",
+      "vocab_size_per_layer_input"
+     ]
+    },
+    "G1": {
+     "buffers": [
+      "model.layers.0.layer_scalar",
+      "model.layers.1.layer_scalar",
+      "model.layers.2.layer_scalar",
+      "model.layers.3.layer_scalar",
+      "model.layers.4.layer_scalar",
+      "model.layers.5.layer_scalar"
+     ],
+     "dropped": 0,
+     "loaded": 85,
+     "mismatches": [],
+     "passed": true
+    },
+    "G7": {
+     "leak": 0.0,
+     "passed": true,
+     "probe": {
+      "first": 10,
+      "second": 1032,
+      "sliding_window": 1024
+     },
+     "vs_alone": 2.384185791015625e-06
+    },
+    "G8": {
+     "final_loss": 0.0586,
+     "first_loss": 5.5562,
+     "no_gradient": [],
+     "passed": true,
+     "reference": 0.0586
+    }
+   },
+   "measured_on": {
+    "cpu": "Apple M5",
+    "machine": "arm64",
+    "system": "Darwin",
+    "threads": 4
+   },
+   "passed": true,
+   "pins": {
+    "safetensors": "0.8.0",
+    "torch": "2.14.0+default",
+    "transformers": "5.17.0"
+   },
+   "scope": {
+    "device_type": "cpu",
+    "kind": "architecture_config_baseline",
+    "world_size": 1
+   }
+  }
+ },
+ "passed": true,
+ "precision": "fp32",
+ "required": [
+  "G0",
+  "G1",
+  "G8"
+ ],
+ "schema": "kiln.support/2",
+ "scope": {
+  "device_type": "cpu",
+  "kind": "architecture_config_baseline",
+  "world_size": 1
+ }
+}

@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kilearn"
+version = "0.0.1"
+description = "A training core for open-weight language models"
+readme = "README.md"
+license = "Apache-2.0"  # SPDX expression
+license-files = ["LICENSE"]  # the text, a copy of the repository's LICENSE: every wheel carries it
+requires-python = ">=3.12"
+dependencies = ["jsonschema==4.26.0"]
+
+[project.optional-dependencies]
+# Records are usable without a training runtime. Model behaviour is claimed only for these exact pins
+# (design §5, one patch set per upstream).
+training = [
+    "torch==2.14.0",
+    "transformers==5.17.0",
+    "safetensors==0.8.0",
+]
+dev = ["kilearn[training]==0.0.1", "pytest", "peft==0.21.0"]  # independent loader for adapters in tests
+
+[tool.setuptools]
+# A normal editable source path lets the package win over the workspace's outer kilearn/ directory.
+package-dir = {"" = "."}
+
+[tool.setuptools.packages.find]
+include = ["kilearn", "kilearn.*"]
+namespaces = false
+
+[tool.setuptools.package-data]
+# fixtures/: what the onboarding and accelerator gates read at run time (release configs, the MPS profile). Test data,
+# the official tokenizers among it, stays in tests/fixtures and out of the wheel. _build.json: the build stamp, the
+# commit `git archive` wrote in (kilearn_run.run.environment reads it). py.typed: the package's own annotations are its
+# types (PEP 561).
+kilearn = ["schemas/*.json", "schemas/examples/*.jsonl", "support/*.json", "fixtures/*/*.json", "_build.json", "py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "t0: per-commit tier — CPU only, deterministic, no network",
+]
+filterwarnings = ["ignore::UserWarning", "ignore::FutureWarning"]

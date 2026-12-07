@@ -1,0 +1,196 @@
+# The T0 tier (testing design §2): every push to main and every pull request, CPU only, deterministic,
+# no network once installed, under twenty minutes. Two jobs cover the two ways the packages are installed and the
+# two Python versions the project supports:
+#
+#   suite     the developer's path — Python 3.13, editable installs from the checkout, `make test` from the root
+#   packages  the shipped path — Python 3.12 (the oldest supported), built wheels installed into a clean
+#             interpreter, the three suites run from a neutral directory with every import, and every read of a
+#             package's file, required to come from the installed wheel (the checkout's package sources are
+#             forbidden roots)
+#
+# Each of the two runs as five parts in parallel, so ten jobs: a test file belongs to exactly one part
+# (tools/t0_halves.py), each part has the twenty-minute limit, and the five parts of a job together run every test
+# of that install mode. One part failing does not cancel the others. More parts are added when every part nears the
+# limit.
+#
+# `packages` runs on every push to main, on every manual run (workflow_dispatch), and on a pull request that changes
+# what the packages ship: the first job, `ships`, reads the pull request's diff against its base and asks
+# tools/what_ships.py (a pyproject.toml, MANIFEST.in or LICENSE; verify_installation.py or this file; a file added,
+# deleted, renamed or retyped under kilearn/kilearn/, cloud/kilearn_cloud/ or run/kilearn_run/). Any other pull request runs
+# `suite` and the support records (six jobs, not eleven; seven with the content boundary, its own workflow), so it
+# waits less under the account's limit on concurrent jobs. A push to main is grouped by its commit, so every merge gets its own run and a later
+# merge never replaces it; a pull request's or a manual run's newer run replaces its older one.
+#
+# `tests` runs on a pull request that ships nothing else but adds or changes test files (test_*.py under kilearn/tests,
+# cloud/tests or run/tests): one job builds the wheels and runs just those files against them
+# (verify_installation.py --file), since a test can fail only there: one that reads a checkout file through a package's
+# path passes from the checkout and fails against the wheels. A conftest.py, or a file t0_halves.py spreads over the parts by case,
+# turns `packages` on instead: one job could not hold every test they touch in its twenty minutes.
+#
+# torch comes from the PyTorch CPU index so the runner does not download the CUDA build; the pin compares as a
+# release (2.14.0+cpu is 2.14.0, see kilearn/onboard.py), so the committed support records admit it.
+# Actions are pinned to commits; .github/dependabot.yml proposes their updates.
+
+name: T0
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # A push to main is grouped by its commit, so every merge gets its own run and a later merge never replaces it
+  # A pull request's or a manual run's newer run replaces its older one.
+  group: t0-${{ github.event_name == 'push' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  PYTHONDONTWRITEBYTECODE: "1"
+  # The suite is offline: fixtures are in the repository, and a test that reaches for the Hub fails instead of downloading.
+  HF_HUB_OFFLINE: "1"
+  TRANSFORMERS_OFFLINE: "1"
+  HF_DATASETS_OFFLINE: "1"
+  TOKENIZERS_PARALLELISM: "false"
+  TORCH_CPU_INDEX: https://download.pytorch.org/whl/cpu
+
+jobs:
+  ships:
+    name: What the packages ship · decides the built wheels on a pull request
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      ships: ${{ steps.decide.outputs.ships }}
+      tests: ${{ steps.decide.outputs.tests }}  # the test files a pull request adds or changes
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2  # a pull request's merge commit and its first parent, the base it merges into
+      - id: decide
+        name: True for a push or a manual run; for a pull request, whether it changes what ships, and its test files
+        env:
+          EVENT: ${{ github.event_name }}
+        # `bash` runs the script with pipefail (a step that names no shell runs under `bash -e`, without it): a
+        # failing `git diff` or a crash of what_ships.py fails this job, where it would leave `ships` empty and the
+        # wheels jobs skipped, with nothing red.
+        shell: bash
+        run: |
+          if [ "$EVENT" != pull_request ]; then
+            echo "ships=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git diff --name-status --find-renames HEAD^1 HEAD | tee changes.txt
+          python3 tools/what_ships.py < changes.txt | tee -a "$GITHUB_OUTPUT"
+
+  suite:
+    name: Root suite · Python 3.13 · editable · part ${{ matrix.half }} of 5
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        half: [1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: |
+            kilearn/pyproject.toml
+            cloud/pyproject.toml
+            run/pyproject.toml
+      - name: Runner facts
+        run: |
+          nproc
+          free -g | head -2
+          lscpu | grep -E 'Model name|Thread|Core' || true
+          python -VV
+      - name: Install (CPU torch, then the three packages as editables)
+        run: |
+          python -m pip install "torch==2.14.0" --index-url "$TORCH_CPU_INDEX"
+          python -m pip install -e './kilearn[dev]' -e './cloud[dev]' -e './run[dev]'
+          python -m pip check
+          python -c "import torch, transformers, safetensors, peft; print('torch', torch.__version__, '| transformers', transformers.__version__, '| safetensors', safetensors.__version__, '| peft', peft.__version__)"
+      - name: Root suite, this part (the T0 budget is twenty minutes)
+        timeout-minutes: 20
+        run: make test PYTHON=python PYTEST_ARGS="-p no:cacheprovider --durations=20 --part ${{ matrix.half }}/5"
+
+  packages:
+    name: Built wheels · Python 3.12 · neutral directory · part ${{ matrix.half }} of 5
+    needs: ships
+    if: needs.ships.outputs.ships == 'true'  # every push and manual run; a pull request when what ships changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        half: [1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            kilearn/pyproject.toml
+            cloud/pyproject.toml
+            run/pyproject.toml
+      - name: Build the wheels
+        run: |
+          make wheels PYTHON=python
+          ls -l dist
+      - name: Install the wheels with their development extras
+        run: |
+          python -m pip install "torch==2.14.0" --index-url "$TORCH_CPU_INDEX"
+          wheels=()
+          for w in dist/*.whl; do wheels+=("$w[dev]"); done
+          python -m pip install "${wheels[@]}"
+          python -m pip check
+          python -c "import kilearn, kilearn_cloud, kilearn_run; print(kilearn.__file__); print(kilearn_cloud.__file__); print(kilearn_run.__file__)"
+      - name: The three suites from a neutral directory, this part, imports required from the wheels
+        timeout-minutes: 20
+        run: python tools/verify_installation.py --require-wheels --part ${{ matrix.half }}/5
+
+  tests:
+    name: Changed test files · Python 3.12 · against the built wheels
+    needs: ships
+    # A pull request that adds or changes test files and ships nothing else: just those files,
+    # against the wheels, since a test can fail only there. With `packages` running, every test does already.
+    if: github.event_name == 'pull_request' && needs.ships.outputs.ships != 'true' && needs.ships.outputs.tests != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            kilearn/pyproject.toml
+            cloud/pyproject.toml
+            run/pyproject.toml
+      - name: Build the wheels
+        run: |
+          make wheels PYTHON=python
+          ls -l dist
+      - name: Install the wheels with their development extras
+        run: |
+          python -m pip install "torch==2.14.0" --index-url "$TORCH_CPU_INDEX"
+          wheels=()
+          for w in dist/*.whl; do wheels+=("$w[dev]"); done
+          python -m pip install "${wheels[@]}"
+          python -m pip check
+          python -c "import kilearn, kilearn_cloud, kilearn_run; print(kilearn.__file__); print(kilearn_cloud.__file__); print(kilearn_run.__file__)"
+      - name: The changed test files from a neutral directory, imports required from the wheels
+        timeout-minutes: 20
+        env:
+          TESTS: ${{ needs.ships.outputs.tests }}
+        run: |
+          args=()
+          for f in $TESTS; do args+=(--file "$f"); done
+          python tools/verify_installation.py --require-wheels "${args[@]}"

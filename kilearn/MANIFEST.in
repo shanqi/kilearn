@@ -1,0 +1,7 @@
+include README.md pyproject.toml
+recursive-include kilearn *.py *.json *.jsonl
+include kilearn/py.typed
+recursive-include docs *.md *.html *.json
+recursive-include tests *.py *.json *.jinja LICENSE
+global-exclude *.pyc
+global-exclude .DS_Store

@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kilearn-cloud"
+version = "0.0.1"
+description = "JSON contracts that describe kilearn training and serving jobs and their results"
+readme = "README.md"
+license = "Apache-2.0"  # SPDX expression
+license-files = ["LICENSE"]  # the text, a copy of the repository's LICENSE: every wheel carries it
+requires-python = ">=3.12"
+dependencies = ["jsonschema==4.26.0"]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[tool.setuptools]
+package-dir = {"" = "."}
+
+[tool.setuptools.packages.find]
+include = ["kilearn_cloud", "kilearn_cloud.*"]
+namespaces = false
+
+[tool.setuptools.package-data]
+kilearn_cloud = ["schemas/*.json", "examples/*.json", "py.typed"]  # py.typed: the typing marker (PEP 561)
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["t0: per-commit tier — CPU only, deterministic, no network"]

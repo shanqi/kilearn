@@ -1,0 +1,187 @@
+"""T0: one policy step on rollouts (`kilearn_run.stages.rollout`): rows collated and packed into kilearn batches, and the
+trainer's update, warm step and starting adapter on kilearn's tiny model (CPU). Moved from a downstream project (their
+names are kept); turning a rollout system's records into rows stays there."""
+
+from __future__ import annotations
+
+import random
+
+import pytest
+import torch
+
+from kilearn_run import recipe as rc
+from kilearn_run.device import backend_for
+from kilearn_run.stages import rollout as rl
+from kilearn_run.testing import adapter_recipe
+
+pytestmark = pytest.mark.t0
+
+
+@pytest.fixture(autouse=True)
+def pg_kind():
+    """The `pg` signal kind, registered for each test as a project that trains it through its own loop registers it
+    (the trainer steps kilearn's PolicyGradient whatever the recipe names); the registry as it was afterwards."""
+    held, held_on = rc.signal_kinds(), dict(rc._TRAINS_ON)
+    rc.register_signal_kind("pg", by="kilearn-run-tests")
+    yield
+    rc._SIGNAL_KINDS.clear()
+    rc._SIGNAL_KINDS.update(held)
+    rc.SIGNAL_KINDS = tuple(held)
+    rc._TRAINS_ON.clear()
+    rc._TRAINS_ON.update(held_on)
+
+
+def test_collate_puts_each_sampled_token_at_the_position_that_predicts_it():
+    row = rl.Row(ids=[1, 2, 3, 4, 5], sampled=[False, False, True, False, True], sampler_logprobs=[-0.1, -0.2],
+                 group="t", reward=1.0, episode=0, advantage=0.25)
+    b = rl.collate([row])
+    assert b.loss_mask[0].tolist() == [False, True, False, True]
+    assert b.labels[0][b.loss_mask[0]].tolist() == [3, 5]
+    assert b.fields[rl.SLP][0][b.loss_mask[0]].tolist() == pytest.approx([-0.1, -0.2])
+    assert b.fields[rl.ADV][0].tolist() == [0.0, 0.25, 0.0, 0.25]
+
+
+def test_pack_respects_the_positions_budget_and_drops_rows_without_signal():
+    rows = [rl.Row(list(range(1, n + 1)), [False] + [True] * (n - 1), [-0.1] * (n - 1), "t", 0.0, i, adv)
+            for i, (n, adv) in enumerate([(10, 0.5), (8, -0.5), (6, 0.0), (4, 0.5)])]
+    batches = rl.pack(rows, positions=20)
+    assert sum(b.input_ids.shape[0] for b in batches) == 3
+    assert all(b.input_ids.numel() <= 20 for b in batches)
+    assert sum(b.input_ids.shape[0] for b in rl.pack(rows, positions=20, drop_zero=False)) == 4
+
+
+def own_logprobs(trainer, ids, sampled):
+    """The trainer's own log-probabilities of the sampled tokens (an on-policy sampler)."""
+    model = trainer.loaded.model
+    with torch.no_grad():
+        logits = model(input_ids=torch.tensor([ids[:-1]])).logits.float()
+    lp = torch.log_softmax(logits[0], -1)
+    return [float(lp[t - 1, ids[t]]) for t in range(len(ids)) if sampled[t]]
+
+
+def rows_for(trainer, n=6, seed=0, adv=None):
+    rng = random.Random(seed)
+    out = []
+    for i in range(n):
+        ids = [rng.randrange(4, 200) for _ in range(12)]
+        sampled = [False] * 6 + [True] * 6
+        a = adv if adv is not None else (0.5 if i % 2 == 0 else -0.5)
+        out.append(rl.Row(ids, sampled, own_logprobs(trainer, ids, sampled), "t", 0.0, i, a))
+    return out
+
+
+def pg_recipe(tmp_path, word_tokenizer, base):
+    """An fp32 tiny base, so the test's own forward pass gives the trainer's log-probabilities exactly."""
+    return adapter_recipe(tmp_path, word_tokenizer, signals=[{"kind": "pg"}], base=str(base), precision="fp32",
+                          base_dtype="fp32", activation_checkpointing=False,
+                          batch={"rows": 4, "micro_batches": 1, "seq_len": 64, "positions": 256})
+
+
+@pytest.fixture
+def trainer(pg_kind, tmp_path, word_tokenizer, tiny_base, tiny_records):
+    recipe = pg_recipe(tmp_path, word_tokenizer, tiny_base)
+    return rl.RLTrainer(recipe, backend_for("torch:cpu"), records_dir=tiny_records)
+
+
+def lora_state(trainer):
+    return {n: p.detach().clone() for n, p in trainer.loaded.model.named_parameters() if p.requires_grad}
+
+
+def test_the_null_step_leaves_the_adapter_where_it_was_and_measures_the_mask(trainer):
+    rows = rows_for(trainer, adv=0.0)
+    before = lora_state(trainer)
+    out = trainer.step(rl.RoundRows(rows, {}), lr=1e-2, drop_zero=False)
+    after = lora_state(trainer)
+    assert out["forward_passes"] >= 1 and out["masked_share"] == 0.0  # on-policy: every ratio is 1
+    assert all(torch.equal(before[n], after[n]) for n in before)
+    gap = trainer.gap(rl.RoundRows(rows, {}))
+    assert gap["mean_abs_row_gap"] < 1e-3
+
+
+def test_a_step_raises_the_better_tries_and_lowers_the_worse(trainer):
+    rows = rows_for(trainer)
+    before = [sum(r.sampler_logprobs) for r in rows]
+    for _ in range(3):
+        for r in rows:  # on-policy each step, as the loop would sample afresh
+            r.sampler_logprobs = own_logprobs(trainer, r.ids, r.sampled)
+        out = trainer.step(rl.RoundRows(rows, {}), lr=5e-3)
+        assert out["loss"] is not None and out["grad_norm"] > 0
+    after = [sum(own_logprobs(trainer, r.ids, r.sampled)) for r in rows]
+    up = [a - b for a, b, r in zip(after, before, rows) if r.advantage > 0]
+    down = [a - b for a, b, r in zip(after, before, rows) if r.advantage < 0]
+    assert sum(up) / len(up) > 0 > sum(down) / len(down)
+
+
+def test_a_ratio_far_from_one_is_masked_and_trains_nothing(trainer):
+    rows = rows_for(trainer, n=2, adv=0.5)
+    for r in rows:
+        r.sampler_logprobs = [lp - 5.0 for lp in r.sampler_logprobs]  # the server thought them far less likely
+    before = lora_state(trainer)
+    out = trainer.step(rl.RoundRows(rows, {}), lr=1e-2)
+    assert out["masked_share"] == 1.0
+    assert all(torch.equal(before[n], p) for n, p in lora_state(trainer).items())
+
+
+@pytest.mark.slow
+def test_replicas_report_the_masked_weight_one_process_reports(tmp_path, word_tokenizer, tiny_base, tiny_records):
+    """The masked weight is a sum over a step's forward passes, so two replicas sharing the passes must report what
+    one process does. Until 2026-12-04 the replicated step left `masked` out of its metrics and RL's masked share
+    read 0 on every multi-GPU run. Half the rows here are masked, so a step that drops the field reads 0, not 0.5."""
+    from kilearn_run.device.replicated import ReplicatedBackend
+
+    # two rows a pass: six rows are three passes, shared 2 and 1 between the replicas
+    recipe = adapter_recipe(tmp_path, word_tokenizer, signals=[{"kind": "pg"}], base=str(tiny_base), precision="fp32",
+                            base_dtype="fp32", activation_checkpointing=False,
+                            batch={"rows": 4, "micro_batches": 1, "seq_len": 16, "positions": 24})
+    one = rl.RLTrainer(recipe, backend_for("torch:cpu"), records_dir=tiny_records)
+    rows = rows_for(one, n=6, adv=0.5)
+    for r in rows[:3]:
+        r.sampler_logprobs = [lp - 5.0 for lp in r.sampler_logprobs]  # outside the ratio band: masked
+    expected = one.step(rl.RoundRows(rows, {}), lr=0.0, drop_zero=False)
+    assert expected["forward_passes"] == 3 and expected["masked_share"] == pytest.approx(0.5)
+    backend = ReplicatedBackend(["cpu", "cpu"])
+    try:
+        two = rl.RLTrainer(recipe, backend, records_dir=tiny_records)
+        got = two.step(rl.RoundRows(rows, {}), lr=0.0, drop_zero=False)
+    finally:
+        backend.close()
+    assert got["forward_passes"] == expected["forward_passes"]
+    assert got["weight"] == expected["weight"]
+    assert got["masked"] == pytest.approx(expected["masked"], rel=1e-12)
+    assert got["masked_share"] == pytest.approx(expected["masked_share"], rel=1e-12)
+
+
+def test_a_run_can_start_from_a_saved_adapter_exactly(tmp_path, word_tokenizer, tiny_base, tiny_records):
+    """The held-out run starts from v12: round 0 must be that adapter tensor for tensor, and the optimizer must
+    still train it (the copy is in place)."""
+    recipe = pg_recipe(tmp_path, word_tokenizer, tiny_base)
+    first = rl.RLTrainer(recipe, backend_for("torch:cpu"), records_dir=tiny_records)
+    first.step(rl.RoundRows(rows_for(first), {}), lr=5e-3)  # move it away from the fresh start
+    first.save(tmp_path / "start")
+    want = lora_state(first)
+
+    second = rl.RLTrainer(recipe, backend_for("torch:cpu"), records_dir=tiny_records, init_adapter=tmp_path / "start")
+    got = lora_state(second)
+    assert second.init["tensors"] == len(want) and set(got) == set(want)
+    assert all(torch.equal(want[n], got[n]) for n in want)
+    out = second.step(rl.RoundRows(rows_for(second), {}), lr=5e-3)
+    assert out["grad_norm"] > 0 and any(not torch.equal(got[n], p) for n, p in lora_state(second).items())
+
+
+def test_a_start_adapter_of_another_shape_is_refused(tmp_path, word_tokenizer, tiny_base, tiny_records):
+    import dataclasses
+
+    recipe = pg_recipe(tmp_path, word_tokenizer, tiny_base)
+    rl.RLTrainer(recipe, backend_for("torch:cpu"), records_dir=tiny_records).save(tmp_path / "start")
+    other = dataclasses.replace(recipe, params=dataclasses.replace(recipe.params, rank=recipe.params.rank * 2))
+    with pytest.raises(ValueError, match="rank/alpha/targets"):
+        rl.RLTrainer(other, backend_for("torch:cpu"), records_dir=tiny_records, init_adapter=tmp_path / "start")
+
+
+def test_the_warm_step_lowers_the_loss_on_its_rows(trainer):
+    rows = rows_for(trainer, n=8, adv=0.0)
+    before = [sum(own_logprobs(trainer, r.ids, r.sampled)) for r in rows]
+    out = trainer.sft(rl.RoundRows(rows, {}), lr=5e-3, epochs=3, rows_per_step=4)
+    after = [sum(own_logprobs(trainer, r.ids, r.sampled)) for r in rows]
+    assert len(out["steps"]) == 6 and out["steps"][-1]["loss"] < out["steps"][0]["loss"]
+    assert sum(after) > sum(before)

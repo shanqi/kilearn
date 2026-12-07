@@ -1,0 +1,241 @@
+"""Model definitions under HF names, and the strict loader (spec F4).
+
+The HF checkpoint is the model: the training definition is the HF `transformers` class for the architecture.
+"""
+
+from __future__ import annotations
+
+import functools
+import sys
+from dataclasses import dataclass
+from typing import Mapping
+
+import torch
+from torch import nn
+from torch.distributed.fsdp import FSDPModule
+from transformers import AutoConfig, AutoModelForCausalLM, PretrainedConfig
+from transformers.initialization import no_init_weights
+
+from kilearn import manifest as mf
+
+__all__ = ["Recompute", "StrictLoadError", "architecture", "build", "config_sha256", "load_state_strict",
+           "recompute_layers", "recomputed", "stored_state"]
+
+
+class StrictLoadError(RuntimeError):
+    def __init__(self, mismatches: list[mf.Mismatch]):
+        self.mismatches = mismatches
+        super().__init__("strict load refused:\n  " + "\n  ".join(map(str, mismatches)))
+
+
+def build(config: PretrainedConfig | Mapping, *, dtype: torch.dtype = torch.float32, seed: int = 0,
+          init: bool = True) -> nn.Module:
+    """The HF class for `config`, with seeded random weights. `init=False` leaves every tensor as allocated, for a
+    caller about to strict-load all of them: drawing nine billion random numbers to overwrite them took minutes
+    of every start on a 9B model."""
+    if not isinstance(config, PretrainedConfig):
+        config = AutoConfig.for_model(**dict(config))
+    torch.manual_seed(seed)
+    if init:
+        return _guard_linear_attention(AutoModelForCausalLM.from_config(config, dtype=dtype))
+    with no_init_weights():
+        model = AutoModelForCausalLM.from_config(config, dtype=dtype)
+    model.tie_weights()  # skipped with the initialisation: without it a tied configuration comes back with two tables
+    return _guard_linear_attention(model)
+
+
+_FLA_ON_CPU = ("flash-linear-attention is loaded, so transformers sends {layer}'s linear attention to its Triton "
+               "kernels on every device, and Triton cannot run CPU tensors. Run CPU work (the tests, the onboarding "
+               "gates, a release's fingerprint) in an environment without flash-linear-attention.")
+
+
+_REFUSING: dict[type, type] = {}  # a transformers layer class -> its subclass that refuses CPU inputs, one a process
+
+
+def _refusing_cpu(cls: type) -> type:
+    """A subclass of `cls` (a gated-delta-rule layer's transformers class) whose forward refuses a CPU input and
+    otherwise runs `cls.forward`, as it was. It keeps the name, module and qualified name of `cls`, so whatever reads a
+    layer's class by name (the fp32 islands, the support records, kilearn-run's compiled classes) reads the same, and
+    it is made once per class, so every guarded layer of a class shares one (a compiled forward is reused)."""
+    if cls not in _REFUSING:
+        forward = cls.forward
+
+        @functools.wraps(forward)
+        def refusing(self, *args, **kwargs):
+            hidden = args[0] if args else kwargs.get("hidden_states")
+            if isinstance(hidden, torch.Tensor) and hidden.device.type == "cpu":
+                raise RuntimeError(_FLA_ON_CPU.format(layer=cls.__name__))
+            return forward(self, *args, **kwargs)
+
+        _REFUSING[cls] = type(cls.__name__, (cls,), {"forward": refusing, "__module__": cls.__module__,
+                                                     "__qualname__": cls.__qualname__, "__doc__": cls.__doc__,
+                                                     "_kilearn_refuses_cpu": True})
+    return _REFUSING[cls]
+
+
+def _guard_linear_attention(model: nn.Module) -> nn.Module:
+    """With flash-linear-attention loaded (transformers imports it as `fla` when the model's module is imported and
+    then uses it for every gated-delta-rule layer, on every device), a CPU forward of such a layer fails deep in Triton
+    ("Pointer argument cannot be accessed from Triton (cpu tensor?)"). Each such layer of `model` refuses it instead,
+    with the reason: the layer, and no other, is given its class's refusing subclass (_refusing_cpu), as torch's
+    fully_shard gives a module its FSDP subclass. Every forward of the layer reaches the refusal, whatever path called
+    it: through the model, `layer.forward(...)` directly (no hook runs there), a wrapper that kept `layer.forward`
+    (accelerate's hooks, kilearn's fp32 islands), a compiled forward, or a deep copy of the model. transformers is
+    left as it was, its functions and classes, and so is every model in the process that kilearn did not load: they
+    run as transformers built them (on CPU, into Triton). Not a replaced `forward` on the instance: kilearn-run's
+    compile option refuses a module that has one. Without `fla` loaded nothing changes: the model is as built."""
+    if "fla" not in sys.modules:
+        return model
+    for layer in model.modules():
+        cls = type(layer)
+        if cls.__name__.endswith("GatedDeltaNet") and not getattr(cls, "_kilearn_refuses_cpu", False):
+            layer.__class__ = _refusing_cpu(cls)
+    return model
+
+
+@dataclass(frozen=True)
+class Recompute:
+    """Which decoder layers make their activations again in the backward pass: one pattern, two ways to say it,
+    one meaning. Layers are counted as transformers counts them for its `every_n_layers`: the model's
+    `GradientCheckpointingLayer`s in the order of `model.modules()`, from 0.
+
+    - `every=N`: layers 0, N, 2N, ... recompute, and the others keep their activations. `every=1` is every layer.
+    - `keep_every=K`: layers 0, K, 2K, ... keep their activations, and every other layer recomputes. K is 2 or
+      more: K = 1 would keep every layer, and recompute none.
+
+    The two are complements, not synonyms: `every=2` recomputes layers 0 and 2 of four, `keep_every=2` layers 1
+    and 3. Exactly one is given."""
+
+    every: int | None = None
+    keep_every: int | None = None
+
+    def __post_init__(self):
+        if (self.every is None) == (self.keep_every is None):
+            raise ValueError("a recompute pattern is one of every=N or keep_every=K")
+        if self.every is not None and (type(self.every) is not int or self.every < 1):
+            raise ValueError("recompute every n-th layer: n is a positive integer")
+        if self.keep_every is not None and (type(self.keep_every) is not int or self.keep_every < 2):
+            raise ValueError("keep every k-th layer and recompute the others: k is an integer, 2 or more")
+
+    def recomputes(self, index: int) -> bool:
+        """Whether layer `index` (counted as above) recomputes its activations."""
+        return index % self.every == 0 if self.every is not None else index % self.keep_every != 0
+
+    def layers(self, count: int) -> tuple[int, ...]:
+        """The layers that recompute, of a model with `count`: what `recomputed` reads back once it is applied."""
+        return tuple(i for i in range(count) if self.recomputes(i))
+
+    def record(self) -> dict:
+        """The pattern as it was given, for a run's record: {"every": N} or {"keep_every": K}."""
+        return {"every": self.every} if self.every is not None else {"keep_every": self.keep_every}
+
+
+def recompute_layers(model: nn.Module, every: int | None = None, *, keep_every: int | None = None) -> int:
+    """Make the decoder layers `Recompute(every=every)` or `Recompute(keep_every=keep_every)` names keep only their
+    input through a training forward and make their activations again in the backward pass (Hugging Face's
+    gradient checkpointing, torch's `checkpoint`), and return how many layers do so. With neither, every layer
+    does (`every=1`). One more forward of those layers a step buys back nearly all they kept: what is left is a
+    hidden state a layer, the head, and one layer's activations at a time.
+
+    Without re-entrant autograd: the re-entrant form gives a layer whose input needs no gradient — the first, under
+    a frozen embedding — no gradients at all. It acts in training mode only, and a model with no such layer, or a
+    pattern that leaves none of its layers recomputing, is refused rather than run as before under the option's
+    name. `recomputed(model)` reads back which layers do."""
+    from transformers.modeling_layers import GradientCheckpointingLayer
+
+    pattern = Recompute(every=1 if every is None and keep_every is None else every, keep_every=keep_every)
+    if not getattr(model, "supports_gradient_checkpointing", False):
+        raise ValueError(f"{type(model).__name__} has no layers that recompute their activations")
+    every = pattern.every or 1  # keep_every: every layer first, then the kept ones are set back below
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False}, every_n_layers=every)
+    layers = [m for m in model.modules() if isinstance(m, GradientCheckpointingLayer)]
+    if pattern.keep_every is not None:
+        for i, layer in enumerate(layers):
+            layer.gradient_checkpointing = pattern.recomputes(i)
+    count = sum(bool(m.gradient_checkpointing) for m in layers)
+    if not count:
+        raise ValueError(f"{type(model).__name__} has no layers that recompute their activations")
+    return count
+
+
+def recomputed(model: nn.Module) -> tuple[int, ...]:
+    """The decoder layers that recompute their activations in a training pass, counted as `Recompute` counts them:
+    read from the model, so what a run records is what it ran. Empty where none does."""
+    from transformers.modeling_layers import GradientCheckpointingLayer
+
+    layers = [m for m in model.modules() if isinstance(m, GradientCheckpointingLayer)]
+    return tuple(i for i, m in enumerate(layers) if m.gradient_checkpointing)
+
+
+def architecture(model: nn.Module) -> str:
+    """The name of the HF class the model is built from: what a manifest, a support record and a declaration are
+    keyed by. torch's fully_shard regroups a module under a subclass it names FSDP<Class> (kilearn/mesh.py); the
+    architecture is the class underneath, and a sharded model is the model it was."""
+    return next(c for c in type(model).__mro__ if not issubclass(c, FSDPModule)).__name__
+
+
+def stored_state(model: nn.Module) -> dict[str, torch.Tensor]:
+    """The tensors a checkpoint stores: the model's state_dict with aliases (tied weights) kept once (F1 rule 2)."""
+    out: dict[str, torch.Tensor] = {}
+    seen: set[tuple[int, int]] = set()
+    for name, t in model.state_dict().items():
+        key = (t.untyped_storage().data_ptr(), t.storage_offset())
+        if t.numel():  # every empty tensor reports storage 0: it aliases nothing, so each is stored under its name
+            if key in seen:
+                continue
+            seen.add(key)
+        out[name] = t
+    return out
+
+
+def config_sha256(config: PretrainedConfig | Mapping) -> str:
+    """Identity of the realized configuration, independent of its serialization defaults and source location."""
+    if not isinstance(config, PretrainedConfig):
+        config = AutoConfig.for_model(**dict(config))
+    data = config.to_dict()
+    # These describe serialization/provenance; the actual architecture is checked separately. Behavioral options,
+    # including dtype, dropout and positional settings, remain part of the identity.
+    for name in ("_name_or_path", "_commit_hash", "transformers_version", "architectures"):
+        data.pop(name, None)
+    return mf.sha256_bytes(mf.canonical_json(data))
+
+
+def verify_base(model: nn.Module, base_manifest: Mapping) -> None:
+    """Match the actual base tensors and realized config to a valid checkpoint identity before using an adapter."""
+    mf.validate(base_manifest)
+    if base_manifest["kind"] not in ("checkpoint", "export"):
+        raise ValueError("an adapter base identity must describe a checkpoint or export")
+    expected_model = base_manifest["model"]
+    if not expected_model.get("runtime_config_sha256"):
+        raise ValueError("base manifest has no realized model configuration identity; re-export it")
+    state = mf.tensor_entries({n: t for n, t in stored_state(model).items()
+                               if ".lora_A." not in n and ".lora_B." not in n})
+    mismatches = mf.diff_tensors(base_manifest["tensors"], state)
+    for name, actual in (("architecture", architecture(model)), ("runtime_config_sha256", config_sha256(model.config))):
+        if expected_model[name] != actual:
+            mismatches.append(mf.Mismatch("field", f"base.model.{name}", expected_model[name], actual))
+    if mismatches:
+        raise StrictLoadError(mismatches)
+
+
+def _described(state: Mapping[str, torch.Tensor]) -> dict[str, dict]:
+    """Each tensor's dtype and shape, as a manifest entry has them: what a strict load compares (no content hash)."""
+    return {n: {"dtype": str(t.dtype).removeprefix("torch."), "shape": list(t.shape)} for n, t in state.items()}
+
+
+def load_state_strict(model: nn.Module, tensors: Mapping[str, torch.Tensor]) -> None:
+    """Copy `tensors` into `model` only if names, shapes and dtypes match exactly. Never partial, never cast. Content
+    is not compared here (the caller verified it, as checkpoint.load does), so nothing is hashed: hashing the built
+    model and the tensors, as this did, read every byte twice more for a comparison that ignored the hashes."""
+    state = stored_state(model)
+    meta = sorted(n for n, t in (*state.items(), *tensors.items()) if t.is_meta)
+    if meta:  # a copy into or out of a meta tensor moves nothing: refused, not taken for a load
+        raise ValueError(f"a strict load needs materialized tensors; on the meta device: {meta[:3]}"
+                         f"{' ...' if len(meta) > 3 else ''}")
+    mismatches = mf.diff_tensors(_described(state), _described(tensors), content=False)
+    if mismatches:
+        raise StrictLoadError(mismatches)
+    state = stored_state(model)
+    with torch.no_grad():
+        for name, t in tensors.items():
+            state[name].copy_(t)

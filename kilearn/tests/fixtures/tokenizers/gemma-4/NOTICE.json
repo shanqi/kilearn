@@ -1,0 +1,29 @@
+{
+ "repository": "google/gemma-4-12b",
+ "revision": "1a2c7729392586f5ecddae8807ee2ef741eabb9a",
+ "license": "apache-2.0",
+ "fetched": "2026-11-07",
+ "files": {
+  "tokenizer.json": {
+   "sha256": "42cacba08980fc39bfe2c73cb8c4486b9d00f2f2671072c6cb9c45ee2c5cfaae",
+   "bytes": 32157657
+  },
+  "tokenizer_config.json": {
+   "sha256": "522a38334973725dba8f7c645195b19dda0c284f403f43273f77837679ba2eab",
+   "bytes": 888
+  },
+  "chat_template.jinja": {
+   "sha256": "ae53464bf3be25802b3a5b37def7fd89667067d7577049b3b2d74c4d8de4c6d4",
+   "bytes": 18683,
+   "repository": "google/gemma-4-12b-it",
+   "revision": "43c9d014b231474fa7212dbb48a762566c2b255d",
+   "why": "the base release ships no chat template; the instruction-tuned release's template is the recipe's choice. Its tokenizer.json differs from the base's by a few hundred bytes; the base tokenizer is kept here because the codec is the trained model's own tokenizer."
+  },
+  "LICENSE": {
+   "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+   "bytes": 11357,
+   "why": "the Apache License 2.0 that `license` names, as the Apache Software Foundation publishes it (LICENSE-2.0.txt); not a copy taken from the release's repository"
+  }
+ },
+ "omitted": "processor, generation and model files; the base release ships no chat template (see chat_template.jinja)"
+}

@@ -1,0 +1,1211 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:kiln:cloud:contracts:1",
+  "$defs": {
+    "artifact": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "const": "kiln.cloud.artifact/1"
+        },
+        "kind": {
+          "enum": [
+            "checkpoint",
+            "export",
+            "adapter",
+            "dataset",
+            "tokenizer",
+            "chat_template",
+            "evidence"
+          ]
+        },
+        "digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+        }
+      },
+      "required": [
+        "schema",
+        "kind",
+        "digest"
+      ],
+      "additionalProperties": false
+    },
+    "runtime": {
+      "type": "object",
+      "properties": {
+        "source_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+        },
+        "environment_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+        },
+        "image_digest": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "source_digest",
+        "environment_digest",
+        "image_digest"
+      ],
+      "additionalProperties": false
+    },
+    "resources": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "enum": [
+            "cpu",
+            "mps",
+            "cuda"
+          ]
+        },
+        "nodes": {
+          "const": 1
+        },
+        "accelerators": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "cpu_cores": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "memory_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "accelerator_memory_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      },
+      "required": [
+        "device",
+        "nodes",
+        "accelerators",
+        "cpu_cores",
+        "memory_bytes",
+        "accelerator_memory_bytes"
+      ],
+      "additionalProperties": false
+    },
+    "full": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "Full"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "additionalProperties": false
+    },
+    "subset": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "Subset"
+        },
+        "names": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^[^\\s\\x00-\\x1f\\x7f](?:[^\\x00-\\x1f\\x7f]*[^\\s\\x00-\\x1f\\x7f])?(?![\\s\\S])"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "type",
+        "names"
+      ],
+      "additionalProperties": false
+    },
+    "lora": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "LoRA"
+        },
+        "targets": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^[^\\s\\x00-\\x1f\\x7f](?:[^\\x00-\\x1f\\x7f]*[^\\s\\x00-\\x1f\\x7f])?(?![\\s\\S])"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "rank": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "alpha": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "type",
+        "targets",
+        "rank",
+        "alpha"
+      ],
+      "additionalProperties": false
+    },
+    "slot": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "Slot"
+        },
+        "rank": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "alpha": {
+          "type": "number"
+        },
+        "seed": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        }
+      },
+      "required": [
+        "type",
+        "rank",
+        "alpha",
+        "seed"
+      ],
+      "additionalProperties": false
+    },
+    "bank": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "Bank"
+        },
+        "targets": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^[^\\s\\x00-\\x1f\\x7f](?:[^\\x00-\\x1f\\x7f]*[^\\s\\x00-\\x1f\\x7f])?(?![\\s\\S])"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "slots": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/slot"
+          },
+          "minItems": 1
+        }
+      },
+      "required": [
+        "type",
+        "targets",
+        "slots"
+      ],
+      "additionalProperties": false
+    },
+    "params": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/full"
+        },
+        {
+          "$ref": "#/$defs/subset"
+        },
+        {
+          "$ref": "#/$defs/lora"
+        },
+        {
+          "$ref": "#/$defs/bank"
+        }
+      ]
+    },
+    "ce": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "CrossEntropy"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "additionalProperties": false
+    },
+    "pg": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "PolicyGradient"
+        },
+        "low": {
+          "type": "number",
+          "minimum": 0
+        },
+        "high": {
+          "type": "number",
+          "minimum": 0
+        },
+        "aggregation": {
+          "enum": [
+            "token",
+            "constant"
+          ]
+        }
+      },
+      "required": [
+        "type",
+        "low",
+        "high",
+        "aggregation"
+      ],
+      "additionalProperties": false
+    },
+    "optimizer": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "AdamW"
+        },
+        "lr": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "betas": {
+          "type": "array",
+          "prefixItems": [
+            {
+              "type": "number",
+              "minimum": 0,
+              "exclusiveMaximum": 1
+            },
+            {
+              "type": "number",
+              "minimum": 0,
+              "exclusiveMaximum": 1
+            }
+          ],
+          "items": false,
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "eps": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "weight_decay": {
+          "type": "number",
+          "minimum": 0
+        },
+        "amsgrad": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "type",
+        "lr",
+        "betas",
+        "eps",
+        "weight_decay",
+        "amsgrad"
+      ],
+      "additionalProperties": false
+    },
+    "resume": {
+      "type": "object",
+      "properties": {
+        "checkpoint": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/artifact"
+            },
+            {
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "checkpoint",
+                    "adapter"
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        "state_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+        },
+        "step": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "data_position_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+        }
+      },
+      "required": [
+        "checkpoint",
+        "state_digest",
+        "step",
+        "data_position_digest"
+      ],
+      "additionalProperties": false
+    },
+    "training": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "const": "kiln.cloud.training/1"
+        },
+        "runtime": {
+          "$ref": "#/$defs/runtime"
+        },
+        "base": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/artifact"
+            },
+            {
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "checkpoint",
+                    "export"
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        "data": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/artifact"
+            },
+            {
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "dataset"
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        "tokenizer": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/artifact"
+            },
+            {
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "tokenizer"
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        "chat_template": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/artifact"
+            },
+            {
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "chat_template"
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        "params": {
+          "$ref": "#/$defs/params"
+        },
+        "signals": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              {
+                "$ref": "#/$defs/ce"
+              },
+              {
+                "$ref": "#/$defs/pg"
+              }
+            ]
+          },
+          "minItems": 1
+        },
+        "optimizer": {
+          "$ref": "#/$defs/optimizer"
+        },
+        "precision": {
+          "enum": [
+            "fp32",
+            "bf16"
+          ]
+        },
+        "seed": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "batch_size": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "sequence_length": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "micro_batches": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "steps": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "max_grad_norm": {
+          "anyOf": [
+            {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "deterministic_algorithms": {
+          "type": "boolean"
+        },
+        "resume": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/resume"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "resources": {
+          "$ref": "#/$defs/resources"
+        }
+      },
+      "required": [
+        "schema",
+        "runtime",
+        "base",
+        "data",
+        "tokenizer",
+        "chat_template",
+        "params",
+        "signals",
+        "optimizer",
+        "precision",
+        "seed",
+        "batch_size",
+        "sequence_length",
+        "micro_batches",
+        "steps",
+        "max_grad_norm",
+        "deterministic_algorithms",
+        "resume",
+        "resources"
+      ],
+      "additionalProperties": false
+    },
+    "engine": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "enum": [
+            "transformers",
+            "vllm"
+          ]
+        },
+        "version": {
+          "type": "string",
+          "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(?:[a-zA-Z0-9.+-]+)?(?![\\s\\S])"
+        },
+        "attention_backend": {
+          "enum": [
+            "eager",
+            "sdpa",
+            "flash_attention_2",
+            "FLASH_ATTN",
+            "FLASHINFER"
+          ]
+        },
+        "max_model_length": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "tensor_parallel_size": {
+          "const": 1
+        },
+        "use_kv_cache": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "name",
+        "version",
+        "attention_backend",
+        "max_model_length",
+        "tensor_parallel_size",
+        "use_kv_cache"
+      ],
+      "additionalProperties": false
+    },
+    "generation": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "enum": [
+            "greedy",
+            "sample"
+          ]
+        },
+        "max_new_tokens": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "temperature": {
+          "type": "number",
+          "minimum": 0
+        },
+        "top_p": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 1
+        },
+        "top_k": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "seed": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        }
+      },
+      "required": [
+        "mode",
+        "max_new_tokens",
+        "temperature",
+        "top_p",
+        "top_k",
+        "seed"
+      ],
+      "additionalProperties": false
+    },
+    "serving": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "const": "kiln.cloud.serving/1"
+        },
+        "runtime": {
+          "$ref": "#/$defs/runtime"
+        },
+        "base": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/artifact"
+            },
+            {
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "checkpoint",
+                    "export"
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        "adapter": {
+          "anyOf": [
+            {
+              "allOf": [
+                {
+                  "$ref": "#/$defs/artifact"
+                },
+                {
+                  "properties": {
+                    "kind": {
+                      "enum": [
+                        "adapter"
+                      ]
+                    }
+                  }
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tokenizer": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/artifact"
+            },
+            {
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "tokenizer"
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        "chat_template": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/artifact"
+            },
+            {
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "chat_template"
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        "precision": {
+          "enum": [
+            "fp32",
+            "bf16"
+          ]
+        },
+        "engine": {
+          "$ref": "#/$defs/engine"
+        },
+        "generation": {
+          "$ref": "#/$defs/generation"
+        },
+        "replicas": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "readiness": {
+          "type": "object",
+          "properties": {
+            "verify_artifact": {
+              "const": true
+            },
+            "verify_fingerprint": {
+              "const": true
+            },
+            "probe": {
+              "allOf": [
+                {
+                  "$ref": "#/$defs/artifact"
+                },
+                {
+                  "properties": {
+                    "kind": {
+                      "enum": [
+                        "dataset"
+                      ]
+                    }
+                  }
+                }
+              ]
+            },
+            "timeout_seconds": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            }
+          },
+          "required": [
+            "verify_artifact",
+            "verify_fingerprint",
+            "probe",
+            "timeout_seconds"
+          ],
+          "additionalProperties": false
+        },
+        "resources": {
+          "$ref": "#/$defs/resources"
+        }
+      },
+      "required": [
+        "schema",
+        "runtime",
+        "base",
+        "adapter",
+        "tokenizer",
+        "chat_template",
+        "precision",
+        "engine",
+        "generation",
+        "replicas",
+        "readiness",
+        "resources"
+      ],
+      "additionalProperties": false
+    },
+    "target": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "const": "kiln.cloud.target/1"
+        },
+        "name": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}(?![\\s\\S])"
+        },
+        "provider": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]{0,62}(?![\\s\\S])"
+        },
+        "backend": {
+          "enum": [
+            "process",
+            "kubernetes"
+          ]
+        },
+        "region": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^[^\\s\\x00-\\x1f\\x7f](?:[^\\x00-\\x1f\\x7f]*[^\\s\\x00-\\x1f\\x7f])?(?![\\s\\S])"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "cluster": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^[^\\s\\x00-\\x1f\\x7f](?:[^\\x00-\\x1f\\x7f]*[^\\s\\x00-\\x1f\\x7f])?(?![\\s\\S])"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "namespace": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}(?![\\s\\S])"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "service_account": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}(?![\\s\\S])"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "image_repository": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^[^\\s\\x00-\\x1f\\x7f](?:[^\\x00-\\x1f\\x7f]*[^\\s\\x00-\\x1f\\x7f])?(?![\\s\\S])"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "artifact_root": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f](?:[^\\x00-\\x1f\\x7f]*[^\\s\\x00-\\x1f\\x7f])?(?![\\s\\S])"
+        },
+        "accelerator_model": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^[^\\s\\x00-\\x1f\\x7f](?:[^\\x00-\\x1f\\x7f]*[^\\s\\x00-\\x1f\\x7f])?(?![\\s\\S])"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "resources": {
+          "$ref": "#/$defs/resources"
+        }
+      },
+      "required": [
+        "schema",
+        "name",
+        "provider",
+        "backend",
+        "region",
+        "cluster",
+        "namespace",
+        "service_account",
+        "image_repository",
+        "artifact_root",
+        "accelerator_model",
+        "resources"
+      ],
+      "additionalProperties": false
+    },
+    "binding": {
+      "type": "object",
+      "properties": {
+        "artifact": {
+          "$ref": "#/$defs/artifact"
+        },
+        "uri": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f](?:[^\\x00-\\x1f\\x7f]*[^\\s\\x00-\\x1f\\x7f])?(?![\\s\\S])"
+        }
+      },
+      "required": [
+        "artifact",
+        "uri"
+      ],
+      "additionalProperties": false
+    },
+    "request": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "const": "kiln.cloud.request/1"
+        },
+        "workload": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/training"
+            },
+            {
+              "$ref": "#/$defs/serving"
+            }
+          ]
+        },
+        "target": {
+          "$ref": "#/$defs/target"
+        },
+        "submission_key": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}(?![\\s\\S])"
+        },
+        "inputs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/binding"
+          },
+          "minItems": 1
+        }
+      },
+      "required": [
+        "schema",
+        "workload",
+        "target",
+        "submission_key",
+        "inputs"
+      ],
+      "additionalProperties": false
+    },
+    "observed": {
+      "type": "object",
+      "properties": {
+        "source_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+        },
+        "environment_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+        },
+        "image_digest": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "python_version": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f](?:[^\\x00-\\x1f\\x7f]*[^\\s\\x00-\\x1f\\x7f])?(?![\\s\\S])"
+        },
+        "engine_version": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^[^\\s\\x00-\\x1f\\x7f](?:[^\\x00-\\x1f\\x7f]*[^\\s\\x00-\\x1f\\x7f])?(?![\\s\\S])"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "device": {
+          "enum": [
+            "cpu",
+            "mps",
+            "cuda"
+          ]
+        },
+        "accelerator_model": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^[^\\s\\x00-\\x1f\\x7f](?:[^\\x00-\\x1f\\x7f]*[^\\s\\x00-\\x1f\\x7f])?(?![\\s\\S])"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "accelerators": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "driver_version": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^[^\\s\\x00-\\x1f\\x7f](?:[^\\x00-\\x1f\\x7f]*[^\\s\\x00-\\x1f\\x7f])?(?![\\s\\S])"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "runtime_version": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^[^\\s\\x00-\\x1f\\x7f](?:[^\\x00-\\x1f\\x7f]*[^\\s\\x00-\\x1f\\x7f])?(?![\\s\\S])"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "source_digest",
+        "environment_digest",
+        "image_digest",
+        "python_version",
+        "engine_version",
+        "device",
+        "accelerator_model",
+        "accelerators",
+        "driver_version",
+        "runtime_version"
+      ],
+      "additionalProperties": false
+    },
+    "receipt": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "const": "kiln.cloud.receipt/1"
+        },
+        "request": {
+          "$ref": "#/$defs/request"
+        },
+        "attempt_id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}(?![\\s\\S])"
+        },
+        "status": {
+          "enum": [
+            "succeeded",
+            "failed",
+            "cancelled"
+          ]
+        },
+        "started_at": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f](?:[^\\x00-\\x1f\\x7f]*[^\\s\\x00-\\x1f\\x7f])?(?![\\s\\S])"
+        },
+        "finished_at": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f](?:[^\\x00-\\x1f\\x7f]*[^\\s\\x00-\\x1f\\x7f])?(?![\\s\\S])"
+        },
+        "observed": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/observed"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "outputs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/artifact"
+          },
+          "minItems": 0,
+          "uniqueItems": true
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "allOf": [
+              {
+                "$ref": "#/$defs/artifact"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": [
+                      "evidence"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          "minItems": 0,
+          "uniqueItems": true
+        },
+        "error": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "code": {
+                  "type": "string",
+                  "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}(?![\\s\\S])"
+                },
+                "message": {
+                  "type": "string",
+                  "minLength": 1,
+                  "pattern": "^[^\\s\\x00-\\x1f\\x7f](?:[^\\x00-\\x1f\\x7f]*[^\\s\\x00-\\x1f\\x7f])?(?![\\s\\S])"
+                }
+              },
+              "required": [
+                "code",
+                "message"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "schema",
+        "request",
+        "attempt_id",
+        "status",
+        "started_at",
+        "finished_at",
+        "observed",
+        "outputs",
+        "evidence",
+        "error"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "oneOf": [
+    {
+      "$ref": "#/$defs/artifact"
+    },
+    {
+      "$ref": "#/$defs/training"
+    },
+    {
+      "$ref": "#/$defs/serving"
+    },
+    {
+      "$ref": "#/$defs/target"
+    },
+    {
+      "$ref": "#/$defs/request"
+    },
+    {
+      "$ref": "#/$defs/receipt"
+    }
+  ]
+}

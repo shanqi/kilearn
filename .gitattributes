@@ -1,0 +1,5 @@
+kilearn/tests/fixtures/tokenizers/*/tokenizer.json -diff
+# Build stamps: `git archive <commit>` writes the commit into each, so a wheel built from it names its code
+# (kilearn_run.run.environment). In a checkout they hold git's placeholder.
+kilearn/kilearn/_build.json export-subst
+run/kilearn_run/_build.json export-subst

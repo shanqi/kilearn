@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Training runs</title>
+<style>
+:root {
+  color-scheme: light;
+  --page: #f9f9f7; --surface: #fcfcfb; --ink: #0b0b0b; --ink-2: #52514e; --muted: #898781;
+  --hairline: rgba(11, 11, 11, 0.10); --rule: #e1e0d9; --grid: #ecebe6;
+  --good: #0ca30c; --warning: #fab219; --serious: #ec835a; --critical: #d03b3b;
+  --s1: #2a78d6; --s2: #eb6834; --s3: #1baf7a; --s4: #eda100; --s5: #e87ba4; --s6: #008300; --s7: #6250d6; --s8: #e34948;
+  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --page: #0d0d0d; --surface: #1a1a19; --ink: #f0efec; --ink-2: #c3c2b7; --muted: #8e8d86;
+    --hairline: rgba(255, 255, 255, 0.10); --rule: #2c2c2a; --grid: #262624;
+    --s1: #3987e5; --s2: #d95926; --s3: #199e70; --s4: #c98500; --s5: #d55181; --s6: #008300; --s7: #9085e9; --s8: #e66767;
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --page: #0d0d0d; --surface: #1a1a19; --ink: #f0efec; --ink-2: #c3c2b7; --muted: #8e8d86;
+  --hairline: rgba(255, 255, 255, 0.10); --rule: #2c2c2a; --grid: #262624;
+  --s1: #3987e5; --s2: #d95926; --s3: #199e70; --s4: #c98500; --s5: #d55181; --s6: #008300; --s7: #9085e9; --s8: #e66767;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--ink); font: 14px/1.45 var(--sans); }
+.wrap { max-width: 1180px; margin: 0 auto; padding: 24px max(16px, env(safe-area-inset-left)) 48px; display: grid; gap: 22px; }
+.wrap > * { min-width: 0; }
+header { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 6px 16px; }
+h1 { margin: 0; font-size: 22px; font-weight: 650; }
+h2 { margin: 0; font-size: 16px; font-weight: 650; }
+h3 { margin: 0 0 6px; font-size: 12px; font-weight: 600; color: var(--ink-2); text-transform: none; }
+.meta { color: var(--ink-2); margin: 0; font-size: 12px; }
+.mono { font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere; }
+.card { background: var(--surface); border: 1px solid var(--hairline); border-radius: 10px; padding: 16px; display: grid; gap: 14px; }
+.card-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 6px 16px; }
+.line { display: flex; flex-wrap: wrap; gap: 4px 14px; align-items: center; color: var(--ink-2); font-size: 12px; }
+.pill { display: inline-flex; align-items: center; gap: 6px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--hairline); font-size: 12px; color: var(--ink); }
+.pill .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+.pill.running .dot { background: var(--s1); } .pill.finished .dot { background: var(--good); }
+.pill.failed .dot { background: var(--critical); } .pill.stale .dot { background: var(--warning); }
+.verdict { font-weight: 650; }
+.verdict.CONVERGING { color: var(--good); } .verdict.DIVERGING { color: var(--critical); }
+.verdict.FLAT { color: var(--serious); } .verdict.INCONCLUSIVE { color: var(--ink-2); }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; }
+.tile { border: 1px solid var(--hairline); border-radius: 8px; padding: 10px 12px; display: grid; gap: 2px; }
+.tile .label { font-size: 12px; color: var(--ink-2); }
+.tile .value { font-size: 20px; font-weight: 600; }
+.tile .sub { font-size: 12px; color: var(--muted); }
+.charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px; }
+.chart { display: grid; gap: 4px; min-width: 0; }
+.chart svg { width: 100%; height: 190px; display: block; overflow: visible; }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; color: var(--ink-2); }
+.legend span::before { content: ""; display: inline-block; width: 12px; height: 2px; vertical-align: middle; margin-right: 6px; background: currentColor; }
+.legend span { color: var(--ink-2); } .legend span i { font-style: normal; }
+.tip { position: fixed; pointer-events: none; background: var(--surface); border: 1px solid var(--hairline); border-radius: 6px; padding: 6px 8px; font-size: 12px; box-shadow: 0 2px 8px rgba(0,0,0,0.12); display: none; z-index: 10; }
+.text { font-size: 13px; color: var(--ink-2); margin: 0; }
+details summary { cursor: pointer; color: var(--ink-2); font-size: 12px; }
+table { border-collapse: collapse; font-size: 12px; } td, th { padding: 2px 10px 2px 0; text-align: left; vertical-align: top; }
+th { color: var(--ink-2); font-weight: 600; } td.num { font-variant-numeric: tabular-nums; }
+.empty { color: var(--ink-2); }
+.axis text { fill: var(--muted); font-size: 11px; font-family: var(--sans); }
+.axis line, .axis path { stroke: var(--grid); stroke-width: 1; shape-rendering: crispEdges; }
+.series path { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.marker { stroke: var(--surface); stroke-width: 2; }
+.endlabel { fill: var(--ink-2); font-size: 11px; }
+.crosshair { stroke: var(--muted); stroke-width: 1; stroke-dasharray: none; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div><h1>Training runs</h1><p class="meta" id="meta">loading…</p></div>
+    <p class="meta" id="roots"></p>
+  </header>
+  <div id="groups"></div>
+</div>
+<div class="tip" id="tip"></div>
+<script>
+const SERIES = ["--s1","--s2","--s3","--s4","--s5","--s6","--s7","--s8"];
+const fmt = {
+  n(v, d) { if (v == null || Number.isNaN(v)) return "—"; const a = Math.abs(v); if (d != null) return v.toFixed(d);
+            if (a >= 1000) return v.toLocaleString(undefined, {maximumFractionDigits: 0}); if (a >= 10) return v.toFixed(2); if (a >= 0.01) return v.toFixed(4); return v.toExponential(2); },
+  compact(v) { if (v == null) return "—"; if (v >= 1e9) return (v/1e9).toFixed(2)+"B"; if (v >= 1e6) return (v/1e6).toFixed(1)+"M"; if (v >= 1e3) return (v/1e3).toFixed(1)+"K"; return String(v); },
+  dur(s) { if (s == null) return "—"; s = Math.round(s); if (s < 90) return s+" s"; const m = Math.round(s/60); if (m < 120) return m+" min"; return (m/60).toFixed(1)+" h"; },
+  time(t) { if (!t) return "—"; return new Date(t).toLocaleString(undefined, {hour12: false, month: "short", day: "numeric", hour: "2-digit", minute: "2-digit"}); },
+};
+function css(name) { return getComputedStyle(document.documentElement).getPropertyValue(name).trim(); }
+function niceTicks(lo, hi, n) {
+  if (!(hi > lo)) { hi = lo + 1; }
+  const span = hi - lo, raw = span / n, mag = Math.pow(10, Math.floor(Math.log10(raw)));
+  const step = [1, 2, 2.5, 5, 10].map(m => m * mag).find(s => span / s <= n) || 10 * mag;
+  const start = Math.ceil(lo / step) * step, ticks = [];
+  for (let v = start; v <= hi + 1e-9; v += step) ticks.push(+v.toFixed(10));
+  return ticks;
+}
+function lineChart(container, title, seriesList, opts = {}) {
+  // seriesList: [{name, points: [[x, y]...], color}] — one chart, one y axis, 2px lines, end markers, direct labels ≤ 4
+  const wrap = document.createElement("div"); wrap.className = "chart";
+  const h = document.createElement("h3"); h.textContent = title + (opts.unit ? " (" + opts.unit + ")" : ""); wrap.appendChild(h);
+  const svgNS = "http://www.w3.org/2000/svg", svg = document.createElementNS(svgNS, "svg");
+  const W = 520, H = 190, m = {t: 10, r: 64, b: 24, l: 46};
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`); svg.setAttribute("role", "img"); svg.setAttribute("aria-label", title);
+  const pts = seriesList.flatMap(s => s.points.filter(p => p[1] != null && Number.isFinite(p[1])));
+  if (!pts.length) { const e = document.createElement("p"); e.className = "empty"; e.textContent = "no data yet"; wrap.appendChild(e); container.appendChild(wrap); return; }
+  const xs = pts.map(p => p[0]), ys = pts.map(p => p[1]);
+  let x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
+  if (opts.zero) y0 = Math.min(0, y0);
+  if (x1 === x0) x1 = x0 + 1; if (y1 === y0) { y0 -= 0.5; y1 += 0.5; }
+  const pad = (y1 - y0) * 0.06; y0 -= pad; y1 += pad;
+  const X = x => m.l + (x - x0) / (x1 - x0) * (W - m.l - m.r), Y = y => H - m.b - (y - y0) / (y1 - y0) * (H - m.t - m.b);
+  const g = (cls) => { const e = document.createElementNS(svgNS, "g"); e.setAttribute("class", cls); svg.appendChild(e); return e; };
+  const axis = g("axis");
+  niceTicks(y0, y1, 4).forEach(v => { const l = document.createElementNS(svgNS, "line"); l.setAttribute("x1", m.l); l.setAttribute("x2", W - m.r); l.setAttribute("y1", Y(v)); l.setAttribute("y2", Y(v)); axis.appendChild(l);
+    const t = document.createElementNS(svgNS, "text"); t.setAttribute("x", m.l - 6); t.setAttribute("y", Y(v) + 4); t.setAttribute("text-anchor", "end"); t.textContent = fmt.n(v, opts.ydigits); axis.appendChild(t); });
+  niceTicks(x0, x1, 5).forEach(v => { const t = document.createElementNS(svgNS, "text"); t.setAttribute("x", X(v)); t.setAttribute("y", H - 6); t.setAttribute("text-anchor", "middle"); t.textContent = fmt.compact(v); axis.appendChild(t); });
+  const base = document.createElementNS(svgNS, "path"); base.setAttribute("d", `M${m.l},${H - m.b}H${W - m.r}`); axis.appendChild(base);
+  const sg = g("series");
+  seriesList.forEach((s, i) => {
+    const valid = s.points.filter(p => p[1] != null && Number.isFinite(p[1])); if (!valid.length) return;
+    const color = css(s.color || SERIES[i % SERIES.length]);
+    const d = valid.map((p, k) => (k ? "L" : "M") + X(p[0]).toFixed(1) + "," + Y(p[1]).toFixed(1)).join("");
+    const path = document.createElementNS(svgNS, "path"); path.setAttribute("d", d); path.setAttribute("stroke", color); sg.appendChild(path);
+    const last = valid[valid.length - 1];
+    const c = document.createElementNS(svgNS, "circle"); c.setAttribute("class", "marker"); c.setAttribute("cx", X(last[0])); c.setAttribute("cy", Y(last[1])); c.setAttribute("r", 4); c.setAttribute("fill", color); sg.appendChild(c);
+    if (seriesList.length <= 4) { const t = document.createElementNS(svgNS, "text"); t.setAttribute("class", "endlabel"); t.setAttribute("x", X(last[0]) + 7); t.setAttribute("y", Y(last[1]) + 4); t.textContent = fmt.n(last[1], opts.ydigits); sg.appendChild(t); }
+  });
+  // hover: nearest x, one tooltip listing every series' value there
+  const cross = document.createElementNS(svgNS, "line"); cross.setAttribute("class", "crosshair"); cross.setAttribute("y1", m.t); cross.setAttribute("y2", H - m.b); cross.style.display = "none"; svg.appendChild(cross);
+  const tip = document.getElementById("tip");
+  svg.addEventListener("mousemove", ev => {
+    const rect = svg.getBoundingClientRect(), fx = (ev.clientX - rect.left) / rect.width * W;
+    const xv = x0 + (fx - m.l) / (W - m.l - m.r) * (x1 - x0);
+    const rows = seriesList.map((s, i) => { const v = s.points.filter(p => p[1] != null); if (!v.length) return null; let best = v[0]; for (const p of v) if (Math.abs(p[0] - xv) < Math.abs(best[0] - xv)) best = p; return {s, i, p: best}; }).filter(Boolean);
+    if (!rows.length) return;
+    cross.setAttribute("x1", X(rows[0].p[0])); cross.setAttribute("x2", X(rows[0].p[0])); cross.style.display = "";
+    tip.style.display = "block"; tip.style.left = (ev.clientX + 12) + "px"; tip.style.top = (ev.clientY + 12) + "px";
+    tip.innerHTML = `<div class="mono">${opts.xlabel || "step"} ${fmt.compact(rows[0].p[0])}</div>` + rows.map(r => `<div><span style="display:inline-block;width:10px;height:2px;vertical-align:middle;background:${css(r.s.color || SERIES[r.i % SERIES.length])};margin-right:6px"></span>${r.s.name}: ${fmt.n(r.p[1], opts.ydigits)}</div>`).join("");
+  });
+  svg.addEventListener("mouseleave", () => { cross.style.display = "none"; tip.style.display = "none"; });
+  wrap.appendChild(svg);
+  if (seriesList.length >= 2) { const lg = document.createElement("div"); lg.className = "legend"; seriesList.forEach((s, i) => { const sp = document.createElement("span"); sp.style.color = css(s.color || SERIES[i % SERIES.length]); sp.innerHTML = `<i>${s.name}</i>`; lg.appendChild(sp); }); wrap.appendChild(lg); }
+  container.appendChild(wrap);
+}
+function tile(label, value, sub) { return `<div class="tile"><div class="label">${label}</div><div class="value">${value}</div>${sub ? `<div class="sub">${sub}</div>` : ""}</div>`; }
+function stateClass(v) { return v.stale ? "stale" : v.state; }
+function renderGroup(container, group) {
+  const v = group.main, runs = [v, ...group.controls];
+  const card = document.createElement("div"); card.className = "card";
+  const r = v.recipe, hw = v.hardware.device || r.backend, progress = v.steps ? `${v.step} / ${v.steps} steps` : `${v.step} steps`;
+  card.innerHTML = `
+    <div class="card-head">
+      <div><h2>${v.recipe.name || v.name}</h2><div class="line"><span class="mono">${v.name}</span>${group.controls.length ? `<span>+ ${group.controls.length} control run${group.controls.length > 1 ? "s" : ""}</span>` : ""}</div></div>
+      <div class="line"><span class="pill ${stateClass(v)}"><span class="dot"></span>${v.state}${v.stale ? " · no progress" : ""}</span>${v.verdict ? `<span class="verdict ${v.verdict}">${v.verdict}</span>` : ""}</div>
+    </div>
+    <div class="line">
+      <span>${hw}${v.hardware.memory_gb ? ` · ${v.hardware.memory_gb} GB` : ""}</span><span>${r.params}${r.rank ? ` rank ${r.rank}` : ""} · ${r.precision}${r.base_dtype && r.base_dtype !== "fp32" ? ` · base ${r.base_dtype}` : ""}</span>
+      <span>lr ${fmt.n(r.lr)} ${r.schedule}</span><span>batch ${r.batch ? r.batch.rows + "×" + r.batch.seq_len : "—"}</span>
+      <span>base ${v.base.architecture || "?"} <span class="mono">${v.base.digest}</span></span><span>data <span class="mono">${v.data.digest}</span></span>
+      <span>recipe <span class="mono">${r.digest}</span></span>${v.admission ? `<span>admission ${v.admission.admitted ? "strict ✓ (" + v.admission.records + ")" : "experimental: refused"}</span>` : ""}
+    </div>
+    <div class="tiles" id="tiles"></div>
+    <div class="charts" id="charts"></div>
+    ${v.verdict_text ? `<p class="text">${v.verdict_text}</p>` : ""}
+    ${v.failure ? `<p class="text">Failed: <span class="mono">${v.failure.error}</span></p>` : ""}
+    <details><summary>runs, checkpoints and identities</summary><table id="table"></table></details>`;
+  const last = v.last || {}, loss = last.loss ? Object.values(last.loss)[0] : null;
+  const held = Object.entries(v.series.heldout).map(([k, p]) => [k, p.length ? p[p.length - 1][1] : null]);
+  card.querySelector("#tiles").innerHTML = [
+    tile("Progress", progress, v.state === "running" ? (v.eta_seconds != null ? "about " + fmt.dur(v.eta_seconds) + " left" : "") : "took " + fmt.dur(v.elapsed_seconds)),
+    tile("Train loss", fmt.n(loss), last.step != null ? "step " + last.step : ""),
+    ...held.map(([k, x]) => tile("Held-out loss · " + k, fmt.n(x))),
+    tile("Tokens / s", fmt.compact(last.tokens_per_second != null ? Math.round(last.tokens_per_second) : null), v.median_step_seconds ? fmt.n(v.median_step_seconds, 2) + " s per step" : ""),
+    tile("Grad norm", fmt.n(last.grad_norm)),
+    tile("Device memory", last.memory ? fmt.n((last.memory.peak_allocated_bytes || last.memory.allocated_bytes || last.memory.driver_allocated_bytes || last.memory.peak_rss_bytes || 0) / 1e9, 1) + " GB" : "—"),
+    tile("Trainable", fmt.compact(v.parameters.trainable), v.parameters.total ? "of " + fmt.compact(v.parameters.total) : ""),
+    ...(v.probe ? [tile("Task probe · " + v.probe.name.replace(/_/g, " "), `${fmt.n(v.probe.before, 3)} → ${fmt.n(v.probe.after, 3)}`,
+                        `<span class="verdict ${v.probe.task === "IMPROVED" ? "CONVERGING" : v.probe.task === "REGRESSED" ? "DIVERGING" : "INCONCLUSIVE"}">${v.probe.task}</span> · ${fmt.n(v.probe.difference, 3)} (95% ${fmt.n(v.probe.ci95[0], 3)} to ${fmt.n(v.probe.ci95[1], 3)}, ${v.probe.pairs} items)`)] : []),
+  ].join("");
+  const charts = card.querySelector("#charts");
+  const name = (run) => run.control ? "control: " + run.control.replace("_", " ") : "main";
+  const lossSeries = runs.flatMap((run, i) => Object.entries(run.series.loss).map(([sig, pts]) => ({name: runs.length > 1 ? name(run) + (Object.keys(run.series.loss).length > 1 ? " " + sig : "") : sig, points: pts, color: SERIES[i]})));
+  lineChart(charts, "Train loss", lossSeries, {ydigits: 3});
+  const heldSeries = runs.flatMap((run, i) => Object.entries(run.series.heldout).map(([split, pts]) => ({name: (runs.length > 1 ? name(run) + " " : "") + split, points: pts, color: SERIES[i]})));
+  lineChart(charts, "Held-out loss", heldSeries, {ydigits: 3});
+  lineChart(charts, "Learning rate", [{name: "lr", points: v.series.lr, color: SERIES[0]}], {zero: true});
+  lineChart(charts, "Gradient norm", runs.map((run, i) => ({name: name(run), points: run.series.grad_norm, color: SERIES[i]})), {zero: true});
+  lineChart(charts, "Throughput", [{name: "tokens/s", points: v.series.tokens_per_second, color: SERIES[0]}], {unit: "tokens per second", zero: true});
+  lineChart(charts, "Device memory", [{name: "memory", points: v.series.memory_gb, color: SERIES[0]}], {unit: "GB", zero: true});
+  // the commits the view was given to show (the environment record's keys), each by its name without "_commit"
+  const commits = (run) => Object.entries(run.environment || {}).map(([key, value]) => `${key.replace(/_commit$/, "")} ${value == null ? "—" : String(value).slice(0, 12)}`).join(" · ") || "—";
+  const rows = runs.map(run => `<tr><td>${run.control ? "control: " + run.control : "main"}</td><td class="mono">${run.name}</td><td>${run.state}</td><td class="num">${run.step}</td><td>${run.verdict || "—"}</td><td class="mono">${commits(run)}</td></tr>`);
+  const ck = v.checkpoints.map(c => `<tr><td>checkpoint${c.final ? " (final)" : ""}</td><td class="mono" colspan="2">${c.path}</td><td class="num">${c.step}</td><td class="mono" colspan="2">${c.digest}</td></tr>`);
+  card.querySelector("#table").innerHTML = `<tr><th>run</th><th>folder</th><th>state</th><th>step</th><th>verdict</th><th>commits</th></tr>` + rows.join("") + ck.join("");
+  container.appendChild(card);
+}
+async function refresh() {
+  try {
+    const data = await (await fetch("/data.json", {cache: "no-store"})).json();
+    document.getElementById("meta").textContent = `${data.runs.length} run${data.runs.length === 1 ? "" : "s"} · read ${fmt.time(data.generated)} · refreshes every ${data.refresh_seconds} s`;
+    document.getElementById("roots").textContent = data.roots.join(" · ");
+    const container = document.getElementById("groups"); container.innerHTML = "";
+    if (!data.groups.length) { container.innerHTML = `<p class="empty">No run folders yet under ${data.roots.join(", ")}.</p>`; }
+    data.groups.forEach(g => renderGroup(container, g));
+  } catch (e) { document.getElementById("meta").textContent = "could not read /data.json: " + e; }
+}
+refresh(); setInterval(refresh, 10000);
+</script>
+</body>
+</html>

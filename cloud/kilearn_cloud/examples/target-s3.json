@@ -1,0 +1,21 @@
+{
+  "schema": "kiln.cloud.target/1",
+  "name": "s3-example",
+  "provider": "s3",
+  "backend": "kubernetes",
+  "region": "example-region",
+  "cluster": "example-cluster",
+  "namespace": "kilearn-example",
+  "service_account": "kilearn-worker",
+  "image_repository": "registry.example.invalid/kilearn-worker",
+  "artifact_root": "s3://example-artifacts/kilearn",
+  "accelerator_model": "example-gpu-model",
+  "resources": {
+    "device": "cuda",
+    "nodes": 1,
+    "accelerators": 1,
+    "cpu_cores": 2,
+    "memory_bytes": 4294967296,
+    "accelerator_memory_bytes": 8589934592
+  }
+}

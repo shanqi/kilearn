@@ -1,0 +1,78 @@
+# Contributing to the kilearn core
+
+The core is kept small enough that a new reader can read it and predict what it does. The rules below make failures
+explicit and require measurements for claims about behaviour.
+
+## Outside contributions
+
+The repository is read-only for anyone outside the project. Issues, discussions and pull requests from outside are not
+accepted. The code is Apache-2.0 ([LICENSE](../../LICENSE)): read it, run it, and fork it. The rules below are the ones
+the project's own changes follow.
+
+## The rules
+
+1. **Few concepts.** The core is five things: `model`, `loop`, `mesh`, `checkpoint`, `data`. A change that needs a sixth
+   concept belongs in a workload, not the core.
+2. **One obvious way.** No callbacks, no config layers that resolve at runtime, no implicit discovery. Import by path.
+   No abstraction without two callers in the code today. kilearn's registries are explicit, named and checked: a caller
+   registers what kilearn does not define with one call per kind (`spec.register_stream`, `spec.register_signal`,
+   `params.register_contract`, `onboard.register`), each entry names who registered it (`by=`, reported by
+   `registered()`), and an installed package contributes contracts and support records only through the one named
+   entry point, `kilearn.contracts` (`kilearn.contributions`), registered under the package's name. Every registration
+   refuses a name kilearn already defines, and any second definition of a registered name. `loop.start(admit=)` takes
+   the caller's admission policy (D2).
+3. **Breadth lives in workloads.** A new model family, algorithm, adapter kind or precision must not add code to the loop.
+4. **Make it raise.** Nothing fails silently:
+   - **no `strict=False`** anywhere — partial loads are a separate, named, audited function;
+   - **no default for a missing input** — `batch.get("teacher_logprobs", zeros)` would silently substitute a phantom
+     teacher when the required probabilities are missing;
+   - **every filter counts what it drops**, and a drop above its threshold (default 0) raises;
+   - **no warn-and-continue** on a load, a conversion, or a config key.
+5. **Every gate has a negative control.** A test that has never been seen to fail is not a test. Each gate comes with a
+   known-bad input it must reject, and CI fails if that input passes.
+6. **A tolerance is smaller than the effect it guards**, and its derivation is written next to it.
+7. **References come from the training side**, never from the artifact under test.
+
+## Budgets
+
+| | Limit |
+|---|---|
+| `kilearn/loop.py` | ~460 lines, since the loop carries the signal and resume paths |
+| the core: the package's modules and command lines without the two-bit family (`kilearn.w2`, `kilearn.cli.w2_*`, `kilearn.gguf`) and without the examples | ~10k lines |
+| T0 test tier | ≤20 minutes on CPU for each job: the T0 workflow (`.github/workflows/t0.yml`) runs each install mode as five parts in parallel, and each part's test step times out at twenty minutes |
+
+Exceeding a budget needs a written reason.
+
+## Every change answers
+
+1. What does this let us delete?
+2. What is the simplest version that works?
+3. Which test proves it — and which known-bad input does that test reject?
+
+## Specs
+
+Each interface has a specification, and code follows it: changing an interface means changing its specification and
+its tests first. The specifications are not part of this repository; code comments and docstrings name them, and the
+module docstrings and tests state what each interface does.
+
+| Spec | Interface |
+|---|---|
+| F1 | the manifest on every artifact (`kilearn.manifest`) |
+| F2 | the on-disk artifact (`kilearn.checkpoint`) |
+| F3 | `train(...)` and `Signal` (`kilearn.loop`, `kilearn.signals`) |
+| F4 | model definitions and strict load (`kilearn.model`) |
+| F5 | the codec, the compiler and the shard stream (`kilearn.codec`, `kilearn.compile`, `kilearn.data`) |
+| F10 | the records people provide, purposes and the policy, deletion (`kilearn.records`) |
+| adapters | LoRA adapters and the adapter bank (`kilearn.adapters`) |
+| precision | the precision contracts, two-bit weights included (`kilearn.params`, `kilearn.w2`) |
+| onboarding | the onboarding gate and the support record (`kilearn.onboard`) |
+| accelerator gate | the single-device accelerator gate (`kilearn.cli.accelerator_gate`) |
+
+The decisions D1 to D3 that code comments name are kept with the specifications: D1, a small core of its own on
+PyTorch; D2, keep a training API possible (the interface is data, the step is the unit); D3, training for a reply
+served with thinking on (decided, not built).
+
+## Text files
+
+- **Every text read and write names `encoding="utf-8"`**, so a config or a history reads the same on every machine
+  (the Mac for development, Linux on the GPU nodes). `tests/test_portability.py` enforces it.

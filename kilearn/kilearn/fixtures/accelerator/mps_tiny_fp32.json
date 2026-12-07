@@ -1,0 +1,34 @@
+{
+  "schema": "kiln.accelerator-profile/1",
+  "device": "mps",
+  "precision": "fp32",
+  "model": {
+    "kind": "tiny_qwen3_5",
+    "seed": 17
+  },
+  "seed": 991,
+  "data_seed": 20261027,
+  "batch_size": 2,
+  "sequence_length": 16,
+  "warmup_steps": 2,
+  "measured_steps": 5,
+  "resume_steps": 3,
+  "threads": 4,
+  "optimizer": {
+    "name": "AdamW",
+    "lr": 0.001,
+    "weight_decay": 0.01
+  },
+  "bounds": {
+    "logprob_mean": 0.0001,
+    "logprob_max": 0.001,
+    "gradient_atol": 1e-05,
+    "gradient_rtol": 0.001,
+    "resume_atol": 1e-06,
+    "resume_rtol": 1e-05,
+    "max_observed_memory_bytes": 1073741824,
+    "min_supervised_tokens_per_second": 1.0
+  },
+  "rationale": "Small fp32 eager fixture only. Mean/worst logprob limits are 100x/10x below the 0.01-nat drift of concern; gradient bounds allow fp32 kernel ordering noise and require a changed model to fail. Resume is tighter on the same device/kernel. A 1 GiB observed-allocation budget and 1 supervised token/s floor detect a broken small-device path; they are not production SLOs. MPS reports sampled driver memory, not an exact peak.",
+  "deterministic_algorithms": true
+}

@@ -1,0 +1,935 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://kiln.local/schemas/records/1",
+  "title": "Kilearn records, v1",
+  "description": "Canonical records for data people provide (spec F10). One JSON object per record; the 'schema' field names its type. Unknown fields are refused. Cross-record rules (references, write governance, supersession, consent purposes against the policy's declared purposes, evaluation splits) are checked by kilearn.records, not by this file.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/person"
+    },
+    {
+      "$ref": "#/$defs/source"
+    },
+    {
+      "$ref": "#/$defs/consent"
+    },
+    {
+      "$ref": "#/$defs/session"
+    },
+    {
+      "$ref": "#/$defs/message"
+    },
+    {
+      "$ref": "#/$defs/feedback"
+    },
+    {
+      "$ref": "#/$defs/assertion"
+    },
+    {
+      "$ref": "#/$defs/tombstone"
+    }
+  ],
+  "$defs": {
+    "person_id": {
+      "type": "string",
+      "pattern": "^p_[A-Za-z0-9_-]{1,64}$"
+    },
+    "source_id": {
+      "type": "string",
+      "pattern": "^src_[A-Za-z0-9_-]{1,64}$"
+    },
+    "consent_id": {
+      "type": "string",
+      "pattern": "^cg_[A-Za-z0-9_-]{1,64}$"
+    },
+    "session_id": {
+      "type": "string",
+      "pattern": "^se_[A-Za-z0-9_-]{1,64}$"
+    },
+    "message_id": {
+      "type": "string",
+      "pattern": "^msg_[A-Za-z0-9_-]{1,64}$"
+    },
+    "feedback_id": {
+      "type": "string",
+      "pattern": "^fb_[A-Za-z0-9_-]{1,64}$"
+    },
+    "assertion_id": {
+      "type": "string",
+      "pattern": "^as_[A-Za-z0-9_-]{1,64}$"
+    },
+    "tombstone_id": {
+      "type": "string",
+      "pattern": "^ts_[A-Za-z0-9_-]{1,64}$"
+    },
+    "any_id": {
+      "type": "string",
+      "pattern": "^(p|src|cg|se|msg|fb|as|ts)_[A-Za-z0-9_-]{1,64}$"
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "versioned": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "version"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "time": {
+      "description": "When something happened. With tz_known, 'at' is RFC 3339 with an offset; without, it is the local time as the source gave it — the uncertainty is recorded, never guessed.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "at",
+        "precision",
+        "clock",
+        "tz_known"
+      ],
+      "properties": {
+        "at": {
+          "type": "string"
+        },
+        "precision": {
+          "enum": [
+            "second",
+            "minute",
+            "hour",
+            "day",
+            "month",
+            "year"
+          ]
+        },
+        "clock": {
+          "enum": [
+            "source",
+            "ingest",
+            "inferred"
+          ]
+        },
+        "tz_known": {
+          "type": "boolean"
+        }
+      },
+      "if": {
+        "properties": {
+          "tz_known": {
+            "const": true
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "at": {
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}(:\\d{2}(\\.\\d+)?)?(Z|[+-]\\d{2}:\\d{2})$"
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "at": {
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}(:\\d{2}(\\.\\d+)?)?$"
+          }
+        }
+      }
+    },
+    "raw_pointer": {
+      "description": "Where in the upload, exactly as delivered, this record came from.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sha256",
+        "pointer"
+      ],
+      "properties": {
+        "sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "pointer": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "labels": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "third_party": {
+          "type": "boolean"
+        },
+        "sensitivity": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "health",
+              "finance",
+              "sexuality",
+              "religion",
+              "politics",
+              "biometric",
+              "children",
+              "location",
+              "credentials"
+            ]
+          }
+        }
+      }
+    },
+    "person": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "id",
+        "created"
+      ],
+      "properties": {
+        "schema": {
+          "const": "kiln.person/1"
+        },
+        "id": {
+          "$ref": "#/$defs/person_id"
+        },
+        "created": {
+          "$ref": "#/$defs/time"
+        },
+        "timezone": {
+          "type": "string",
+          "description": "IANA zone, e.g. America/Los_Angeles"
+        },
+        "locale": {
+          "type": "string",
+          "pattern": "^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{2,8})*$",
+          "description": "BCP 47"
+        },
+        "source_ref": {
+          "type": "string",
+          "minLength": 1,
+          "description": "the id the source used for this person — provenance only, like a session's"
+        }
+      },
+      "description": "The person the data is about. Every other record belongs to exactly one."
+    },
+    "source": {
+      "description": "One upload, as delivered: its hash, and the connector that read it.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "id",
+        "person",
+        "connector",
+        "raw",
+        "received",
+        "consent",
+        "origin"
+      ],
+      "properties": {
+        "schema": {
+          "const": "kiln.source/1"
+        },
+        "id": {
+          "$ref": "#/$defs/source_id"
+        },
+        "person": {
+          "$ref": "#/$defs/person_id"
+        },
+        "connector": {
+          "$ref": "#/$defs/versioned"
+        },
+        "raw": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "sha256",
+            "bytes",
+            "media_type"
+          ],
+          "properties": {
+            "sha256": {
+              "$ref": "#/$defs/sha256"
+            },
+            "bytes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "media_type": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "received": {
+          "$ref": "#/$defs/time"
+        },
+        "consent": {
+          "$ref": "#/$defs/consent_id"
+        },
+        "origin": {
+          "enum": [
+            "real",
+            "synthetic",
+            "benchmark"
+          ],
+          "description": "real people's data, generated data, or a published benchmark — synthetic personas span the space, never estimate the population"
+        }
+      }
+    },
+    "consent": {
+      "description": "What the person allowed their data to be used for. Purposes are checked whenever something is derived.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "id",
+        "person",
+        "purposes",
+        "granted",
+        "terms"
+      ],
+      "properties": {
+        "schema": {
+          "const": "kiln.consent/1"
+        },
+        "id": {
+          "$ref": "#/$defs/consent_id"
+        },
+        "person": {
+          "$ref": "#/$defs/person_id"
+        },
+        "purposes": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "description": "the purposes the person allowed, each one a policy declares: kilearn.records checks them against the policy in force (kilearn's default policy declares retrieval, personal_training, evaluation and population_training)",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_]{0,63}$"
+          }
+        },
+        "granted": {
+          "$ref": "#/$defs/time"
+        },
+        "expires": {
+          "$ref": "#/$defs/time"
+        },
+        "revoked": {
+          "$ref": "#/$defs/time"
+        },
+        "terms": {
+          "$ref": "#/$defs/versioned"
+        },
+        "context_from_others": {
+          "type": "boolean",
+          "description": "whether other people's words in this person's data (messages labelled third_party) may be shown to a model as the context it writes in during training; they never carry loss, and without this they never enter a training example at all"
+        }
+      }
+    },
+    "session": {
+      "description": "A conversation or thread. Its split — whether it is held out from training — is a function of its person, start time and first message, so a connector revision that reorders sessions cannot move it.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "id",
+        "person",
+        "source",
+        "started",
+        "split",
+        "consent"
+      ],
+      "properties": {
+        "schema": {
+          "const": "kiln.session/1"
+        },
+        "id": {
+          "$ref": "#/$defs/session_id"
+        },
+        "person": {
+          "$ref": "#/$defs/person_id"
+        },
+        "source": {
+          "$ref": "#/$defs/source_id"
+        },
+        "title": {
+          "type": "string"
+        },
+        "started": {
+          "$ref": "#/$defs/time"
+        },
+        "split": {
+          "enum": [
+            "train",
+            "eval"
+          ]
+        },
+        "consent": {
+          "$ref": "#/$defs/consent_id"
+        },
+        "source_ref": {
+          "type": "string",
+          "minLength": 1,
+          "description": "the id the source itself used, kept for provenance only: native ids are not unique — LongMemEval reuses them across people and even within one person"
+        }
+      }
+    },
+    "content_part": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "text"
+          ],
+          "properties": {
+            "type": {
+              "const": "text"
+            },
+            "text": {
+              "type": "string"
+            },
+            "lang": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "ref",
+            "sha256",
+            "media"
+          ],
+          "properties": {
+            "type": {
+              "const": "attachment"
+            },
+            "ref": {
+              "type": "string",
+              "minLength": 1
+            },
+            "sha256": {
+              "$ref": "#/$defs/sha256"
+            },
+            "media": {
+              "type": "string",
+              "minLength": 1
+            },
+            "text": {
+              "type": "string",
+              "description": "extracted text, if any"
+            }
+          }
+        }
+      ]
+    },
+    "message": {
+      "description": "One turn, verbatim. Never chunked: how to cut a history is a derivation choice, not storage.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "id",
+        "person",
+        "source",
+        "session",
+        "seq",
+        "author",
+        "time",
+        "content",
+        "raw",
+        "consent"
+      ],
+      "properties": {
+        "schema": {
+          "const": "kiln.message/1"
+        },
+        "id": {
+          "$ref": "#/$defs/message_id"
+        },
+        "person": {
+          "$ref": "#/$defs/person_id"
+        },
+        "source": {
+          "$ref": "#/$defs/source_id"
+        },
+        "session": {
+          "$ref": "#/$defs/session_id"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "author": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "enum": [
+                "subject",
+                "assistant",
+                "other_person",
+                "system",
+                "tool"
+              ]
+            },
+            "ref": {
+              "type": "string",
+              "description": "who, for another person: a contact id or address"
+            },
+            "model": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "id"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "the model that wrote this turn, or 'unknown'"
+                },
+                "digest": {
+                  "type": "string"
+                },
+                "chat_codec_sha256": {
+                  "$ref": "#/$defs/sha256"
+                }
+              }
+            }
+          },
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "assistant"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "kind",
+              "model"
+            ]
+          }
+        },
+        "time": {
+          "$ref": "#/$defs/time"
+        },
+        "content": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/content_part"
+          }
+        },
+        "raw": {
+          "$ref": "#/$defs/raw_pointer"
+        },
+        "consent": {
+          "$ref": "#/$defs/consent_id"
+        },
+        "labels": {
+          "$ref": "#/$defs/labels"
+        },
+        "source_ref": {
+          "type": "string",
+          "minLength": 1,
+          "description": "the id the source itself used, kept for provenance only: native ids are not unique — LongMemEval reuses them across people and even within one person"
+        },
+        "context": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/any_id"
+          },
+          "description": "the records the model was shown when it wrote this turn — a (query → output) pair without them teaches it to ignore context"
+        }
+      }
+    },
+    "feedback": {
+      "description": "What the person did to an output (an edit is a labelled preference pair) or to a fact held about them (confirm, correct, retract).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "id",
+        "person",
+        "kind",
+        "target",
+        "time",
+        "consent"
+      ],
+      "properties": {
+        "schema": {
+          "const": "kiln.feedback/1"
+        },
+        "id": {
+          "$ref": "#/$defs/feedback_id"
+        },
+        "person": {
+          "$ref": "#/$defs/person_id"
+        },
+        "kind": {
+          "enum": [
+            "edit",
+            "rating",
+            "correction",
+            "preference",
+            "confirm",
+            "retract"
+          ]
+        },
+        "target": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/message_id"
+            },
+            {
+              "$ref": "#/$defs/assertion_id"
+            }
+          ]
+        },
+        "time": {
+          "$ref": "#/$defs/time"
+        },
+        "consent": {
+          "$ref": "#/$defs/consent_id"
+        },
+        "edit": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "before",
+            "after"
+          ],
+          "properties": {
+            "before": {
+              "type": "string"
+            },
+            "after": {
+              "type": "string"
+            }
+          }
+        },
+        "rating": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "scale",
+            "value"
+          ],
+          "properties": {
+            "scale": {
+              "enum": [
+                "thumbs",
+                "five_star"
+              ]
+            },
+            "value": {
+              "type": "integer"
+            }
+          }
+        },
+        "correction": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "text"
+          ],
+          "properties": {
+            "text": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "preference": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "chosen",
+            "rejected"
+          ],
+          "properties": {
+            "chosen": {
+              "type": "string"
+            },
+            "rejected": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "edit"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "edit"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "rating"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "rating"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "correction"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "correction"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "preference"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "preference"
+            ]
+          }
+        }
+      ]
+    },
+    "assertion": {
+      "description": "Derived: a claim about the person — who made it, how, the messages it rests on, when it held. Immutable: whether it is current is derived from what supersedes or retracts it, never rewritten.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "id",
+        "person",
+        "subject",
+        "value",
+        "polarity",
+        "stance",
+        "evidence",
+        "derived_by",
+        "cardinality",
+        "epistemic"
+      ],
+      "properties": {
+        "schema": {
+          "const": "kiln.assertion/1"
+        },
+        "id": {
+          "$ref": "#/$defs/assertion_id"
+        },
+        "person": {
+          "$ref": "#/$defs/person_id"
+        },
+        "subject": {
+          "type": "string",
+          "pattern": "^[a-z0-9_]+(\\.[a-z0-9_]+)*$",
+          "description": "a dotted key, e.g. volleyball_team.record"
+        },
+        "value": {
+          "type": [
+            "string",
+            "number",
+            "boolean"
+          ]
+        },
+        "polarity": {
+          "enum": [
+            "positive",
+            "negative"
+          ]
+        },
+        "stance": {
+          "enum": [
+            "user_said",
+            "user_confirmed_inference",
+            "assistant_said",
+            "other_said",
+            "observed",
+            "inferred"
+          ]
+        },
+        "evidence": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/message_id"
+          }
+        },
+        "valid_from": {
+          "$ref": "#/$defs/time"
+        },
+        "valid_to": {
+          "$ref": "#/$defs/time"
+        },
+        "supersedes": {
+          "$ref": "#/$defs/assertion_id"
+        },
+        "derived_by": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "code",
+            "at"
+          ],
+          "properties": {
+            "code": {
+              "type": "string",
+              "minLength": 1
+            },
+            "model": {
+              "type": "string"
+            },
+            "at": {
+              "$ref": "#/$defs/time"
+            }
+          }
+        },
+        "cardinality": {
+          "enum": [
+            "one",
+            "many"
+          ],
+          "description": "one current value (a team's record) or many (books read, two dentists)"
+        },
+        "epistemic": {
+          "enum": [
+            "asserted",
+            "hedged",
+            "hypothetical",
+            "aspirational",
+            "ironic",
+            "reported"
+          ],
+          "description": "how it was said — 'I think' is not a fact, and a hypothetical is never retrieved as one"
+        }
+      }
+    },
+    "tombstone": {
+      "description": "A deletion. Its targets are excluded from everything, and whatever was derived from them must be rebuilt.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "id",
+        "person",
+        "reason",
+        "at"
+      ],
+      "properties": {
+        "schema": {
+          "const": "kiln.tombstone/1"
+        },
+        "id": {
+          "$ref": "#/$defs/tombstone_id"
+        },
+        "person": {
+          "$ref": "#/$defs/person_id"
+        },
+        "targets": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/any_id"
+          }
+        },
+        "reason": {
+          "enum": [
+            "user_request",
+            "consent_revoked",
+            "retention",
+            "legal"
+          ]
+        },
+        "at": {
+          "$ref": "#/$defs/time"
+        },
+        "purged": {
+          "description": "Content-free ownership/type receipts for records physically removed by this deletion, including its dependent closure. No deleted subject, value or text is retained.",
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "schema"],
+            "properties": {
+              "id": {"$ref": "#/$defs/any_id"},
+              "schema": {
+                "enum": ["kiln.person/1", "kiln.source/1", "kiln.consent/1", "kiln.session/1", "kiln.message/1", "kiln.feedback/1", "kiln.assertion/1"]
+              }
+            }
+          }
+        },
+        "forbid_subjects": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9_]+(\\.[a-z0-9_]+)*$"
+          },
+          "description": "facts the person deleted: no assertion about these subjects may be derived again"
+        }
+      },
+      "anyOf": [
+        {
+          "required": [
+            "targets"
+          ]
+        },
+        {
+          "required": [
+            "forbid_subjects"
+          ]
+        }
+      ]
+    }
+  }
+}

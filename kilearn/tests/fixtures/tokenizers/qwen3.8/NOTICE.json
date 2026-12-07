@@ -1,0 +1,25 @@
+{
+ "repository": "Qwen/Qwen3.8-27B",
+ "revision": "37561816e66b5b9153b1b64c10968c18c1e6f4a0",
+ "license": "apache-2.0",
+ "fetched": "2026-11-07",
+ "files": {
+  "tokenizer.json": {
+   "sha256": "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3",
+   "bytes": 12809320
+  },
+  "tokenizer_config.json": {
+   "sha256": "207c03c41a06a9c3b0cc527d8a56115159c1eac6b59a4ffae85b646e773d074e",
+   "bytes": 9984
+  },
+  "chat_template.jinja": {
+   "sha256": "af16f654968d47d09a6c604e00370b12dbc21f76456f59c9e98b82e84d9f6375",
+   "bytes": 9004
+  },
+  "LICENSE": {
+   "sha256": "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a",
+   "bytes": 11544
+  }
+ },
+ "omitted": "slow-tokenizer files (vocab.json, merges.txt) and model weights"
+}

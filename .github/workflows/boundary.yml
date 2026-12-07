@@ -1,0 +1,46 @@
+# The content boundary (tools/content_boundary.py): no tracked file names a private path, or a term the maintainers'
+# terms file lists, in its content or its name. The tree holds only the generic rules; the terms file comes from the
+# repository secret CONTENT_BOUNDARY_TERMS when it exists, and without it the generic rules run alone (the log says
+# which). The standard library only and a few seconds, so it is a job of its own beside T0 and Records rather than
+# a step after their installs. T0's root suite runs the same check as tools/tests/test_content_boundary.py, with a
+# negative control for every kind of rule, on synthetic terms.
+
+name: Content boundary
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: boundary-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  boundary:
+    name: Content boundary · every tracked file
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: The maintainers' terms file, when the repository has one
+        env:
+          TERMS: ${{ secrets.CONTENT_BOUNDARY_TERMS }}
+        run: |
+          if [ -n "$TERMS" ]; then
+            umask 077
+            printf '%s' "$TERMS" > "$RUNNER_TEMP/boundary-terms.json"
+            echo "KILEARN_BOUNDARY_TERMS=$RUNNER_TEMP/boundary-terms.json" >> "$GITHUB_ENV"
+            echo "terms: from the repository secret"
+          else
+            echo "terms: none (no repository secret here); the generic rules run alone"
+          fi
+      - name: No private path, and nothing the terms file lists, in the tree
+        run: python tools/content_boundary.py

@@ -1,0 +1,212 @@
+"""One policy step on rollouts (run/README.md, "Rollouts"): rows of sampled tokens with the sampler's log-probabilities
+and a reward each, collated and packed into kilearn batches, and a trainer that keeps the base loaded, one LoRA adapter
+and its optimizer state across rounds, and makes one update a round.
+
+A row is a prompt and what a model sampled after it (`sampled` marks the sampled tokens, which carry loss), with the
+sampler's log-probability of each sampled token and the advantage of its episode. How rows come out of a rollout
+system's own records (its episodes, its tool calls, which tokens it wrote itself) is the caller's: this module
+starts from `Row`s.
+"""
+
+from __future__ import annotations
+
+import random
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Mapping, Sequence
+
+import torch
+from kilearn import advantages as kadv
+from kilearn import signals as ks
+from kilearn.signals import Batch
+
+__all__ = ["ADV", "RLTrainer", "RoundRows", "Row", "SLP", "collate", "load_init_adapter", "pack"]
+
+
+ADV, SLP = "advantages", "sampler_logprobs"
+
+
+@dataclass
+class Row:
+    """One training row: ids, which of them the model sampled, and per sampled token the server's log-probability."""
+
+    ids: list[int]
+    sampled: list[bool]
+    sampler_logprobs: list[float]  # one per sampled token, in order
+    group: str  # the task
+    reward: float
+    episode: int
+    advantage: float = 0.0
+
+
+@dataclass
+class RoundRows:
+    rows: list[Row]
+    counts: dict = field(default_factory=dict)
+
+
+def collate(rows: Sequence[Row], *, seq_len: int | None = None) -> Batch:
+    """Rows -> one kilearn Batch. Position t predicts token t+1, so a sampled token at index t is the loss position t-1,
+    where its advantage and the server's log-probability sit too."""
+    width = max(len(r.ids) for r in rows)
+    if seq_len is not None and width > seq_len:
+        raise ValueError(f"a row of {width} tokens exceeds seq_len {seq_len}")
+    n = len(rows)
+    ids = torch.zeros(n, width, dtype=torch.long)
+    mask = torch.zeros(n, width - 1, dtype=torch.bool)
+    adv = torch.zeros(n, width - 1, dtype=torch.float32)
+    slp = torch.zeros(n, width - 1, dtype=torch.float32)
+    for i, r in enumerate(rows):
+        if sum(r.sampled) != len(r.sampler_logprobs):
+            raise ValueError("a row needs one sampler log-probability per sampled token")
+        ids[i, : len(r.ids)] = torch.tensor(r.ids, dtype=torch.long)
+        at = [t - 1 for t, s in enumerate(r.sampled) if s]
+        if at and at[0] < 0:
+            raise ValueError("a row cannot start with a sampled token: nothing predicts it")
+        idx = torch.tensor(at, dtype=torch.long)
+        mask[i, idx] = True
+        adv[i, idx] = r.advantage
+        slp[i, idx] = torch.tensor(r.sampler_logprobs, dtype=torch.float32)
+    return Batch(input_ids=ids[:, :-1], labels=ids[:, 1:], loss_mask=mask, fields={ADV: adv, SLP: slp})
+
+
+def pack(rows: Sequence[Row], *, positions: int, seq_len: int | None = None, drop_zero: bool = True) -> list[Batch]:
+    """Rows -> forward passes of at most `positions` tokens (rows x width), longest first. Rows whose advantage is zero
+    add no gradient and are dropped unless drop_zero is False (the null step keeps them, to measure the mask)."""
+    keep = [r for r in rows if r.advantage != 0.0 or not drop_zero]
+    keep.sort(key=lambda r: -len(r.ids))
+    batches, cur = [], []
+    for r in keep:
+        width = len(cur[0].ids) if cur else len(r.ids)
+        if cur and (len(cur) + 1) * width > positions:
+            batches.append(collate(cur, seq_len=seq_len))
+            cur = []
+        cur.append(r)
+    if cur:
+        batches.append(collate(cur, seq_len=seq_len))
+    return batches
+
+
+def load_init_adapter(model, adapter_dir: str | Path, base_manifest: Mapping, params) -> dict:
+    """Start from a saved adapter (a run that continues an earlier adapter): copy its LoRA tensors into the adapter the
+    session already made, in place, so the optimizer keeps its parameters. kilearn verifies the artifact (files, config
+    hash, every tensor, fingerprint); this refuses a different base, rank, alpha, target set or tensor set, so the
+    served round-0 adapter is exactly the given one. Returns a short record of what was loaded."""
+    from kilearn import adapters as ka
+
+    manifest, stored = ka.verify(adapter_dir)
+    if manifest["kind"] != "adapter":
+        raise ValueError(f"{adapter_dir} is a {manifest['kind']}, not an adapter")
+    info = manifest["adapter"]
+    if info["base_compat_key"] != base_manifest["digest"]:
+        raise ValueError(f"adapter was trained on base {info['base_compat_key'][:12]}, not {base_manifest['digest'][:12]}")
+    if info.get("overrides"):
+        raise ValueError("an adapter with per-module rank overrides cannot start an RL run")
+    want = (int(params.rank), float(params.alpha), sorted(params.targets))
+    got = (int(info["rank"]), float(info["alpha"]), sorted(info["targets"]))
+    if want != got:
+        raise ValueError(f"adapter rank/alpha/targets {got} differ from the recipe's {want}")
+    live = ka.adapter_state(model)
+    tensors = {n.removeprefix(ka.PEFT_PREFIX): t for n, t in stored.items()}
+    if set(tensors) != set(live):
+        missing, extra = sorted(set(live) - set(tensors))[:3], sorted(set(tensors) - set(live))[:3]
+        raise ValueError(f"adapter tensors differ from the session's: missing {missing}, unexpected {extra}")
+    for n, t in tensors.items():
+        if tuple(t.shape) != tuple(live[n].shape):
+            raise ValueError(f"{n}: shape {tuple(t.shape)} != {tuple(live[n].shape)}")
+    with torch.no_grad():
+        for n, t in tensors.items():
+            live[n].copy_(t.to(device=live[n].device, dtype=live[n].dtype))
+    return {"adapter": str(adapter_dir), "tensors": len(tensors), "step": manifest.get("step"),
+            "base": info["base_compat_key"][:16]}
+
+
+class RLTrainer:
+    """The base loaded once; a LoRA adapter and its AdamW state kept across rounds; one update a round."""
+
+    def __init__(self, recipe, backend=None, *, records_dir=None, init_adapter: str | Path | None = None):
+        from kilearn_run import site
+        from kilearn_run.device import backend_for
+
+        self.recipe = recipe
+        self.backend = backend or backend_for(recipe.backend, run_options=recipe.run_options)
+        t0 = time.perf_counter()
+        self.loaded = self.backend.load(recipe.base, base_dtype=recipe.base_dtype)
+        t1 = time.perf_counter()
+        self.session = self.backend.prepare(
+            self.loaded, params=recipe.params, precision=recipe.precision, optimizer=recipe.optimizer,
+            admit=site.admit_for(recipe.admission, records_dir), seed=recipe.seed,
+            activation_checkpointing=recipe.activation_checkpointing, deterministic=recipe.deterministic,
+            tf32=recipe.tf32, run_options=recipe.run_options)
+        self.seconds = {"load": t1 - t0, "prepare": time.perf_counter() - t1}
+        self.init = load_init_adapter(self.loaded.model, init_adapter, self.loaded.manifest, recipe.params) \
+            if init_adapter else None
+        self.signal = ks.PolicyGradient()
+        self.steps = 0
+
+    def step(self, rr: RoundRows, *, lr: float, drop_zero: bool = True) -> dict:
+        # A row longer than seq_len is left out and counted, so one long episode cannot end the run.
+        fits = [r for r in rr.rows if len(r.ids) <= self.recipe.batch.seq_len]
+        batches = pack(fits, positions=self.recipe.batch.positions, seq_len=self.recipe.batch.seq_len,
+                       drop_zero=drop_zero)
+        out: dict = {"step": self.steps, "lr": lr, "forward_passes": len(batches), **rr.counts,
+                     "rows_too_long": len(rr.rows) - len(fits), "longest_row": max((len(r.ids) for r in rr.rows),
+                                                                                    default=0)}
+        if not batches:
+            out["skipped"] = "no row with signal"
+            return out
+        self.backend.synchronize()
+        t0 = time.perf_counter()
+        m = self.backend.step(self.session, batches, [self.signal], max_grad_norm=self.recipe.max_grad_norm, lr=lr)
+        self.backend.synchronize()
+        self.steps += 1
+        weight = m.weight.get(self.signal.name, 0.0)
+        masked = m.masked.get(self.signal.name, 0.0)
+        out.update(loss=m.loss.get(self.signal.name), weight=weight, masked=masked,
+                   masked_share=masked / weight if weight else None,  # kilearn's weight counts the masked tokens too
+                   grad_norm=m.grad_norm,
+                   quarantined=list(m.quarantined), seconds=time.perf_counter() - t0, memory=self.backend.memory())
+        return out
+
+    def sft(self, rr: RoundRows, *, lr: float, epochs: int, rows_per_step: int = 16, seed: int = 0) -> dict:
+        """Cross-entropy on the sampled tokens of `rr`'s rows (the warm start), `epochs` passes in a seeded order,
+        one optimizer step per `rows_per_step` rows. Rows over seq_len are left out and counted."""
+        fits = [r for r in rr.rows if len(r.ids) <= self.recipe.batch.seq_len]
+        out: dict = {"rows": len(fits), "rows_too_long": len(rr.rows) - len(fits), "lr": lr, "epochs": epochs,
+                     "steps": [], **rr.counts}
+        if not fits:
+            out["skipped"] = "no rows"
+            return out
+        ce = ks.CrossEntropy()
+        rng = random.Random(seed)
+        t0 = time.perf_counter()
+        for ep in range(epochs):
+            order = list(fits)
+            rng.shuffle(order)
+            for i in range(0, len(order), rows_per_step):
+                batches = pack(order[i:i + rows_per_step], positions=self.recipe.batch.positions,
+                               seq_len=self.recipe.batch.seq_len, drop_zero=False)
+                m = self.backend.step(self.session, batches, [ce], max_grad_norm=self.recipe.max_grad_norm, lr=lr)
+                out["steps"].append({"epoch": ep, "loss": m.loss.get(ce.name), "grad_norm": m.grad_norm})
+        self.backend.synchronize()
+        out.update(seconds=time.perf_counter() - t0, memory=self.backend.memory())
+        return out
+
+    def gap(self, rr: RoundRows, *, rows: int = 64) -> dict:
+        """Trainer against server on the sampled tokens of up to `rows` rows: the mean negative log-probability each
+        gives, per row. No gradient. The two differ by the 4-bit server's numerics and nothing else at step 0."""
+        sample = [r for r in rr.rows if len(r.ids) <= self.recipe.batch.seq_len][:rows]
+        if not sample:
+            return {}
+        batches = [collate([r], seq_len=self.recipe.batch.seq_len) for r in sample]
+        trainer = self.backend.evaluate(self.session, batches)
+        server = [-sum(r.sampler_logprobs) / len(r.sampler_logprobs) for r in sample]
+        diffs = [t - s for t, s in zip(trainer, server)]
+        return {"rows": len(sample), "trainer_nll": sum(trainer) / len(trainer), "server_nll": sum(server) / len(server),
+                "mean_abs_row_gap": sum(abs(d) for d in diffs) / len(diffs)}
+
+    def save(self, out_dir: str | Path, *, codec: Mapping | None = None) -> dict:
+        return self.backend.save(self.session, out_dir, step=self.steps, data_sha256=None, train_state=None,
+                                 codec=codec)
+

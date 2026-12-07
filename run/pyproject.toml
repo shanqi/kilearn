@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kilearn-run"
+version = "0.0.1"
+description = "Framework services on the kilearn training core: recipes, runs and their verdicts, data and sources, evals, device backends, a command line"
+readme = "README.md"
+license = "Apache-2.0"  # SPDX expression
+license-files = ["LICENSE"]  # the text, a copy of the repository's LICENSE: every wheel carries it
+requires-python = ">=3.12"
+dependencies = [
+    "kilearn[training]==0.0.1",
+    "pyyaml>=6.0",  # recipes and sweeps are YAML
+    "numpy>=2.2",  # the verdict's statistics
+    "pyarrow>=23",  # the task sources' parquet files
+]
+
+[project.scripts]
+kilearn-run = "kilearn_run.cli:entry"  # the general commands (kilearn_run.cli); a project runs them under its own program
+
+[project.optional-dependencies]
+dev = ["kilearn[dev]==0.0.1", "pytest"]  # kilearn.testing's tiny model, for the tests
+
+[tool.setuptools]
+# The same editable import layout as the other packages: kilearn_run from this directory, from anywhere.
+package-dir = {"" = "."}
+
+[tool.setuptools.packages.find]
+include = ["kilearn_run", "kilearn_run.*"]
+namespaces = false
+
+[tool.setuptools.package-data]
+"kilearn_run.run" = ["dashboard.html"]  # the dashboard's page, served by kilearn_run.run.dashboard
+"kilearn_run" = ["_build.json", "py.typed"]  # the build stamp (kilearn_run.run.environment); the typing marker (PEP 561)
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["t0: per-commit tier — CPU only, deterministic, no network"]
+filterwarnings = ["ignore::UserWarning", "ignore::FutureWarning"]

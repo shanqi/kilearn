@@ -1,0 +1,1470 @@
+"""T0: the on-policy stages of a two-bit run (kilearn/w2/policy.py) on tiny models. The sampler draws from the
+two-bit forward and records what it drew from; on-policy distillation with the student as its own teacher changes
+nothing, and otherwise lowers the reverse KL at the student's own tokens; a verifiable reward rises with the
+group-relative advantage and does not when the rewards are shuffled. Each claim has a negative control."""
+
+import argparse
+import json
+import math
+
+import pytest
+import torch
+from safetensors.torch import load_file, save_file
+
+from kilearn import checkpoint as ck
+from kilearn import loop
+from kilearn import model as km
+from kilearn import params as kp
+from kilearn import rollout as kr
+from kilearn import signals as ks
+from kilearn import teacher as kt
+from kilearn.w2 import distill
+from kilearn.w2 import policy
+
+from kilearn.testing import tiny_config, two_bit_start
+
+pytestmark = [pytest.mark.t0, pytest.mark.usefixtures("two_bit_shapes")]  # the study shapes (conftest.py)
+
+W2 = "w2-h32-fp32"
+
+
+def _prompts(path, n, seed, answers=None):
+    g = torch.Generator().manual_seed(seed)
+    tensors = {"input_ids": torch.randint(0, 255, (n, 6), generator=g).int(), "length": torch.randint(3, 7, (n,), generator=g).int()}
+    if answers is not None:
+        tensors["answers"] = answers
+    save_file(tensors, str(path))
+    return path
+
+
+def _args(files, log, stage, **changes):
+    values = dict(stage=stage, student=str(files["student"]), teacher=str(files["teacher"]), prompts=str(files["prompts"]),
+                  held_out=str(files["held"]), log=str(log), plain_held_out=None, plain_rows=0, steps=20, eval_every=20,
+                  eval_prompts=8, eval_samples=8, prompts_per_step=4, samples=16, pass_rows=64, max_new_tokens=8,
+                  max_prompt_tokens=0, eos=None, compute="fp32", lr_floor=0.0, lr_rotation=None, rotation="basis",
+                  coef=1.0, anchor=0.0, k=32, temperature=1.0, shuffle_rewards=False, check_update=False, fused=False,
+                  lr_latent=1e-3, lr_scale=1e-2, warmup=0.1, max_grad_norm=None, seed=0, device="cpu", teacher_device=None,
+                  save=None, stop_loops=False, distil=None, distil_rows=0, distil_weight=1.0)
+    return argparse.Namespace(**{**values, **changes})
+
+
+def _evals(records):
+    return [r for r in records if r["event"] == "eval"]
+
+
+@pytest.fixture(scope="module")
+def files(tmp_path_factory):
+    """A 16-bit teacher trained a little, its two-bit student as the pilot saves it, prompts, and a student pushed
+    away from the teacher: 20 steps of on-policy distillation with its sign turned (reverse KL 0.04 to 0.26). The
+    quantized student sits at its floor; a student with room to come back is what the stage is shown on."""
+    root = tmp_path_factory.mktemp("policy")
+    model = km.build(tiny_config(), seed=0)
+    rows = torch.randint(0, 256, (16, 17), generator=torch.Generator().manual_seed(7))
+    loop.train(model, kp.Full(), iter(lambda: kt.rows_batch(rows), None), [ks.CrossEntropy()], "fp32", steps=30,
+               optimizer=torch.optim.AdamW(model.parameters(), lr=3e-3))
+    ck.save(model, root / "teacher", precision="fp32")
+    two_bit_start(root / "teacher", root / "student")
+    paths = {"root": root, "teacher": root / "teacher", "student": root / "student",
+             "prompts": _prompts(root / "prompts.safetensors", 32, 1), "held": _prompts(root / "held.safetensors", 8, 2)}
+    paths["away"] = _evals(policy.train(_args(paths, root / "away.jsonl", "opd", coef=-1.0, save=str(root / "drifted"))))
+    paths["drifted"] = root / "drifted"
+    return paths
+
+
+def _models(files, student="student"):
+    model, manifest = ck.load(files[student])
+    teacher, _ = ck.load(files["teacher"])
+    params, optimizer = distill.stage_optimizer(model, False, 1e-2, 1e-3)
+    return model, teacher, loop.start(model, params, manifest["precision"], optimizer), optimizer
+
+
+def _state(model):
+    return {n: p.detach().clone() for n, p in model.named_parameters()}
+
+
+def _moved(model, before):
+    return max(float((p.detach() - before[n]).abs().max()) for n, p in model.named_parameters())
+
+
+# --- the sampler ----------------------------------------------------------------------------------------------------
+
+
+def test_the_sampler_draws_from_the_two_bit_forward_and_records_what_it_drew_from(files):
+    """Token by token with the model's cache, under the student's contract: the tokens are the ones the reference
+    sampler draws with the same seed (which reads the whole prefix again at every token), and the record is the
+    two-bit forward's log-probability of each. Negative control: the 16-bit teacher gives the same tokens other
+    log-probabilities, a hundred times further than the cache's rounding."""
+    model, teacher, run, _ = _models(files)
+    prompt = torch.tensor([5, 9, 200, 17])
+    batch = policy.sample(model, prompt, 16, 8, seed=3, precision=W2)
+    reference = kr.sample(model, prompt[None].repeat(16, 1), 8, seed=3, precision=W2)
+    assert batch.input_ids.shape == (16, 11) and torch.equal(batch.input_ids, reference.input_ids)
+    assert torch.equal(batch.loss_mask, reference.loss_mask) and int(batch.loss_mask.sum()) == 16 * 8
+    assert not bool(batch.loss_mask[:, :3].any()) and torch.equal(batch.fields["sampler_temperature"], torch.ones(16))
+    ours, record = kr.logprobs_of(model, batch, precision=W2), batch.fields["sampler_logprobs"]
+    assert bool((record[:, :3] == 0).all()) and bool((record[:, 3:] < 0).all())
+    # The incremental forward against the whole one: 2e-7 measured on log-probabilities of about −5.5.
+    assert float((record - ours)[batch.loss_mask].abs().max()) < 1e-5
+    theirs = kr.logprobs_of(teacher, batch, precision="fp32")
+    assert float((record - theirs)[batch.loss_mask].abs().max()) > 1e-3
+    # The record is what the step's importance ratio is against: the same format on both sides, nothing left out.
+    fields = {**batch.fields, "advantages": torch.ones_like(record) * batch.loss_mask}
+    out = loop.step_loss(model, [ks.Batch(batch.input_ids, batch.labels, batch.loss_mask, fields)],
+                         [ks.PolicyGradient()], run.params, run.precision)
+    assert out["weight"]["pg"] == 128 and out["masked"]["pg"] == 0.0
+    again = policy.sample(model, prompt, 16, 8, seed=3, precision=W2)
+    other = policy.sample(model, prompt, 16, 8, seed=4, precision=W2)
+    assert torch.equal(again.input_ids, batch.input_ids) and not torch.equal(other.input_ids, batch.input_ids)
+    assert model.training  # the modes are put back
+    # While it writes, the sampler holds each two-bit linear's hard weight instead of making it at every token; it
+    # lets go when it is done, so a weight changed afterwards is the weight the next forward uses.
+    site = next(iter(policy.w2.linears(model).values()))
+    assert "fast_weight" not in site.__dict__
+    with policy.held_weights(model):
+        held = site.fast_weight()
+        assert site.fast_weight() is held and torch.equal(held, type(site).fast_weight(site))
+    with torch.no_grad():
+        site.weight.neg_()
+    assert "fast_weight" not in site.__dict__ and torch.equal(site.fast_weight(), -held)
+    changed = policy.sample(model, prompt, 16, 8, seed=3, precision=W2)
+    assert not torch.equal(changed.fields["sampler_logprobs"], record)
+
+
+def test_the_sampler_hands_the_output_layer_one_position_at_a_time(files):
+    """The prompt's forward needs only the next token's logits. The output layer never sees more than one
+    position, however long the prompt (a long reply being continued is a prompt of thousands of tokens, and its
+    logits at every position would not fit a card), and the tokens and their record are the reference sampler's."""
+    model, _, _, _ = _models(files)
+    prompt = torch.tensor([1, 250, 3, 77, 12, 40, 9, 9, 31])
+    widths = []
+    handle = model.get_output_embeddings().register_forward_hook(lambda module, inputs, output: widths.append(inputs[0].shape[1]))
+    try:
+        batch = policy.sample(model, prompt, 4, 6, seed=3, precision=W2)
+    finally:
+        handle.remove()
+    assert widths == [1] * 6
+    reference = kr.sample(model, prompt[None].repeat(4, 1), 6, seed=3, precision=W2)
+    assert torch.equal(batch.input_ids, reference.input_ids) and torch.equal(batch.labels, reference.labels)
+    own = kr.logprobs_of(model, batch, precision=W2)
+    assert float((batch.fields["sampler_logprobs"] - own)[batch.loss_mask].abs().max()) < 1e-5
+
+
+def test_a_student_with_trained_signs_writes_what_its_forward_gives(files):
+    """A two-bit linear whose rotation signs train hands its forward the flips it read; the held weight is the one
+    made with them. With signs flipped the sampler still draws the reference sampler's tokens, and they are other
+    tokens than the unflipped student's: the flips are in the weight that was held."""
+    model, _, _, _ = _models(files)
+    prompt = torch.tensor([5, 9, 200, 17])
+    before = policy.sample(model, prompt, 16, 8, seed=3, precision=W2)
+    names = policy.w2.train_signs(model)
+    with torch.no_grad():
+        for name in names:
+            model.get_parameter(name)[::3].neg_()
+    assert policy.w2.signs_flipped(model)[0] > 0
+    batch = policy.sample(model, prompt, 16, 8, seed=3, precision=W2)
+    reference = kr.sample(model, prompt[None].repeat(16, 1), 8, seed=3, precision=W2)
+    assert torch.equal(batch.input_ids, reference.input_ids) and not torch.equal(batch.input_ids, before.input_ids)
+    ours = kr.logprobs_of(model, batch, precision=W2)
+    assert float((batch.fields["sampler_logprobs"] - ours)[batch.loss_mask].abs().max()) < 1e-5
+
+
+@pytest.mark.parametrize("reading", ["basis", "layer"])
+def test_a_student_with_a_turned_rotation_writes_what_its_forward_gives(files, reading):
+    """A two-bit linear whose rotation trains hands its forward the turn it read; the held weight is the one made
+    with it. With every angle moved the sampler still draws the reference sampler's tokens, in either reading of
+    a trained rotation, and they are other tokens than the Hadamard student's: the turn is in what was held."""
+    model, _, _, _ = _models(files)
+    prompt = torch.tensor([5, 9, 200, 17])
+    before = policy.sample(model, prompt, 16, 8, seed=3, precision=W2)
+    g = torch.Generator().manual_seed(5)
+    with torch.no_grad():
+        for name in policy.w2.train_rotation(model, reading):
+            angles = model.get_parameter(name)
+            angles.copy_(0.3 * torch.randn(angles.shape, generator=g))
+    assert policy.w2.rotation_moved(model)[1] > 0.2
+    batch = policy.sample(model, prompt, 16, 8, seed=3, precision=W2)
+    reference = kr.sample(model, prompt[None].repeat(16, 1), 8, seed=3, precision=W2)
+    assert torch.equal(batch.input_ids, reference.input_ids) and not torch.equal(batch.input_ids, before.input_ids)
+    ours = kr.logprobs_of(model, batch, precision=W2)
+    assert float((batch.fields["sampler_logprobs"] - ours)[batch.loss_mask].abs().max()) < 1e-5
+
+
+def test_prompts_of_different_lengths_are_written_together_and_each_row_reads_only_its_own_prompt(files):
+    """Three prompts of 3, 4 and 6 tokens in one batch, padded on the left under an attention mask. Each group comes
+    back over its own unpadded sequences, and its record is the two-bit forward's log-probability of each token
+    given that prompt alone. Negative control: the same padded batch without the mask gives the shortest prompt
+    other logits than the prompt alone."""
+    model, _, _, _ = _models(files)
+    prompts = [torch.tensor([5, 9, 200]), torch.tensor([7, 7, 31, 2]), torch.tensor([1, 250, 3, 77, 12, 40])]
+    groups = policy.sample_groups(model, prompts, 4, 8, seed=3, precision=W2)
+    assert [g.input_ids.shape for g in groups] == [(4, 10), (4, 11), (4, 13)]
+    for prompt, group in zip(prompts, groups):
+        assert bool((group.input_ids[:, :len(prompt)] == prompt).all()) and int(group.loss_mask.sum()) == 32
+        alone = kr.logprobs_of(model, group, precision=W2)
+        assert float((group.fields["sampler_logprobs"] - alone)[group.loss_mask].abs().max()) < 1e-5
+    assert not torch.equal(groups[0].labels[:, 2:], groups[1].labels[:, 3:])  # the groups are not copies of one another
+    model.eval()
+    with torch.no_grad(), kp.compute(W2, model):
+        alone = model(input_ids=prompts[0][None]).logits[0, -1]
+        padded = torch.cat([torch.zeros(1, 3, dtype=torch.long), prompts[0][None]], dim=1)
+        seen = torch.tensor([[0, 0, 0, 1, 1, 1]])
+        assert float((model(input_ids=padded, attention_mask=seen).logits[0, -1] - alone).abs().max()) < 1e-5
+        assert float((model(input_ids=padded).logits[0, -1] - alone).abs().max()) > 1e-3
+    with pytest.raises(ValueError, match="one row of token IDs"):
+        policy.sample_groups(model, [], 2, 4, seed=0, precision=W2)
+
+
+def test_a_student_with_its_tables_on_a_grid_writes_under_its_16_bit_sibling(files, tmp_path):
+    """The real student holds its vocabulary tables on the sixteen-level grid and may compute in 16 bits. Its
+    sampler holds the output head's hard weight too, in the compute dtype, and its record is the log-probability of
+    each token under that same contract (bf16 matmuls: 2e-3 on the incremental forward against the whole one).
+    Negative control: under the fp32 sibling the same tokens score further off than that. The stage then runs."""
+    two_bit_start(files["teacher"], tmp_path / "student", tables=True)
+    model, manifest = ck.load(tmp_path / "student")
+    assert manifest["precision"] == "w2-h32-v4-fp32" and sorted(policy.w2.tables(model)) == ["lm_head", "model.embed_tokens"]
+    bf16 = kp.sibling(manifest["precision"], "bf16")
+    head = model.lm_head
+    with policy.held_weights(model, torch.bfloat16):
+        assert head.fast_weight().dtype == torch.bfloat16 and "fast_weight" in head.__dict__
+        assert "fast_weight" not in model.model.embed_tokens.__dict__  # a lookup makes its own rows
+    assert "fast_weight" not in head.__dict__
+    prompts = [torch.tensor([5, 9, 200]), torch.tensor([1, 250, 3, 77, 12, 40])]
+    for group in policy.sample_groups(model, prompts, 8, 8, seed=3, precision=bf16):
+        record = group.fields["sampler_logprobs"]
+        same = kr.logprobs_of(model, group, precision=bf16)
+        other = kr.logprobs_of(model, group, precision=manifest["precision"])
+        assert float((record - same)[group.loss_mask].abs().max()) < 2e-2
+        assert float((record - other)[group.loss_mask].abs().mean()) > float((record - same)[group.loss_mask].abs().mean())
+    changes = dict(student=str(tmp_path / "student"), compute="bf16", steps=2, eval_every=2, eval_prompts=4, check_update=True)
+    evals = _evals(policy.train(_args(files, tmp_path / "opd.jsonl", "opd", **changes)))
+    assert evals[-1]["masked_share"] < 0.01 and math.isfinite(evals[-1]["held_out"]["reverse_kl"]) and evals[-1]["codes_changed"] > 0
+    with pytest.raises(ValueError, match="unknown compute dtype"):
+        policy.train(_args(files, tmp_path / "x.jsonl", "opd", compute="fp16"))
+
+
+def test_nothing_after_a_rows_end_carries_a_loss_and_sampling_stops_when_every_row_has_ended(files):
+    model, _, _, _ = _models(files)
+    prompt = torch.tensor([5, 9, 200, 17])
+    free = policy.sample(model, prompt, 16, 8, seed=3, precision=W2)
+    eos = int(free.labels[0, 5])  # the token row 0 wrote third: with it as the end, row 0 ends there
+    batch = policy.sample(model, prompt, 16, 8, seed=3, precision=W2, eos_token_id=eos)
+    assert torch.equal(batch.input_ids, free.input_ids)  # the same draws
+    wrote = policy.responses(batch, eos)
+    assert wrote[0] == (free.labels[0, 3:5].tolist(), True) and int(batch.loss_mask[0].sum()) == 3
+    for row, (tokens, ended) in enumerate(wrote):
+        written = free.labels[row, 3:].tolist()
+        assert tokens == (written[:written.index(eos)] if ended else written) and ended == (eos in written)
+        assert int(batch.loss_mask[row].sum()) == len(tokens) + ended
+    # Every row ends at its first token when that token is the end: one token is drawn and sampling stops.
+    first = policy.sample(model, prompt, 1, 8, seed=3, precision=W2, eos_token_id=int(free.labels[0, 3]))
+    assert first.input_ids.shape == (1, 4) and policy.responses(first, int(free.labels[0, 3])) == [([], True)]
+    # Two end tokens: a row ends at whichever comes first. Negative control: a row whose first token is the second
+    # id writes on past it when the first id alone is the end.
+    row, other = next((r, t) for r, t in enumerate(free.labels[:, 3].tolist()) if t != eos)
+    both = policy.sample(model, prompt, 16, 8, seed=3, precision=W2, eos_token_id=[eos, other])
+    for r, (tokens, ended) in enumerate(policy.responses(both, [eos, other])):
+        written = free.labels[r, 3:].tolist()
+        stop = min([written.index(t) for t in (other, eos) if t in written], default=None)
+        assert tokens == written[:stop] and ended == (stop is not None)
+        assert int(both.loss_mask[r].sum()) == len(tokens) + ended
+    assert int(both.loss_mask[row].sum()) == 1 and int(batch.loss_mask[row].sum()) > 1
+    with pytest.raises(ValueError, match="token ID, or several"):
+        policy.sample(model, prompt, 2, 4, seed=0, precision=W2, eos_token_id=[])
+    with pytest.raises(ValueError, match="one row of token IDs"):
+        policy.sample(model, prompt[None], 2, 4, seed=0, precision=W2)
+    with pytest.raises(ValueError, match="positive integers"):
+        policy.sample(model, prompt, 0, 4, seed=0, precision=W2)
+
+
+def test_rows_written_in_stages_are_the_models_own_text_each_to_its_own_end(files, monkeypatch):
+    """`sample_staged`: rows written to a first length together, those still writing continued together to twice
+    that, and so on, each prompt to its own limit. One stage in one batch gives `sample_groups`'s tokens and
+    records. In several stages and batches: no forward holds more positions or more rows than asked; a row's tokens stop at its
+    end or at its prompt's limit and nothing after carries a loss; every written token's record is the model's own
+    log-probability of it given the prompt and the text before it, whatever stage wrote it; the same seed writes
+    the same rows. Negative control: a record shifted by one position is not that log-probability."""
+    model, _, _, _ = _models(files)
+    prompts = [torch.tensor([5, 9, 200]), torch.tensor([7, 7, 31, 2]), torch.tensor([1, 250, 3, 77, 12, 40])]
+    free = policy.sample_groups(model, prompts, 4, 16, seed=3, precision=W2)
+    eos = int(free[0].labels[0, 6])  # a token the first row writes: with it as the end, rows end at different lengths
+    whole = policy.sample_groups(model, prompts, 4, 16, seed=3, precision=W2, eos_token_id=eos)
+    one = policy.sample_staged(model, prompts, 4, [16] * 3, seed=3, precision=W2, eos_token_id=eos, first=16)
+    for a, b in zip(one, whole):
+        assert policy.responses(a, eos) == policy.responses(b, eos)
+        assert torch.allclose(a.fields["sampler_logprobs"][a.loss_mask], b.fields["sampler_logprobs"][b.loss_mask], atol=1e-6)
+    assert len({int(b.loss_mask[row].sum()) for b in whole for row in range(4)}) > 2  # the rows do end at different lengths
+    calls, real = [], policy.sample_groups
+
+    def counted(m, starts, rows, new, **how):
+        calls.append((len(starts) * rows, max(len(p) for p in starts) + new, new))
+        return real(m, starts, rows, new, **how)
+
+    monkeypatch.setattr(policy, "sample_groups", counted)
+    limits = [16, 6, 9]
+    staged = policy.sample_staged(model, prompts, 4, limits, seed=3, precision=W2, eos_token_id=eos, first=4, positions=60)
+    assert len(calls) > 3 and calls[0][2] == 4
+    assert {4, 8} <= {new for _, _, new in calls} <= {1, 2, 4, 8}  # limits 9 and 6 can clip the last draw
+    assert all(rows * width <= 60 for rows, width, _ in calls) and calls[0][0] < 12  # the first stage alone is several batches
+    for group, prompt, limit in zip(staged, prompts, limits):
+        n = len(prompt)
+        assert bool((group.input_ids[:, :n] == prompt).all())
+        for row in range(4):
+            tokens = group.labels[row][group.loss_mask[row]].tolist()
+            assert tokens and eos not in tokens[:-1] and (tokens[-1] == eos or len(tokens) == limit) and len(tokens) <= limit
+            assert bool(group.loss_mask[row, n - 1:n - 1 + len(tokens)].all())  # one run, from the prompt's last position
+        own = kr.logprobs_of(model, group, precision=W2)
+        assert float((group.fields["sampler_logprobs"] - own)[group.loss_mask].abs().max()) < 1e-5
+        shifted = torch.roll(group.fields["sampler_logprobs"], 1, dims=1)
+        assert float((shifted - own)[group.loss_mask].abs().max()) > 1e-2
+    assert max(int(g.loss_mask.sum(1).max()) for g in staged) > 8  # some row was written through three stages
+    again = policy.sample_staged(model, prompts, 4, limits, seed=3, precision=W2, eos_token_id=eos, first=4, positions=60)
+    assert all(torch.equal(a.labels, b.labels) and torch.equal(a.loss_mask, b.loss_mask) for a, b in zip(again, staged))
+    other = policy.sample_staged(model, prompts, 4, limits, seed=4, precision=W2, eos_token_id=eos, first=4, positions=60)
+    assert any(a.labels.shape != b.labels.shape or not torch.equal(a.labels, b.labels) for a, b in zip(other, staged))
+    # The end as a list of one is the same end; with two ends a row stops at whichever it writes first, in whatever
+    # stage it writes it, and is not continued in the next stage.
+    listed = policy.sample_staged(model, prompts, 4, limits, seed=3, precision=W2, eos_token_id=[eos], first=4, positions=60)
+    assert all(torch.equal(a.labels, b.labels) and torch.equal(a.loss_mask, b.loss_mask) for a, b in zip(listed, staged))
+    second = next(t for g in staged for row in range(4) for t in g.labels[row][g.loss_mask[row]].tolist()[1:] if t != eos)
+    both = policy.sample_staged(model, prompts, 4, limits, seed=3, precision=W2, eos_token_id=[eos, second], first=4, positions=60)
+    stopped_on_second = 0
+    for group, limit in zip(both, limits):
+        for row in range(4):
+            tokens = group.labels[row][group.loss_mask[row]].tolist()
+            assert not {eos, second} & set(tokens[:-1]) and (tokens[-1] in (eos, second) or len(tokens) == limit)
+            assert policy.responses(group, [eos, second])[row][1] == (tokens[-1] in (eos, second))
+            stopped_on_second += tokens[-1] == second
+    assert stopped_on_second  # the second end did end some row
+    # A row whose end, given in a list, is the last token of a stage ends there: it is not continued in the next.
+    # (A stage of one batch draws as `sample_groups` does, so the row's first four tokens are `free`'s.)
+    row, written = next((r, free[0].labels[r, 2:6].tolist()) for r in range(4)
+                        if free[0].labels[r, 5] not in free[0].labels[r, 2:5].tolist())
+    edge = policy.sample_staged(model, prompts, 4, [16] * 3, seed=3, precision=W2, eos_token_id=[written[-1]], first=4)
+    assert edge[0].labels[row][edge[0].loss_mask[row]].tolist() == written
+    # A bound on the rows a forward holds, beside the one on positions: no forward holds more, and the rows are whole.
+    del calls[:]
+    few = policy.sample_staged(model, prompts, 4, limits, seed=3, precision=W2, eos_token_id=eos, first=4, positions=60, together=3)
+    assert calls and all(rows <= 3 and rows * width <= 60 for rows, width, _ in calls) and any(rows == 3 for rows, _, _ in calls)
+    for group in few:
+        own = kr.logprobs_of(model, group, precision=W2)
+        assert float((group.fields["sampler_logprobs"] - own)[group.loss_mask].abs().max()) < 1e-5
+    # The prompt pass's bound (PREFILL_POSITIONS): no forward reads more than that many positions of text at once
+    # (rows times the longest text so far), and the rows are still the model's own text.
+    del calls[:]
+    monkeypatch.setattr(policy, "PREFILL_POSITIONS", 24)
+    read = []
+    real_staged_groups = policy.sample_groups
+
+    def reading(m, starts, rows, new, **how):
+        read.append(len(starts) * rows * max(len(p) for p in starts))
+        return real_staged_groups(m, starts, rows, new, **how)
+
+    monkeypatch.setattr(policy, "sample_groups", reading)
+    bounded = policy.sample_staged(model, prompts, 4, limits, seed=3, precision=W2, eos_token_id=eos, first=4, positions=60)
+    assert read and all(n <= 24 or n // 4 <= 24 for n in read) and max(read) <= 24
+    for group in bounded:
+        own = kr.logprobs_of(model, group, precision=W2)
+        assert float((group.fields["sampler_logprobs"] - own)[group.loss_mask].abs().max()) < 1e-5
+    monkeypatch.setattr(policy, "sample_groups", counted)
+    with pytest.raises(ValueError, match="one positive integer a prompt"):
+        policy.sample_staged(model, prompts, 4, [16, 16], seed=3, precision=W2)
+
+
+def test_staged_decode_skips_only_tokens_past_every_limit_in_the_batch(files, monkeypatch):
+    model, _, _, _ = _models(files)
+    prompts = [torch.tensor([i, 9, 200]) for i in range(4)]
+    limits = [1, 2, 6, 12]
+    run = dict(seed=3, precision=W2, first=4, positions=30, together=3, stop_loops=True)
+    # Rounding each limit up to its stage boundary reproduces the old full-stage draws.
+    # Each row leaves in the same stage; use the retained prefix of those draws as the reference.
+    full = policy.sample_staged(model, prompts, 2, [4, 4, 8, 16], **run)
+    calls, sample = [], policy.sample_groups
+
+    def counted(m, starts, rows, new, **how):
+        calls.append(new)
+        return sample(m, starts, rows, new, **how)
+
+    monkeypatch.setattr(policy, "sample_groups", counted)
+    capped = policy.sample_staged(model, prompts, 2, limits, **run)
+    # The first batch mixes limits 1 and 2. The last two rows would fit together at the
+    # shorter budget, but must keep their original batches and independent draw seeds.
+    assert calls == [2, 4, 4, 2, 4, 4, 4]
+    for prompt, limit, got, original in zip(prompts, limits, capped, full, strict=True):
+        width = len(prompt) - 1 + limit
+        assert torch.equal(got.input_ids, original.input_ids[:, :width])
+        assert torch.equal(got.labels, original.labels[:, :width])
+        assert torch.equal(got.loss_mask, original.loss_mask[:, :width])
+        assert torch.equal(got.fields["sampler_logprobs"], original.fields["sampler_logprobs"][:, :width])
+
+
+@pytest.mark.parametrize("block,width,moved", [(32, 64, 0.3), (128, 256, 0.3), (1024, 2048, 0.3), (32, 64, 0.0), (1024, 2048, 0.0)],
+                         ids=["matrix", "staged", "wide", "hadamard", "wide-hadamard"])
+def test_a_readers_held_rotation_is_the_forwards_own_in_one_product(block, width, moved, monkeypatch):
+    """`w2.hold_rotation`: a two-bit linear that only reads turns its input by one product with its block's matrix.
+    Where a trained rotation is a matrix product already (a narrow block) the output is the forward's to the bit;
+    for a wide block and for the fixed Hadamard rotation it is the staged rotation's to fp32 rounding, with the
+    weight in the same basis (a moved rotation's master is still taken there). With the weight held as a writer
+    holds it, no stage of the transform runs; a
+    forward that would train is refused; another matrix is another forward; released, the forward is its own
+    again. Under 16-bit compute the two agree to the product's rounding."""
+    w2 = policy.w2
+    torch.manual_seed(0)
+    base = torch.nn.Linear(width, 6, bias=False)
+    with torch.no_grad():
+        base.weight.mul_(torch.rand(6, 1) * 3 + 0.2)
+    module = w2.W2Linear(base, w2.Scheme("w2", f"signed-fwht{block}"), w2.seeded_signs(width, 3))
+    if moved:
+        angles = torch.randn(w2.angle_shape(block), generator=torch.Generator().manual_seed(1)) * moved
+        module.register_parameter(w2.ANGLES["basis"], torch.nn.Parameter(angles))
+    model = torch.nn.Sequential(module)
+    x = torch.randn(5, 3, width, generator=torch.Generator().manual_seed(2))
+    with torch.no_grad():
+        plain = model(x)
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            narrow = model(x).float()
+        assert w2.hold_rotation(model) == 1
+        held = model(x)
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            narrow_held = model(x).float()
+    scale = float(plain.abs().max())
+    if moved and block <= w2.DENSE_BLOCK:
+        assert torch.equal(held, plain)
+    assert float((held - plain).abs().max()) < 2e-5 * scale
+    assert float((narrow_held - narrow).abs().max()) < 0.05 * scale and float((narrow - plain).abs().max()) < 0.05 * scale
+
+    def never(*args, **kwargs):
+        raise AssertionError("a stage of the transform ran in a held rotation's forward")
+
+    with torch.no_grad(), policy.held_weights(model):  # as a writer reads: the weight made once, in its basis
+        for name in ("_staged", "_fwht", "_butterfly", "_mix_stage"):
+            monkeypatch.setattr(w2, name, never)
+        assert torch.equal(model(x), held)
+        monkeypatch.undo()
+    with pytest.raises(ValueError, match="a reader's"):
+        model(x)
+    matrix, turn, was, mark = module.__dict__[w2.HELD_ROTATION]
+    module.__dict__[w2.HELD_ROTATION] = (torch.roll(matrix, 1, 0), turn, was, mark)
+    with torch.no_grad():
+        assert float((model(x) - plain).abs().max()) > 1e-2 * scale
+    w2.release_rotation(model)
+    with torch.no_grad():
+        assert torch.equal(model(x), plain)
+    assert model(x).requires_grad
+    if moved:
+        # Angles written again after the hold (an optimizer's step, a load into the same tensor): the held matrix
+        # is no longer theirs, and the forward says so; held again, it is the new angles' forward.
+        w2.hold_rotation(model)
+        with torch.no_grad():
+            module._parameters[w2.ANGLES["basis"]].mul_(0.5)
+            with pytest.raises(ValueError, match="angles changed under a held rotation"):
+                model(x)
+            w2.release_rotation(model)
+            other = model(x)
+            w2.hold_rotation(model)
+            assert float((model(x) - other).abs().max()) < 2e-5 * scale and float((other - plain).abs().max()) > 1e-3 * scale
+        w2.release_rotation(model)
+    # Two linears whose angles hold the same numbers share one matrix; other numbers get their own.
+    twin = w2.W2Linear(base, w2.Scheme("w2", f"signed-fwht{block}"), w2.seeded_signs(width, 3))
+    far = w2.W2Linear(base, w2.Scheme("w2", f"signed-fwht{block}"), w2.seeded_signs(width, 3))
+    if moved:
+        twin.register_buffer("w2_angles", module.angles().detach().clone())
+    far.register_buffer("w2_angles", torch.full(w2.angle_shape(block), 0.1))
+    three = torch.nn.ModuleList([module, twin, far])
+    assert w2.hold_rotation(three) == 2
+    assert module.__dict__[w2.HELD_ROTATION][0] is twin.__dict__[w2.HELD_ROTATION][0]
+    w2.release_rotation(three)
+    # Where fp32 products may run at reduced precision (TF32), nothing is held.
+    was = torch.get_float32_matmul_precision()
+    torch.set_float32_matmul_precision("high")
+    try:
+        with pytest.raises(ValueError, match="TF32"):
+            w2.hold_rotation(model)
+    finally:
+        torch.set_float32_matmul_precision(was)
+    assert w2.HELD_ROTATION not in module.__dict__
+
+
+def test_a_writer_asked_to_holds_its_rotation_with_its_weights_and_writes_the_same_step(files, tmp_path, monkeypatch):
+    """--hold-rotation: a writer's student holds every rotated linear's rotation from the moment it is loaded, and
+    says so in its log; the logits are the plain forward's to fp32 rounding, and the step it writes is the step
+    written without the option (the same tokens, the same record to rounding). Without the option nothing is held."""
+    w2 = policy.w2
+    model, manifest = ck.load(files["student"])
+    precision = manifest["precision"]
+    batch = policy.sample(model, torch.arange(8, 14), 3, 5, seed=3, precision=precision)
+    before = policy._logits(model, precision, batch)
+    policy.hold_for_good(model, kp.contract(precision).compute, rotation=True)
+    sites = [m for m in policy._sites(model) if m.block is not None]
+    assert sites and all(w2.HELD_ROTATION in m.__dict__ for m in sites)
+    after = policy._logits(model, precision, batch)
+    assert float((after - before).abs().max()) < 1e-4 * float(before.abs().max())
+    seen, real = [], policy.hold_for_good
+
+    def spied(model, dtype=None, *, rotation=False, product="fp32"):
+        freed = real(model, dtype, rotation=rotation, product=product)
+        seen.append((rotation, sum(w2.HELD_ROTATION in m.__dict__ for m in policy._sites(model))))
+        return freed
+
+    monkeypatch.setattr(policy, "hold_for_good", spied)
+    steps = {}
+    for name, hold in (("plain", False), ("held", True)):
+        folder = tmp_path / name
+        args = _args(files, tmp_path / f"{name}.jsonl", "opd", rollouts=str(folder), steps=2, refresh=2, writer=0,
+                     writers=1, wait_minutes=0.02, lag=0, prompts_per_step=4, samples=4, eval_prompts=2,
+                     eval_samples=2, hold_rotation=hold)
+        # The run's record, as the trainers write it at their start: a writer writes nothing before it.
+        policy._claim(folder, manifest["digest"], policy._written_under(args, policy.read_prompts(files["prompts"])), None)
+        with pytest.raises(TimeoutError, match="no student version"):  # no trainer here publishes the run's end
+            policy.write(args)
+        records = [json.loads(line) for line in (tmp_path / f"{name}.jsonl").read_text(encoding="utf-8").splitlines()]
+        assert [r["rotation_held"] for r in records if r["event"] == "loaded"] == [hold]
+        assert records[0]["event"] == "start" and records[0]["rotation_held"] is hold and records[0]["rotation_products_to"] == w2.DENSE_BLOCK
+        assert [r["step"] for r in records if r["event"] == "written"] == [0, 1]
+        steps[name] = [policy.read_step(policy.step_file(folder, step), "cpu")[0] for step in range(2)]
+    assert seen == [(False, 0), (True, len(sites))]
+    for a, b in zip(steps["plain"], steps["held"]):
+        for g, h in zip(a, b):
+            assert torch.equal(g.labels, h.labels) and torch.equal(g.loss_mask, h.loss_mask)
+            assert float((g.fields["sampler_logprobs"] - h.fields["sampler_logprobs"]).abs().max()) < 1e-4
+
+
+def test_a_model_decoding_in_fixed_shapes_writes_what_the_growing_cache_writes(files, monkeypatch):
+    """`decode_in_graphs`: the prompt's forward fills the model's static cache, and every token's forward reads it in
+    fixed shapes (`_StaticStep`; replayed as a CUDA graph on a GPU, run as it is here). Padded prompts under a mask,
+    one prompt with none, and rows written in stages all draw the growing cache's tokens with the same seeds, and
+    each record is the two-bit forward's log-probability to fp32 rounding. Negative control: a step that leaves the
+    slot it writes out of the mask reads other logits. Asked off, the model decodes with the growing cache again."""
+    model, manifest = ck.load(files["student"])
+    precision = manifest["precision"]
+    prompts = [torch.tensor([5, 9, 200]), torch.tensor([7, 7, 31, 2]), torch.tensor([1, 250, 3, 77, 12, 40])]
+    steps, real = [], policy._StaticStep
+
+    def counted(*args, **kwargs):
+        steps.append(args[-1])  # whether it would capture
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(policy, "_StaticStep", counted)
+    assert not policy._capture(torch.device("cpu"))
+    reference = None
+    for case in (prompts, prompts[2:]):
+        growing = policy.sample_groups(model, case, 4, 8, seed=3, precision=precision)
+        reference = reference or growing
+        policy.decode_in_graphs(model)
+        fixed = policy.sample_groups(model, case, 4, 8, seed=3, precision=precision)
+        policy.decode_in_graphs(model, False)
+        for g, h in zip(growing, fixed):
+            assert torch.equal(g.input_ids, h.input_ids) and torch.equal(g.labels, h.labels) and torch.equal(g.loss_mask, h.loss_mask)
+            assert float((g.fields["sampler_logprobs"] - h.fields["sampler_logprobs"]).abs().max()) < 1e-5
+            own = kr.logprobs_of(model, h, precision=precision)
+            assert float((h.fields["sampler_logprobs"] - own)[h.loss_mask].abs().max()) < 1e-5
+    assert steps == [False, False]
+    limits = [10, 6, 12]
+    growing = policy.sample_staged(model, prompts, 2, limits, seed=5, precision=precision, first=4)
+    policy.decode_in_graphs(model)
+    fixed = policy.sample_staged(model, prompts, 2, limits, seed=5, precision=precision, first=4)
+    for g, h in zip(growing, fixed):
+        assert torch.equal(g.labels, h.labels) and torch.equal(g.loss_mask, h.loss_mask)
+        assert float((g.fields["sampler_logprobs"] - h.fields["sampler_logprobs"]).abs().max()) < 1e-5
+    assert len(steps) > 2 and policy.DECODE_GRAPHS in model.__dict__
+
+    def blind(self, token):  # the token's own slot left out of the mask: it reads what it writes without its keys
+        self.token.copy_(token)
+        self.position.fill_(self.at)
+        self.at += 1
+        return self._forward()
+
+    monkeypatch.setattr(real, "__call__", blind)
+    off = policy.sample_groups(model, prompts, 4, 8, seed=3, precision=precision)
+    first = [float((g.fields["sampler_logprobs"][:, len(p) - 1] - h.fields["sampler_logprobs"][:, len(p) - 1]).abs().max())
+             for p, g, h in zip(prompts, reference, off)]
+    later = [float((g.fields["sampler_logprobs"] - h.fields["sampler_logprobs"])[g.loss_mask & h.loss_mask].abs().max())
+             for g, h in zip(reference, off)]
+    assert max(first) < 1e-5 and max(later) > 1e-3  # the first token is the prompt's forward's; every later one is a step's
+    policy.decode_in_graphs(model, False)
+    assert policy.DECODE_GRAPHS not in model.__dict__
+
+
+def test_fixed_shape_decode_under_a_bf16_contract_keeps_keys_and_values_in_their_own_dtypes(files):
+    """Under a bf16 contract the keys leave their norm and rotation in fp32 and the values their projection in bf16.
+    The static cache keeps each in its own dtype, as the growing cache does (`_static_cache`; transformers alone
+    makes both fp32 slots, and a 27B writer's first card run failed on copying bf16 values into them). The fixed
+    shapes then draw the growing cache's tokens, each record within bf16 attention's rounding of the growing one's.
+    The negative control is transformers' own cache, which refuses the bf16 values."""
+    model, manifest = ck.load(files["student"])
+    assert manifest["precision"] == "w2-h32-fp32"
+    precision = "w2-h32-bf16"  # the same two-bit weights, products and activations in bf16
+    prompts = [torch.tensor([5, 9, 200]), torch.tensor([7, 7, 31, 2]), torch.tensor([1, 250, 3, 77, 12, 40])]
+    made, real = [], policy._static_cache
+
+    def kept(*args, **kwargs):
+        made.append(real(*args, **kwargs))
+        return made[-1]
+
+    growing = policy.sample_groups(model, prompts, 4, 8, seed=3, precision=precision)
+    policy.decode_in_graphs(model)
+    try:
+        policy._static_cache = kept
+        fixed = policy.sample_groups(model, prompts, 4, 8, seed=3, precision=precision)
+        attention = [layer for layer in made[0].layers if hasattr(layer, "keys") and layer.is_initialized]
+        assert attention and all(layer.keys.dtype == torch.float32 and layer.values.dtype == torch.bfloat16
+                                 for layer in attention)
+        for g, h in zip(growing, fixed):
+            assert torch.equal(g.labels, h.labels) and torch.equal(g.loss_mask, h.loss_mask)
+            # The logits are bf16 values: between 4 and 8 their spacing is 2^-5, so the attention's other order of
+            # summing moves a record by a fraction of it (measured 0.003), never by a step's worth.
+            assert float((g.fields["sampler_logprobs"] - h.fields["sampler_logprobs"]).abs().max()) < 2 ** -6
+        policy._static_cache = lambda model, length: policy.StaticCache(config=model.config, max_cache_len=length)
+        with pytest.raises(RuntimeError, match="same dtype"):
+            policy.sample_groups(model, prompts, 4, 8, seed=3, precision=precision)
+    finally:
+        policy._static_cache = real
+        policy.decode_in_graphs(model, False)
+
+
+def test_a_held_rotations_product_may_be_taken_in_less_than_fp32_by_a_readers_choice():
+    """`w2.hold_rotation(model, product)`: "fp32" is the held rotation as before; "bf16" holds the matrix in bf16 and
+    rounds every turned activation (further from the forward than fp32's rounding, nearer than 5% of its scale);
+    "tf32" is the fp32 product on a CPU (the backend takes no TF32 there) and leaves the process's own setting as it
+    was. Released, nothing of it is left. An unknown product is refused, and so is a product without a held rotation."""
+    w2 = policy.w2
+    torch.manual_seed(0)
+    base = torch.nn.Linear(64, 6, bias=False)
+    module = w2.W2Linear(base, w2.Scheme("w2", "signed-fwht32"), w2.seeded_signs(64, 3))
+    module.register_parameter(w2.ANGLES["basis"], torch.nn.Parameter(torch.randn(w2.angle_shape(32)) * 0.3))
+    model = torch.nn.Sequential(module)
+    x = torch.randn(5, 3, 64, generator=torch.Generator().manual_seed(2))
+    with torch.no_grad():
+        plain = model(x)
+        scale = float(plain.abs().max())
+        w2.hold_rotation(model)
+        fp32 = model(x)
+        w2.hold_rotation(model, "bf16")
+        assert module.__dict__[w2.HELD_ROTATION][0].dtype == torch.bfloat16 and module.__dict__[w2.HELD_PRODUCT] == "bf16"
+        bf16 = model(x)
+        was = torch.backends.cuda.matmul.allow_tf32
+        w2.hold_rotation(model, "tf32")
+        tf32 = model(x)
+        assert torch.backends.cuda.matmul.allow_tf32 == was
+        w2.hold_rotation(model, "fp32")
+        assert w2.HELD_PRODUCT not in module.__dict__ and torch.equal(model(x), fp32)
+    assert torch.equal(fp32, plain) and torch.equal(tf32, fp32)
+    assert 1e-4 * scale < float((bf16 - plain).abs().max()) < 0.05 * scale
+    w2.hold_rotation(model, "bf16")
+    w2.release_rotation(model)
+    assert w2.HELD_ROTATION not in module.__dict__ and w2.HELD_PRODUCT not in module.__dict__
+    with pytest.raises(ValueError, match="one of"):
+        w2.hold_rotation(model, "fp16")
+    with pytest.raises(ValueError, match="hold the rotation"):
+        policy.hold_for_good(model, product="bf16")
+
+
+def test_a_writer_asked_for_graphs_and_a_rotation_product_says_so_and_writes_its_steps(files, tmp_path):
+    """--decode-graphs and --rotation-product are a writer's own choices: its log says which it made, its model is
+    asked to decode in fixed shapes and holds its rotation's product as asked, and it writes the run's steps. With
+    graphs alone the steps are the plain writer's (the same tokens, the same record to rounding). A trainer's run
+    record is the same either way: neither is a setting a step file is checked against."""
+    _, manifest = ck.load(files["student"])
+    steps, models, real = {}, [], policy.decode_in_graphs
+
+    def spied(model, on=True):
+        models.append((on, any(policy.w2.HELD_PRODUCT in m.__dict__ for m in policy._sites(model))))
+        return real(model, on)
+
+    for name, graphs, product in (("plain", False, "fp32"), ("graphs", True, "fp32"), ("bf16", True, "bf16")):
+        folder = tmp_path / name
+        args = _args(files, tmp_path / f"{name}.jsonl", "opd", rollouts=str(folder), steps=2, refresh=2, writer=0,
+                     writers=1, wait_minutes=0.02, lag=0, prompts_per_step=4, samples=4, eval_prompts=2,
+                     eval_samples=2, hold_rotation=True, decode_graphs=graphs, rotation_product=product)
+        under = policy._written_under(args, policy.read_prompts(files["prompts"]))
+        assert under == policy._written_under(_args(files, tmp_path / "x.jsonl", "opd", rollouts=str(folder), steps=2,
+                                                    refresh=2, writer=0, writers=1, wait_minutes=0.02, lag=0,
+                                                    prompts_per_step=4, samples=4, eval_prompts=2, eval_samples=2),
+                                              policy.read_prompts(files["prompts"]))
+        policy._claim(folder, manifest["digest"], under, None)
+        policy.decode_in_graphs = spied
+        try:
+            with pytest.raises(TimeoutError, match="no student version"):
+                policy.write(args)
+        finally:
+            policy.decode_in_graphs = real
+        records = [json.loads(line) for line in (tmp_path / f"{name}.jsonl").read_text(encoding="utf-8").splitlines()]
+        assert records[0]["decode_graphs"] is graphs and records[0]["rotation_product"] == product
+        assert [r["step"] for r in records if r["event"] == "written"] == [0, 1]
+        steps[name] = [policy.read_step(policy.step_file(folder, step), "cpu")[0] for step in range(2)]
+    assert models == [(False, False), (True, False), (True, True)]
+    for a, b in zip(steps["plain"], steps["graphs"]):
+        for g, h in zip(a, b):
+            assert torch.equal(g.labels, h.labels) and torch.equal(g.loss_mask, h.loss_mask)
+            assert float((g.fields["sampler_logprobs"] - h.fields["sampler_logprobs"]).abs().max()) < 1e-5
+
+
+def test_writers_that_share_a_step_write_its_parts_and_a_trainer_reads_it_whole(files, tmp_path):
+    """--step-writers 2 with four writers and rounds of two steps: every writer writes one part of one step a round
+    (part k of step s is writer (2s + k) mod 4's), each part every second prompt of the step in a file of its
+    own. Read whole, the step holds its prompts in the step's own order with each prompt's rows, and what was seen
+    is the parts' added up; a trainer trains on it. A part is refused in another part's place, a trainer that
+    does not know the step is shared is refused the run's folder, and a writer started again writes nothing twice."""
+    folder = tmp_path / "shared"
+    run = dict(rollouts=str(folder), steps=2, refresh=2, eval_every=2, writers=4, lag=0, prompts_per_step=4, samples=4,
+               eval_prompts=2, eval_samples=2, step_writers=2)
+    logs = {}
+    student = ck.load(files["student"])[1]["digest"]
+    # The run's record, as the trainers write it at their start: writers write nothing before it.
+    policy._claim(folder, student, policy._written_under(_args(files, tmp_path / "c.jsonl", "opd", **run),
+                                                         policy.read_prompts(files["prompts"])), None)
+    for writer in (3, 2, 1, 0):  # in any order: a part is one writer's whatever the others have done
+        args = _args(files, tmp_path / f"writer-{writer}.jsonl", "opd", writer=writer, wait_minutes=0.02, **run)
+        if writer == 0:  # the writer that reads the versions waits for the run's end, which no trainer here publishes
+            with pytest.raises(TimeoutError, match="no student version"):
+                policy.write(args)
+        else:
+            policy.write(args)
+        logs[writer] = [json.loads(line) for line in (tmp_path / f"writer-{writer}.jsonl").read_text(encoding="utf-8").splitlines()]
+    wrote = {w: [(r["step"], r["part"]) for r in records if r["event"] == "written"] for w, records in logs.items()}
+    assert wrote == {0: [(0, 0)], 1: [(0, 1)], 2: [(1, 0)], 3: [(1, 1)]}
+    assert sorted(p.name for p in folder.glob("step-*")) == [f"step-{s:06d}.part-{k:02d}.safetensors" for s in (0, 1) for k in (0, 1)]
+    args = _args(files, tmp_path / "t.jsonl", "opd", **run)
+    prompts = policy.read_prompts(files["prompts"])
+    under = policy._written_under(args, prompts)
+    assert under["step_writers"] == 2 and "step_writers" not in policy._written_under(_args(files, tmp_path / "x.jsonl", "opd", **{**run, "step_writers": 1}), prompts)
+    # Every part of every step draws with a seed of its own; part 0's is the step's, so one part is the whole step's file.
+    seeds = {(step, part): policy.part_seed(args, step, part) for step in range(8) for part in range(4)}
+    assert len(set(seeds.values())) == 32 and all(seeds[step, 0] == policy._step_seed(args, step) for step in range(8))
+    tokens = 0
+    for step in (0, 1):
+        groups, seen = policy.read_parts(folder, step, 2, "cpu", 0.02, under, 0, student)
+        picks = policy._picks(prompts, args, step)
+        assert len(groups) == 4 and seen["rows"] == 16
+        for group, index in zip(groups, picks):  # the step's prompts, in the step's order, each with its own rows
+            n = int(prompts.length[index])
+            assert group.input_ids.shape[0] == 4 and bool((group.input_ids[:, :n] == prompts.ids[index, :n]).all())
+        assert seen["tokens"] == sum(int(g.loss_mask.sum()) for g in groups)
+        tokens += seen["tokens"]
+    a, b = policy.read_step(policy.step_file(folder, 0, 0), "cpu")[0], policy.read_step(policy.step_file(folder, 0, 1), "cpu")[0]
+    assert not any(torch.equal(x.input_ids[:, :3], y.input_ids[:, :3]) for x, y in zip(a, b))  # other prompts, not the same twice
+    records = policy.train(_args(files, tmp_path / "trainer.jsonl", "opd", wait_minutes=0.02, **run))
+    assert _evals(records)[-1]["step"] == 2 and _evals(records)[-1]["written_tokens"] == tokens
+    # A part in another part's place, a step that is not shared, a writer started again.
+    import shutil
+    swapped = tmp_path / "swapped"
+    shutil.copytree(folder, swapped, ignore=shutil.ignore_patterns("student-*"))
+    shutil.copy(policy.step_file(swapped, 0, 1), policy.step_file(swapped, 0, 0))
+    with pytest.raises(ValueError, match="part 0 of 2: it is step 0 by version 0, part 1 of 2"):
+        policy.read_parts(swapped, 0, 2, "cpu", 0.02, under, 0, student)
+    with pytest.raises(FileExistsError, match="holds another run's files"):  # its steps are written under other settings
+        policy.train(_args(files, tmp_path / "alone.jsonl", "opd", wait_minutes=0.02, **{**run, "step_writers": 1, "rollouts": str(swapped)}))
+    policy.write(_args(files, tmp_path / "again.jsonl", "opd", writer=1, wait_minutes=0.02, **run))
+    assert not [line for line in (tmp_path / "again.jsonl").read_text(encoding="utf-8").splitlines() if '"written"' in line]
+    with pytest.raises(ValueError, match="shares a step's 4 prompts equally"):
+        policy.step_parts(_args(files, tmp_path / "y.jsonl", "opd", prompts_per_step=4, step_writers=3))
+
+
+def test_a_sharded_trainer_logs_the_largest_ranks_memory_beside_its_own(monkeypatch):
+    """`distill.mesh_memory`: on a mesh the reading line carries the largest of every rank's peak and held memory
+    beside rank 0's own, reduced by maximum; alone, or where the device keeps no high-water mark, only its own."""
+    mesh = object()
+    monkeypatch.setattr(distill, "memory", lambda device: {"peak_memory_bytes": 5, "held_memory_bytes": 3})
+    asked = []
+
+    def total(values, where, op=None):
+        asked.append((list(values), where, op))
+        return torch.tensor([9.0, 4.0], dtype=torch.float64)
+
+    monkeypatch.setattr(distill.kmesh, "total", total)
+    assert distill.mesh_memory("cuda:0", mesh) == {"peak_memory_bytes": 5, "held_memory_bytes": 3,
+                                                 "peak_memory_bytes_largest_rank": 9, "held_memory_bytes_largest_rank": 4}
+    assert asked == [([5, 3], mesh, distill.kmesh.dist.ReduceOp.MAX)]
+    assert distill.mesh_memory("cuda:0") == {"peak_memory_bytes": 5, "held_memory_bytes": 3} and len(asked) == 1
+    monkeypatch.setattr(distill, "memory", lambda device: {"peak_memory_bytes": None, "held_memory_bytes": None})
+    assert distill.mesh_memory("cpu", mesh) == {"peak_memory_bytes": None, "held_memory_bytes": None} and len(asked) == 1
+
+
+def test_the_first_writer_reads_every_nth_version_and_the_runs_end():
+    """--read-every: with rounds of 4 steps in a run of 18, the versions are 0, 4, 8, 12, 16 and the end, 18. Every
+    version is read by default; with 2, every second round's and the end; with a number larger than the rounds,
+    the start and the end."""
+    run = lambda every: argparse.Namespace(steps=18, refresh=4, read_every=every)
+    versions = policy.versions(18, 4)
+    assert versions == [0, 4, 8, 12, 16, 18]
+    assert [v for v in versions if policy.read_here(run(1), v)] == versions
+    assert [v for v in versions if policy.read_here(run(2), v)] == [0, 8, 16, 18]
+    assert [v for v in versions if policy.read_here(run(100), v)] == [0, 18]
+    assert [v for v in versions if policy.read_here(argparse.Namespace(steps=18, refresh=4), v)] == versions
+    with pytest.raises(ValueError, match="positive number of rounds"):
+        policy.read_here(run(0.5), 0)
+
+
+def test_a_writer_says_how_far_it_is_while_it_writes(files, monkeypatch, capsys):
+    """A writer of long replies can go an hour without a record: the staged writer says on its standard error which
+    batch of which stage it starts, and the sampler how far it is at least every PROGRESS_SECONDS. The text written
+    is the same with or without the lines."""
+    model, _, _, _ = _models(files)
+    prompts = [torch.tensor([5, 9, 200]), torch.tensor([7, 7, 31, 2])]
+    quiet = policy.sample_staged(model, prompts, 2, [8, 8], seed=3, precision=W2, first=4)
+    capsys.readouterr()
+    monkeypatch.setattr(policy, "PROGRESS_SECONDS", 0)
+    loud = policy.sample_staged(model, prompts, 2, [8, 8], seed=3, precision=W2, first=4)
+    lines = [json.loads(l) for l in capsys.readouterr().err.splitlines() if l.startswith("{")]
+    assert all(torch.equal(a.labels, b.labels) for a, b in zip(quiet, loud))
+    starts = [l for l in lines if "stage" in l]
+    steps = [l for l in lines if "written" in l]
+    assert [l["stage"] for l in starts] == [0, 1] and all(l["event"] == "writing" and l["to"] in (4, 8) for l in starts)
+    assert steps and all(0 <= l["written"] < l["of"] and l["rows"] == 4 for l in steps)
+
+
+def test_a_stages_batches_hold_rows_of_a_length_under_every_bound(monkeypatch):
+    """`_stage_batches`: rows that fit one batch stay in their order; otherwise they are filled shortest first, each
+    batch under its bounds on positions, rows and the prompt pass's positions, set by its own longest row; every row
+    is in exactly one batch."""
+    length = [10, 300, 12, 280, 11, 290, 9, 15]
+    assert policy._stage_batches(range(8), length, 5, 0, 0) == [list(range(8))]  # no bound: one batch, in order
+    assert policy._stage_batches([3, 1, 0], length, 5, 10_000, 8) == [[3, 1, 0]]
+    monkeypatch.setattr(policy, "PREFILL_POSITIONS", 600)
+    batches = policy._stage_batches(range(8), length, 20, 2_000, 4)
+    assert sorted(r for b in batches for r in b) == list(range(8))
+    for b in batches:
+        longest = max(length[r] for r in b)
+        assert len(b) <= 4 and len(b) * (longest + 20) <= 2_000 and len(b) * longest <= 600
+    assert batches == [[6, 0, 4, 2], [7, 3], [5, 1]]  # shortest first: four short rows, then pairs as the bounds allow
+    assert policy._stage_batches([5], length, 20, 10, 1) == [[5]]  # a row over every bound is a batch alone
+
+
+def test_long_rows_are_read_a_slice_of_positions_at_a_time_to_the_same_numbers(files, monkeypatch):
+    """Rows longer than READ_WHOLE positions are read with the vocabulary's logits held READ_SLICE positions at a
+    time (the output layer applied to its kept input slice by slice): the student's and the teacher's
+    log-probability of each written token, the teacher's sparse targets and the exact reverse KL are the whole
+    forward's. Here the line is put at 4 positions and the slice at 3, so rows of 10 to 13 positions are read in
+    four or five slices. Negative control: slices put together out of order are not the whole forward."""
+    model, teacher, _, _ = _models(files)
+    prompts = [torch.tensor([5, 9, 200]), torch.tensor([1, 250, 3, 77, 12, 40])]
+    groups = policy.sample_groups(model, prompts, 4, 8, seed=3, precision=W2)
+    whole = [(kr.logprobs_of(model, g, precision=W2), kr.logprobs_of(teacher, g, precision="fp32"),
+              kt.targets(teacher, g, k=32, temperature=1.0, precision="fp32"),
+              policy.reverse_kl(model, W2, teacher, "fp32", g)) for g in groups]
+    monkeypatch.setattr(policy, "READ_WHOLE", 4)
+    monkeypatch.setattr(policy, "READ_SLICE", 3)
+    seen = []
+    real = policy._sliced_logits
+    monkeypatch.setattr(policy, "_sliced_logits", lambda *a, **k: (seen.append(1), real(*a, **k))[1])
+    for g, (ours, theirs, targets, kl) in zip(groups, whole):
+        assert float((policy.read_logprobs(model, W2, g) - ours).abs().max()) < 1e-5
+        assert float((policy.read_logprobs(teacher, "fp32", g) - theirs).abs().max()) < 1e-5
+        sliced = policy.read_targets(teacher, "fp32", g, k=32, temperature=1.0)
+        assert torch.equal(sliced.ids, targets.ids) and float((sliced.logprobs - targets.logprobs).abs().max()) < 1e-5
+        assert float((sliced.tail - targets.tail).abs().max()) < 1e-5 and sliced.temperature == 1.0
+        total, count = policy.reverse_kl(model, W2, teacher, "fp32", g)
+        assert torch.allclose(total, kl[0], rtol=1e-5, atol=1e-7) and torch.equal(count, kl[1])
+    assert len(seen) == 2 * (2 + 1 + 2)  # every reading went through the slices: two models, logprobs, targets, the KL
+    slices = [logits for _, _, logits in real(model, W2, groups[0])]
+    assert len(slices) == 4 and [s.shape[1] for s in slices] == [3, 3, 3, 1]
+    assert torch.allclose(torch.cat(slices, dim=1), policy._logits(model, W2, groups[0]), atol=1e-5)
+    assert not torch.allclose(torch.cat(slices[::-1], dim=1), policy._logits(model, W2, groups[0]), atol=1e-2)
+    # And a step written and scored with long rows is the step read whole.
+    monkeypatch.undo()
+    reference = ck.load(files["teacher"])[0]
+    prompts_file = policy.read_prompts(files["prompts"])
+    plain, _ = policy.rollouts(model, W2, reference, "fp32", prompts_file, [0, 1], stage="opd", samples=4, max_new_tokens=8,
+                               eos_token_id=None, seed=11, anchor=0.5, k=32)
+    monkeypatch.setattr(policy, "READ_WHOLE", 4)
+    monkeypatch.setattr(policy, "READ_SLICE", 3)
+    sliced, _ = policy.rollouts(model, W2, reference, "fp32", prompts_file, [0, 1], stage="opd", samples=4, max_new_tokens=8,
+                                eos_token_id=None, seed=11, anchor=0.5, k=32)
+    for a, b in zip(sliced, plain):
+        assert torch.equal(a.labels, b.labels) and float((a.fields["advantages"] - b.fields["advantages"]).abs().max()) < 1e-5
+        assert torch.equal(a.teacher.ids, b.teacher.ids) and float((a.teacher.logprobs - b.teacher.logprobs).abs().max()) < 1e-5
+
+
+def test_the_reverse_kl_is_exact_over_the_vocabulary_at_the_written_tokens(files):
+    """KL(student ‖ teacher) summed over a row's written tokens, against the same sum taken here from the two models'
+    logits in float64. Negative control: the forward KL, teacher ‖ student, is another number on these rows."""
+    model, teacher, _, _ = _models(files, "drifted")
+    free = policy.sample(model, torch.tensor([5, 9, 200, 17]), 6, 8, seed=1, precision=W2)
+    batch = policy.sample(model, torch.tensor([5, 9, 200, 17]), 6, 8, seed=1, precision=W2, eos_token_id=int(free.labels[0, 6]))
+    total, count = policy.reverse_kl(model, W2, teacher, "fp32", batch)
+    with torch.no_grad():
+        with kp.compute(W2, model):
+            q = torch.log_softmax(model(input_ids=batch.input_ids).logits.double(), -1)
+        p = torch.log_softmax(teacher(input_ids=batch.input_ids).logits.double(), -1)
+    by_hand = ((q.exp() * (q - p)).sum(-1) * batch.loss_mask).sum(1)
+    assert torch.allclose(total, by_hand, rtol=1e-4) and float(total.min()) > 0
+    assert torch.equal(count, batch.loss_mask.sum(1).double()) and int(count[0]) == 4 and int(count.max()) == 8
+    forward = ((p.exp() * (p - q)).sum(-1) * batch.loss_mask).sum(1)
+    assert float(((total - forward) / total).abs().max()) > 0.02
+
+
+# --- on-policy distillation -----------------------------------------------------------------------------------------
+
+
+def _one_step(files, student, teacher_is_student=False, **how):
+    model, teacher, run, optimizer = _models(files, student)
+    teacher, teacher_precision = (model, W2) if teacher_is_student else (teacher, "fp32")
+    prompts = policy.read_prompts(files["prompts"])
+    groups, seen = policy.rollouts(model, W2, teacher, teacher_precision, prompts, list(range(16)), stage="opd", samples=16,
+                                   max_new_tokens=8, eos_token_id=None, seed=11, **how)
+    reference = ck.load(files["teacher"])[0]
+    here = lambda: sum(float(policy.reverse_kl(model, W2, reference, "fp32", g)[0].sum()) for g in groups) / seen["tokens"]
+    before, weights = here(), _state(model)
+    loop.step(model, run, groups, [ks.PolicyGradient()], optimizer)
+    return groups, seen, before, here(), _moved(model, weights)
+
+
+def test_opd_with_the_student_as_its_own_teacher_updates_nothing(files):
+    """The null form on a two-bit student: every advantage is exactly zero, and after the optimizer's step every
+    weight and scale is the one it was, to the bit. Negative control: with the 16-bit teacher they move."""
+    groups, seen, _, _, moved = _one_step(files, "drifted", teacher_is_student=True)
+    assert all(torch.count_nonzero(g.fields["advantages"]) == 0 for g in groups) and seen["gap"] == 0.0 and moved == 0.0
+    groups, seen, _, _, moved = _one_step(files, "drifted")
+    assert all(torch.count_nonzero(g.fields["advantages"]) > 0 for g in groups) and moved > 0
+
+
+def test_one_opd_update_lowers_the_reverse_kl_at_the_students_own_tokens(files):
+    """256 continuations of 8 tokens by the drifted student, one update, and the same tokens read again: the
+    reverse KL to the teacher at those tokens, exact over the vocabulary, is lower (0.294 to 0.202). Negative
+    control: with the advantage's sign turned, the same update raises it (to 0.430)."""
+    _, seen, before, after, _ = _one_step(files, "drifted")
+    assert seen["tokens"] == 16 * 16 * 8 and before > 0.2 and after < 0.85 * before
+    # What the advantage sums to over the written tokens is the same reverse KL, sampled: within its noise of the exact one.
+    assert seen["gap"] / seen["tokens"] == pytest.approx(before, rel=0.25)
+    _, _, before, after, _ = _one_step(files, "drifted", coef=-1.0)
+    assert after > 1.2 * before
+
+
+def test_opd_brings_a_drifted_student_back_to_its_teacher(files, tmp_path):
+    """The stage end to end. The fixture's sign-turned run took the student from 0.037 to 0.255 on held-out
+    prompts; 10 steps of the stage bring it back to 0.073, each update lowering the reverse KL at its own tokens.
+    Negative control: the same run with the learning rates at zero leaves the student where it was."""
+    assert files["away"][-1]["held_out"]["reverse_kl"] > 4 * files["away"][0]["held_out"]["reverse_kl"]
+    records = policy.train(_args(files, tmp_path / "back.jsonl", "opd", student=str(files["drifted"]), check_update=True,
+                                 steps=10, eval_every=10, save=str(tmp_path / "out")))
+    assert [r["event"] for r in records] == ["start", "eval", "eval", "saved", "end"]
+    assert [json.loads(line) for line in (tmp_path / "back.jsonl").read_text(encoding="utf-8").splitlines()] == records
+    start, evals = records[0], _evals(records)
+    assert start["stage"] == "opd" and start["precision"] == W2 and start["teacher_precision"] == "fp32"
+    assert evals[0]["held_out"]["reverse_kl"] == pytest.approx(files["away"][-1]["held_out"]["reverse_kl"], rel=1e-5)
+    assert evals[-1]["held_out"]["reverse_kl"] < evals[0]["held_out"]["reverse_kl"] / 3
+    assert [e["written_tokens"] for e in evals] == [0, 10 * 4 * 16 * 8]
+    e = evals[1]
+    assert e["steps_lowered"] == 1.0 and e["masked_share"] == 0.0 and e["train_reward"] is None
+    assert e["step_reverse_kl_after"] < e["step_reverse_kl_before"] and e["codes_changed"] > 0
+    assert e["train_reverse_kl"] == pytest.approx(e["step_reverse_kl_before"], rel=0.3)  # sampled against exact
+    held = evals[0]["held_out"]
+    assert held["prompts"] == 8 and held["tokens"] == 8 * 8 * 8 and held["ended"] == 0.0 and held["mean_tokens"] == 8.0
+    assert held["reverse_kl_se"] > 0 and "reward" not in held and "reward" not in held["per_prompt"]
+    each = held["per_prompt"]  # each prompt's own sums, in the prompts' order
+    assert each["tokens"] == [64] * 8 and sum(each["reverse_kl"]) / 512 == pytest.approx(held["reverse_kl"], rel=1e-5)
+    saved, manifest = ck.load(tmp_path / "out")  # what was saved is the next stage's student
+    assert manifest["lineage"]["parent"] == start["teacher_digest"] and manifest["precision"] == W2
+    still = _evals(policy.train(_args(files, tmp_path / "still.jsonl", "opd", student=str(files["drifted"]), steps=4,
+                                      eval_every=4, lr_latent=0.0, lr_scale=0.0, check_update=True)))
+    assert still[-1]["held_out"]["reverse_kl"] == still[0]["held_out"]["reverse_kl"]
+    assert still[-1]["steps_lowered"] == 0.0 and still[-1]["codes_changed"] == 0.0
+
+
+def test_a_student_with_group_offsets_trains_them_only_at_a_rate(files, tmp_path):
+    """A student on a grid with a minimum for each group (w2m4): without --lr-offset the on-policy stage holds the
+    offsets where the student has them, to the bit; with a rate they train with the weights. The sampler writes
+    with the offsets in its weights either way (its record against a whole forward is the stage's own check: no
+    token leaves the ratio band)."""
+    two_bit_start(files["teacher"], tmp_path / "start", tables=True, offset_bits=4)
+    before = load_file(str(tmp_path / "start" / ck.WEIGHTS_FILE))
+    offsets = [name for name in before if name.endswith("w2_offset")]
+    assert offsets
+    runs, lines = {}, {}
+    for name, rate in (("held", None), ("trained", 0.5)):
+        records = policy.train(_args(files, tmp_path / f"{name}.jsonl", "opd", student=str(tmp_path / "start"), steps=4, eval_every=2,
+                                     save=str(tmp_path / name), lr_offset=rate))
+        runs[name], lines[name] = load_file(str(tmp_path / name / ck.WEIGHTS_FILE)), _evals(records)
+        assert _evals(records)[-1]["masked_share"] < 0.01
+    assert all(torch.equal(runs["held"][name], before[name]) for name in offsets)
+    assert any(not torch.equal(runs["trained"][name], before[name]) for name in offsets)
+    # The reading lines carry the offsets' fields as the pilot's do (`distill.offset_line`).
+    assert [r["offsets_changed"] for r in lines["held"]] == [None, 0.0, 0.0]
+    assert all(r["offset_rate"] is None and r["offset_drift_largest"] == 0.0 for r in lines["held"])
+    trained = lines["trained"]
+    assert trained[0]["offsets_changed"] is None and any(r["offsets_changed"] > 0 for r in trained[1:])
+    assert trained[0]["offset_rate"] == 0.5 * distill.schedule(0, 4, max(1, round(0.1 * 4)), 0.0)
+    assert all(0 < r["offset_rate"] <= 0.5 for r in trained) and trained[-1]["offset_rate"] < trained[0]["offset_rate"]
+    assert trained[-1]["offset_drift_largest"] > 0
+    assert all(0.0 <= r["offsets_with_zero"] <= 1.0 for r in trained) and trained[-1]["offset_adam_ratio"] is not None
+    plain = _evals(policy.train(_args(files, tmp_path / "plain.jsonl", "opd", steps=2, eval_every=2)))
+    assert all(r[name] is None for r in plain for name in distill.OFFSET_LINE)
+    assert records[0]["event"] == "start" and records[0]["rotation_products_to"] == policy.w2.DENSE_BLOCK
+
+
+def test_the_offsets_window_holds_their_rate_at_zero_then_opens_it(files, tmp_path):
+    """--offset-from and --offset-warmup, in steps, in the on-policy stage: with a window as long as the stage the
+    offsets end where the student has them, to the bit; with one that opens inside it they move. Refused without
+    the rate it is the window of."""
+    two_bit_start(files["teacher"], tmp_path / "start", tables=True, offset_bits=4)
+    before = load_file(str(tmp_path / "start" / ck.WEIGHTS_FILE))
+    offsets = [name for name in before if name.endswith("w2_offset")]
+    runs = {}
+    for name, window in (("closed", dict(offset_from=6)), ("opened", dict(offset_from=2, offset_warmup=2))):
+        policy.train(_args(files, tmp_path / f"{name}.jsonl", "opd", student=str(tmp_path / "start"), steps=6, eval_every=6,
+                           save=str(tmp_path / name), lr_offset=0.5, **window))
+        runs[name] = load_file(str(tmp_path / name / ck.WEIGHTS_FILE))
+    assert all(torch.equal(runs["closed"][name], before[name]) for name in offsets)
+    assert any(not torch.equal(runs["opened"][name], before[name]) for name in offsets)
+    with pytest.raises(ValueError, match="the window of --lr-offset"):
+        policy.train(_args(files, tmp_path / "refused.jsonl", "opd", student=str(tmp_path / "start"), steps=2, eval_every=2, offset_from=1))
+
+
+def test_the_rotation_trains_in_the_on_policy_stage_and_is_saved_as_a_fixed_one(files, tmp_path):
+    """With a rate for it the rotation's angles train on the student's own text, and the saved student is a
+    fixed-rotation model with its teacher named. Negative control: without the rate there are no angles and the
+    log says so."""
+    run = dict(student=str(files["drifted"]), steps=4, eval_every=4)
+    records = policy.train(_args(files, tmp_path / "r.jsonl", "opd", lr_rotation=1e-2, save=str(tmp_path / "out"), **run))
+    start, evals, saved = records[0], _evals(records), records[-2]
+    assert start["lr_rotation"] == 1e-2 and start["rotation"] == "basis" and start["angles_trained"] > 0
+    assert evals[0]["rotation_rms_angle"] == 0.0 and evals[-1]["rotation_rms_angle"] > 1e-3
+    assert saved["event"] == "saved" and saved["rotations_stored"] == start["two_bit_linears"]
+    assert isinstance(records[-1]["written_tokens"], int)
+    model, manifest = ck.load(tmp_path / "out")
+    assert not policy.w2.angle_names(model) and manifest["lineage"]["parent"] == start["teacher_digest"]
+    assert all("w2_angles" in m._buffers for m in policy.w2.linears(model).values())
+    fixed = policy.train(_args(files, tmp_path / "f.jsonl", "opd", save=str(tmp_path / "fixed"), **run))
+    assert fixed[0]["lr_rotation"] is None and fixed[0]["angles_trained"] == 0 and fixed[-2]["rotations_stored"] is None
+    assert all(e["rotation_rms_angle"] is None for e in _evals(fixed))
+    assert _evals(fixed)[-1]["held_out"]["reverse_kl"] != evals[-1]["held_out"]["reverse_kl"]
+
+
+# --- rewards --------------------------------------------------------------------------------------------------------
+
+
+def low(prompts, index, responses):
+    """A checker on tiny models: the share of a continuation's tokens that are in the lower half of the vocabulary."""
+    return [sum(1 for t in tokens if t < 128) / max(1, len(tokens)) for tokens, _ in responses]
+
+
+def test_equal_rewards_update_nothing_and_shuffled_rewards_are_the_rows_own_rewards_handed_around(files):
+    """The null form of the group-relative advantage on a two-bit student, and what the control does."""
+    model, teacher, run, optimizer = _models(files)
+    prompts = policy.read_prompts(files["prompts"])
+    make = lambda reward, **how: policy.rollouts(model, W2, teacher, "fp32", prompts, [0, 1, 2, 3], stage="rl", samples=8,
+                                                 max_new_tokens=8, eos_token_id=None, seed=5, reward=reward, **how)
+    groups, seen = make(lambda p, i, responses: [0.7] * len(responses))
+    assert all(torch.count_nonzero(g.fields["advantages"]) == 0 for g in groups) and seen["reward"] == pytest.approx(0.7 * 32)
+    weights = _state(model)
+    loop.step(model, run, groups, [ks.PolicyGradient()], optimizer)
+    assert _moved(model, weights) == 0.0
+    real, seen = make(low)
+    shuffled, seen_shuffled = make(low, shuffle_rewards=True)
+    rewards = [r for i, g in enumerate(real) for r in low(prompts, i, policy.responses(g, None))]
+    assert seen["reward"] == seen_shuffled["reward"] == pytest.approx(sum(rewards))  # the log carries the true rewards
+    for g, group in enumerate(real):  # a row's advantage is its reward less its group's mean, on its written tokens
+        mine = torch.tensor(rewards[8 * g:8 * g + 8])
+        assert torch.allclose(group.fields["advantages"][:, -1], mine - mine.mean(), atol=1e-6)
+        assert torch.equal(group.input_ids, shuffled[g].input_ids)  # the same continuations
+    assert not all(torch.equal(a.fields["advantages"], b.fields["advantages"]) for a, b in zip(real, shuffled))
+    with pytest.raises(ValueError, match="takes no reward"):
+        policy.rollouts(model, W2, teacher, "fp32", prompts, [0], stage="opd", samples=2, max_new_tokens=2, eos_token_id=None,
+                        seed=0, reward=low)
+    with pytest.raises(ValueError, match="returned 1 rewards for 8"):
+        make(lambda p, i, responses: [1.0])
+
+
+REWARD_RUN = dict(steps=30, eval_every=30, lr_latent=1e-2, lr_scale=1e-1, prompts_per_step=8, samples=8, eval_samples=32)
+
+
+@pytest.fixture(scope="module")
+def rewarded(files):
+    """30 steps of 64 continuations with the group-relative advantage, and the same run with each step's rewards
+    handed to its rows at random: (real, control), each its evaluations at both ends."""
+    run = lambda name, **how: _evals(policy.train(_args(files, files["root"] / f"{name}.jsonl", "rl", **REWARD_RUN, **how), reward=low))
+    return run("real"), run("control", shuffle_rewards=True)
+
+
+def test_a_verifiable_reward_rises_and_with_shuffled_rewards_it_does_not(rewarded):
+    """The held-out reward goes from 0.48 to 0.57 with real rewards; with shuffled ones it wanders by less than
+    that and ends lower by more than the reading's error. The bounds are set from eleven pairs, since the draws
+    differ from one machine to the next: ten seeds on one machine and the CI job that failed an earlier bound
+    (the control's move within 0.04). The gain was 0.060 to 0.127. The control moved by −0.050 to +0.038: under
+    shuffled rewards the updates are as large as real ones and point nowhere, so its reward walks, by at most 0.57
+    of its pair's gain. The gap between the two ends was 3.0 to 10.8 standard errors of the held-out reading (8
+    prompts of 32 continuations), and on the continuations trained on the reward led the control's by 0.039 to
+    0.084."""
+    real, control = rewarded
+    start, end, other = real[0]["held_out"], real[-1]["held_out"], control[-1]["held_out"]
+    assert control[0]["held_out"]["reward"] == start["reward"] and 0.45 < start["reward"] < 0.55
+    assert end["reward"] > start["reward"] + 0.04
+    assert abs(other["reward"] - start["reward"]) < end["reward"] - start["reward"]  # the control's walk, under the gain
+    assert end["reward"] - other["reward"] > 2 * max(end["reward_se"], other["reward_se"])
+    assert real[-1]["train_reward"] > control[-1]["train_reward"] + 0.02  # and on the continuations it trained on
+    assert sum(end["per_prompt"]["reward"]) / 8 == pytest.approx(end["reward"], rel=1e-6)
+    assert real[-1]["train_reverse_kl"] is None and real[-1]["masked_share"] == 0.0 and real[-1]["train_anchor_kl"] is None
+
+
+def test_the_anchor_keeps_the_student_by_its_teacher_while_it_earns_reward(files, rewarded, tmp_path):
+    """The same reward run with the forward KL to the teacher's top-K on the written tokens added, at weight 1: the
+    student ends nearer its teacher than without the anchor (reverse KL on held-out prompts 0.11 against 0.39; over
+    six seeds 0.11 to 0.12 against 0.30 to 0.97), and the anchor's own KL is in the log. At this weight it also earns
+    less (0.49 against 0.57; never more than 0.50 against at least 0.54): the weight is a setting of the run, not of
+    the stage."""
+    free = rewarded[0]
+    held = _evals(policy.train(_args(files, tmp_path / "held.jsonl", "rl", anchor=1.0, **REWARD_RUN), reward=low))
+    assert held[-1]["held_out"]["reverse_kl"] < 0.6 * free[-1]["held_out"]["reverse_kl"]
+    assert free[-1]["held_out"]["reward"] > held[-1]["held_out"]["reward"]
+    assert held[-1]["train_anchor_kl"] > 0 and free[-1]["train_anchor_kl"] is None
+
+
+class Stepwise:
+    """A checker as a task's program gives one that scores with the teacher, a whole step at a time: it notes what
+    it is handed and scores as `low` does."""
+
+    def __init__(self, short=0, fewer=0):
+        self.bound, self.steps, self.calls, self.short, self.fewer = [], [], 0, short, fewer
+
+    def bind(self, teacher, precision):
+        self.bound.append((teacher, precision))
+
+    def step(self, prompts, groups):
+        self.steps.append(len(groups))
+        given = [low(prompts, index, wrote) for index, wrote in groups]
+        return [one[self.short:] for one in given][self.fewer:]
+
+    def __call__(self, prompts, index, responses):
+        self.calls += 1
+        return low(prompts, index, responses)
+
+
+def test_a_checker_is_handed_the_teacher_and_a_whole_step_at_once(files, tmp_path):
+    """A checker with `bind` gets the stage's loaded teacher once, before anything is scored; one with `step` is
+    asked once for all of a step's groups (and once for a held-out reading's) and never a prompt at a time. The
+    rewards are the ones the same checker gives a prompt at a time: the two runs log the same numbers. A checker
+    that answers for fewer groups or fewer continuations than it was asked is refused."""
+    run = dict(steps=2, eval_every=2, eval_prompts=4, eval_samples=4)
+    plain = _evals(policy.train(_args(files, tmp_path / "plain.jsonl", "rl", **run), reward=low))
+    checker = Stepwise()
+    whole = _evals(policy.train(_args(files, tmp_path / "whole.jsonl", "rl", **run), reward=checker))
+    assert len(checker.bound) == 1 and isinstance(checker.bound[0][0], torch.nn.Module) and checker.bound[0][1] == "fp32"
+    assert checker.bound[0][0].config.vocab_size == 256 and not policy.w2.linears(checker.bound[0][0])  # the 16-bit teacher
+    assert checker.calls == 0 and checker.steps == [4, 4, 4, 4]  # the reading at 0, two steps of 4 prompts, the reading at 2
+    for a, b in zip(plain, whole):
+        assert a["held_out"]["reward"] == b["held_out"]["reward"] and a["held_out"]["per_prompt"] == b["held_out"]["per_prompt"]
+        assert a["train_reward"] == b["train_reward"] and a["codes_changed"] == b["codes_changed"]
+    with pytest.raises(ValueError, match="3 rewards for 4 continuations"):
+        policy.train(_args(files, tmp_path / "short.jsonl", "rl", **run), reward=Stepwise(short=1))
+    with pytest.raises(ValueError, match="rewards for 3 groups of 4"):
+        policy.train(_args(files, tmp_path / "fewer.jsonl", "rl", **run), reward=Stepwise(fewer=1))
+    policy.bind(low, None, "fp32")  # a plain function has nothing to be handed, and nothing happens
+
+
+def test_a_row_that_loops_writes_no_more_and_the_other_rows_are_as_they_were(files, monkeypatch):
+    """`looping` says when a continuation's last tokens repeat. With --stop-loops the sampler reads it every eight
+    tokens: a row it names keeps what it wrote, carries no loss after, and has not ended; the other rows draw the
+    tokens they would have drawn. When every row has looped or ended, sampling stops. Negative control: without
+    the option the same rows write to the limit."""
+    line, long = list(range(100, 120)), list(range(400, 464))
+    assert policy.looping(list(range(300)) + line * 14) and policy.looping([5] * 257) and policy.looping([1, 2] * 130)
+    assert policy.looping(list(range(300)) + long * 5)  # the longest period, over four periods and the one before
+    assert not policy.looping(list(range(300)) + long * 4) and not policy.looping([5] * 256) and not policy.looping([1, 2, 3])
+    assert not policy.looping(list(range(300)) + line * 14 + [7])  # the loop must be where the text ends
+    # Correct answers that repeat are let through: a hundred zeros in an array literal ("0" and ", " a period of two),
+    # a markdown table's separator row of twenty columns, six identical test lines of twenty tokens.
+    zeros, separator, tests = [11, 15] + [15, 16] * 100 + [17], [91] + [92, 93, 91] * 20, list(range(300)) + line * 6
+    assert not any(policy.looping(text[:end]) for text in (zeros, separator, tests) for end in range(8, len(text) + 1, 8))
+    # The sampler reads only the last tokens that can decide a loop.
+    assert policy.LOOP_TAIL == 320 and policy.looping(list(range(1000)) + [5] * 257) == policy.looping([5] * 257)
+    model, _, _, _ = _models(files)
+    prompt = torch.tensor([5, 9, 200, 17])
+    free = policy.sample(model, prompt, 8, 32, seed=3, precision=W2)
+    assert int(free.loss_mask.sum()) == 8 * 32
+    marked = free.labels[0, 3:11].tolist()  # row 0's first eight tokens: the sampler is told that this row loops
+    monkeypatch.setattr(policy, "looping", lambda tokens: len(tokens) >= 16 and tokens[:8] == marked)
+    one = policy.sample(model, prompt, 8, 32, seed=3, precision=W2, stop_loops=True)
+    assert torch.equal(one.input_ids, free.input_ids)  # the draws are the same: a stopped row changes no other row
+    assert one.loss_mask.sum(1).tolist() == [16] + [32] * 7 and not bool(one.loss_mask[0, 3 + 16:].any())
+    assert policy.responses(one, eos_token_id=None)[0] == (free.labels[0, 3:19].tolist(), False)
+    monkeypatch.setattr(policy, "looping", lambda tokens: len(tokens) >= 16)
+    every = policy.sample(model, prompt, 8, 32, seed=3, precision=W2, stop_loops=True)
+    assert every.input_ids.shape[1] == 3 + 16 and int(every.loss_mask.sum()) == 8 * 16  # all looped: sampling stopped
+    assert torch.equal(every.input_ids, free.input_ids[:, :19])
+    still = policy.sample(model, prompt, 8, 32, seed=3, precision=W2)  # the option off: the detector is not asked
+    assert torch.equal(still.loss_mask, free.loss_mask)
+    # A step counts the rows halted: here the one row the detector names, of eight.
+    monkeypatch.setattr(policy, "looping", lambda tokens: len(tokens) >= 16 and tokens[:8] == marked)
+    _, teacher, _, _ = _models(files)
+    prompts = policy.Prompts("p", prompt[None], torch.tensor([4]), None, torch.tensor([0]))
+    _, seen = policy.rollouts(model, W2, teacher, "fp32", prompts, [0], stage="opd", samples=8, max_new_tokens=32,
+                              eos_token_id=None, seed=3, stop_loops=True)
+    assert seen["halted"] == 1 and seen["ended"] == 0
+    assert policy.halted_rows([([1] * 16, False), ([1] * 32, False), ([1] * 3, True)], 32) == 1
+    # Written in stages with a limit a prompt's part below --max-new-tokens, a row at its own limit was not halted;
+    # one stopped below it was.
+    staging = {"first": 8, "positions": 0, "together": 0, "limits": [16]}
+    monkeypatch.setattr(policy, "looping", lambda tokens: False)
+    _, seen = policy.rollouts(model, W2, teacher, "fp32", prompts, [0], stage="opd", samples=8, max_new_tokens=32,
+                              eos_token_id=None, seed=3, stop_loops=True, staging=staging)
+    assert seen["tokens"] == 8 * 16 and seen["halted"] == 0 and seen["ended"] == 0
+    monkeypatch.setattr(policy, "looping", lambda tokens: len(tokens) >= 8)
+    _, seen = policy.rollouts(model, W2, teacher, "fp32", prompts, [0], stage="opd", samples=8, max_new_tokens=32,
+                              eos_token_id=None, seed=3, stop_loops=True, staging=staging)
+    assert seen["halted"] == 8 and seen["tokens"] == 8 * 8
+
+
+def _both_kinds(files):
+    """A pass of rows the student wrote, with an advantage and the teacher's targets, and a pass of plain rows with
+    theirs: the two kinds a step holds when plain rows are distilled beside the written ones."""
+    model, teacher, run, _ = _models(files, "drifted")
+    written = policy.sample(model, torch.tensor([5, 9, 200, 17]), 8, 8, seed=3, precision=W2)
+    targets = kt.targets(teacher, written, k=32, temperature=1.0, precision="fp32")
+    advantages = torch.randn(written.labels.shape, generator=torch.Generator().manual_seed(1)) * written.loss_mask
+    written = ks.Batch(written.input_ids, written.labels, written.loss_mask, {**written.fields, "advantages": advantages}, targets)
+    rows = kt.rows_batch(torch.randint(0, 256, (4, 17), generator=torch.Generator().manual_seed(9)))
+    plain = ks.Batch(rows.input_ids, rows.labels, rows.loss_mask, {}, kt.targets(teacher, rows, k=32, temperature=1.0, precision="fp32"))
+    return model, run, written, plain
+
+
+def _grads(model, run, batches, signals):
+    model.zero_grad(set_to_none=True)
+    loop.step_loss(model, batches, signals, run.params, run.precision)
+    return {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
+
+
+def test_each_signal_counts_its_own_kind_of_row_when_a_step_holds_two(files):
+    """A step of written rows and plain rows, each signal on its own kind (`Only`, `of_kind`): its gradient is the
+    gradient of the policy term and the anchor on the written rows alone, plus the plain rows' KL on the plain rows
+    alone. Negative control: the same signals unwrapped count every row: the policy term is thinned by the plain
+    rows' positions and the anchor trains on them, and the gradient is another."""
+    model, run, written, plain = _both_kinds(files)
+    pg, anchor, pull = ks.PolicyGradient(), ks.Weighted(ks.ForwardKL(1.0), 0.5), ks.Weighted(ks.ForwardKL(1.0), 2.0)
+    marked = [policy.of_kind(written, True), policy.of_kind(plain, False)]
+    assert bool((marked[1].fields["advantages"] == 0).all()) and bool((marked[1].fields["plain"] == 1).all())
+    assert torch.equal(marked[0].fields["advantages"], written.fields["advantages"]) and bool((marked[0].fields["plain"] == 0).all())
+    mixed = [policy.Only(pg, "written"), policy.Only(anchor, "written"), policy.Only(pull, "plain", "plain")]
+    assert [s.name for s in mixed] == ["pg", "kl", "plain"] and mixed[2].temperature == 1.0
+    together = _grads(model, run, marked, mixed)
+    on_written, on_plain = _grads(model, run, [written], [pg, anchor]), _grads(model, run, [plain], [pull])
+    apart = {n: on_written[n] + on_plain[n] for n in on_written}
+    size = max(float(g.abs().max()) for g in apart.values())
+    assert max(float((together[n] - apart[n]).abs().max()) for n in apart) < 1e-6 * size
+    out = loop.step_loss(model, marked, mixed, run.params, run.precision)
+    assert out["weight"] == {"pg": 64.0, "kl": 64.0, "plain": 64.0}  # 8 rows of 8 written tokens; 4 plain rows of 16 positions
+    unwrapped = _grads(model, run, marked, [pg, anchor])
+    without_pull = {n: together[n] - on_plain[n] for n in apart}
+    assert max(float((unwrapped[n] - without_pull[n]).abs().max()) for n in apart) > 1e-2 * size
+    with pytest.raises(KeyError, match="requires batch fields"):  # a batch that is not marked is refused, not guessed
+        loop.step_loss(model, [written], mixed, run.params, run.precision)
+
+
+def test_passes_hold_several_prompts_rows_padded_and_give_the_same_step(files):
+    """A step's groups put into passes (`passes_of`): three prompts of 3, 4 and 6 tokens, 4 continuations each, so
+    groups 10, 11 and 13 positions wide. A pass size of one group leaves the groups as they are; a larger one puts
+    groups together, shortest first, each padded on the right to its pass's longest with no loss, zero fields and
+    a distribution for the teacher's targets; a smaller one splits a group. The step's gradient and each signal's
+    weight are those of the groups one a pass. Negative control: padding that carries a loss gives another."""
+    model, teacher, run, _ = _models(files, "drifted")
+    prompts = [torch.tensor([1, 250, 3, 77, 12, 40]), torch.tensor([5, 9, 200]), torch.tensor([7, 7, 31, 2])]
+    groups = []
+    for g, group in enumerate(policy.sample_groups(model, prompts, 4, 8, seed=3, precision=W2)):
+        advantages = torch.randn(group.labels.shape, generator=torch.Generator().manual_seed(g)) * group.loss_mask
+        groups.append(ks.Batch(group.input_ids, group.labels, group.loss_mask, {**group.fields, "advantages": advantages},
+                               kt.targets(teacher, group, k=32, temperature=1.0, precision="fp32")))
+    assert [g.labels.shape[1] for g in groups] == [13, 10, 11]
+    alone = policy.passes_of(groups, 4)  # nothing fits together: left as they are, in their order
+    assert len(alone) == 3 and all(torch.equal(a.input_ids, b.input_ids) and torch.equal(a.loss_mask, b.loss_mask) for a, b in zip(alone, groups))
+    assert [tuple(part.labels.shape) for part in policy.passes_of(groups, 2)] == [(2, 13), (2, 13), (2, 10), (2, 10), (2, 11), (2, 11)]
+    two, one = policy.passes_of(groups, 8), policy.passes_of(groups, 12)
+    assert [tuple(part.labels.shape) for part in two] == [(8, 11), (4, 13)] and [tuple(part.labels.shape) for part in one] == [(12, 13)]
+    merged = one[0]
+    assert torch.equal(merged.input_ids[:4, :10], groups[1].input_ids) and torch.equal(merged.input_ids[8:], groups[0].input_ids)
+    assert not bool(merged.loss_mask[:4, 10:].any()) and not bool(merged.loss_mask[4:8, 11:].any())
+    assert all(not bool(value[:4, 10:].any()) for value in merged.fields.values() if value.ndim > 1)
+    assert merged.fields["sampler_temperature"].shape == (12,)  # one value a row is kept as it is
+    assert int(merged.loss_mask.sum()) == sum(int(g.loss_mask.sum()) for g in groups) == 96
+    ks.check_teacher(merged, 1.0)  # the padded positions hold a distribution too
+    signals = [ks.PolicyGradient(), ks.Weighted(ks.ForwardKL(1.0), 0.5)]
+    apart = _grads(model, run, groups, signals)
+    size = max(float(g.abs().max()) for g in apart.values())
+    for passes in (two, one):
+        together = _grads(model, run, passes, signals)
+        assert max(float((together[n] - apart[n]).abs().max()) for n in apart) < 1e-5 * size
+        assert loop.step_loss(model, passes, signals, run.params, run.precision)["weight"] == \
+            loop.step_loss(model, groups, signals, run.params, run.precision)["weight"]
+    loud = ks.Batch(merged.input_ids, merged.labels, torch.ones_like(merged.loss_mask),
+                    {**merged.fields, "advantages": torch.ones_like(merged.fields["advantages"])}, merged.teacher)
+    quiet = ks.Batch(merged.input_ids, merged.labels, merged.loss_mask,
+                     {**merged.fields, "advantages": torch.ones_like(merged.fields["advantages"]) * merged.loss_mask}, merged.teacher)
+    a, b = _grads(model, run, [loud], signals), _grads(model, run, [quiet], signals)
+    assert max(float((a[n] - b[n]).abs().max()) for n in a) > 1e-3 * size
+    with pytest.raises(ValueError, match="cannot be padded"):
+        policy._padded(groups[0], 12)
+    # The number of passes a step makes, from the settings alone, is what the groups give.
+    assert [policy.passes_a_step(3, 4, rows) for rows in (2, 4, 8, 12, 16)] == [6, 3, 2, 1, 1]
+    assert all(policy.passes_a_step(3, 4, rows) == len(policy.passes_of(groups, rows)) for rows in (2, 4, 8, 12, 16))
+    assert policy.passes_a_step(3, 4, 3) is None  # a group of 4 in parts of 3 and 1: the lengths decide
+
+
+def test_passes_filled_by_positions_keep_short_rows_together_and_give_the_same_step(files):
+    """`passes_by_positions`: a step whose rows end at very different lengths (written in stages, each to its own
+    end). Rows are cut after their last trained position and packed shortest first under a bound on rows and on
+    positions, whatever prompt they continue: no pass holds more positions than the bound unless it is one row; a
+    pass's rows are near one length; the count is a multiple of the ranks; every trained token is in exactly one
+    pass; and the step's gradient and each signal's weight are those of the groups one a pass. Negative control:
+    the same packing with a row left out gives another gradient."""
+    model, teacher, run, _ = _models(files, "drifted")
+    prompts = [torch.tensor([1, 250, 3, 77, 12, 40]), torch.tensor([5, 9, 200]), torch.tensor([7, 7, 31, 2])]
+    free = policy.sample_groups(model, prompts, 4, 16, seed=3, precision=W2)
+    eos = int(free[0].labels[0, 8])
+    groups = []
+    for g, group in enumerate(policy.sample_staged(model, prompts, 4, [16, 6, 12], seed=3, precision=W2, eos_token_id=eos, first=4)):
+        advantages = torch.randn(group.labels.shape, generator=torch.Generator().manual_seed(g)) * group.loss_mask
+        groups.append(ks.Batch(group.input_ids, group.labels, group.loss_mask, {**group.fields, "advantages": advantages},
+                               kt.targets(teacher, group, k=32, temperature=1.0, precision="fp32")))
+    lengths = sorted(int(m.nonzero().max()) + 1 for g in groups for m in g.loss_mask)
+    assert lengths[-1] > 2 * lengths[0]  # the rows do differ much in length
+    signals = [ks.PolicyGradient(), ks.Weighted(ks.ForwardKL(1.0), 0.5)]
+    apart = _grads(model, run, groups, signals)
+    size = max(float(g.abs().max()) for g in apart.values())
+    for ranks in (1, 2, 4):
+        passes = policy.passes_by_positions(groups, 4, 40, ranks)
+        assert len(passes) % ranks == 0 and sum(len(p.labels) for p in passes) == 12
+        assert all(len(p.labels) <= 4 and (len(p.labels) == 1 or p.labels.numel() <= 40) for p in passes)
+        assert sum(int(p.loss_mask.sum()) for p in passes) == sum(int(g.loss_mask.sum()) for g in groups)
+        widths = [p.labels.shape[1] for p in passes]
+        assert all(bool(p.loss_mask[-1, -1]) for p in passes)  # a pass is as wide as its longest row, no wider
+        if ranks == 1:
+            assert widths == sorted(widths) and len(passes) > 3
+        together = _grads(model, run, passes, signals)
+        assert max(float((together[n] - apart[n]).abs().max()) for n in apart) < 1e-5 * size
+        assert loop.step_loss(model, passes, signals, run.params, run.precision)["weight"] == \
+            loop.step_loss(model, groups, signals, run.params, run.precision)["weight"]
+    short = _grads(model, run, policy.passes_by_positions(groups, 4, 40)[1:], signals)
+    assert max(float((short[n] - apart[n]).abs().max()) for n in apart) > 1e-3 * size
+    with pytest.raises(ValueError, match="cannot be shared equally by 16 ranks"):
+        policy.passes_by_positions(groups, 4, 40, 16)
+
+
+def test_a_trainer_asked_for_passes_by_positions_fills_them_so_and_trains_the_same_step(files, tmp_path, monkeypatch):
+    """`--pass-positions`: every step's passes come from `passes_by_positions` under the run's rows a pass and the
+    positions asked, and the run is the run with passes by rows alone to rounding (a step's loss is a sum over its
+    tokens whatever passes hold them). Without the option the packing is never called."""
+    run = dict(steps=3, eval_every=3, prompts_per_step=4, samples=8, pass_rows=8, eval_prompts=4, eval_samples=8)
+    calls, real = [], policy.passes_by_positions
+
+    def spy(groups, rows, positions, ranks=1):
+        passes = real(groups, rows, positions, ranks)
+        calls.append((rows, positions, ranks, len(groups), max(p.labels.numel() for p in passes)))
+        return passes
+
+    monkeypatch.setattr(policy, "passes_by_positions", spy)
+    plain = policy.train(_args(files, tmp_path / "plain.jsonl", "opd", **run))
+    assert not calls
+    packed = policy.train(_args(files, tmp_path / "packed.jsonl", "opd", pass_positions=48, **run))
+    assert [c[:4] for c in calls] == [(8, 48, 1, 4)] * 3 and all(c[4] <= 48 for c in calls)
+    a, b = _evals(plain)[-1], _evals(packed)[-1]
+    assert a["step"] == b["step"] == 3 and math.isclose(a["held_out"]["reverse_kl"], b["held_out"]["reverse_kl"], rel_tol=1e-3)
+
+
+def test_plain_rows_distilled_beside_the_written_ones_hold_the_student_on_plain_text(files, tmp_path):
+    """The RL stage with plain distillation batches in each step: the log carries the plain rows' KL, and after the
+    same 12 steps the student is nearer its teacher on held-out plain rows than without them: 0.037 to 0.042 against
+    0.079 to 0.095 over five seeds, from 0.020 (the reward on the written rows 0.49 to 0.51 against 0.51 to 0.52).
+    Refused: plain rows without the anchor, whose targets the written rows need, and a number of them that does
+    not fill whole passes."""
+    rows = torch.randint(0, 256, (32, 17), generator=torch.Generator().manual_seed(21))
+    paths = {name: tmp_path / f"{name}.safetensors" for name in ("train", "targets", "held", "held_targets")}
+    save_file({"input_ids": rows[:24].int()}, str(paths["train"]))
+    save_file({"input_ids": rows[24:].int()}, str(paths["held"]))
+    distill.take_targets(files["teacher"], paths["train"], paths["targets"], k=32)
+    distill.take_targets(files["teacher"], paths["held"], paths["held_targets"], k=32)
+    run = dict(steps=12, eval_every=12, lr_latent=1e-2, lr_scale=1e-1, prompts_per_step=4, samples=8, pass_rows=8, anchor=0.1,
+               eval_prompts=4, eval_samples=8, plain_held_out=[str(paths["held"]), str(paths["held_targets"])])
+    pulled = policy.train(_args(files, tmp_path / "pulled.jsonl", "rl", distil=[str(paths["train"]), str(paths["targets"])],
+                                distil_rows=8, distil_weight=4.0, **run), reward=low)
+    free = policy.train(_args(files, tmp_path / "free.jsonl", "rl", **run), reward=low)
+    assert pulled[0]["distil_rows"] == 8 and pulled[0]["distil_weight"] == 4.0 and pulled[0]["distil"] == [24, 17]
+    assert free[0]["distil_rows"] == 0 and free[0]["distil"] is None and _evals(free)[-1]["train_plain_kl"] is None
+    a, b = _evals(pulled), _evals(free)
+    assert a[0]["held_out"]["plain"] == b[0]["held_out"]["plain"] and math.isfinite(a[-1]["train_plain_kl"]) and a[-1]["train_plain_kl"] > 0
+    assert a[-1]["held_out"]["plain"]["held_out_kl"] < 0.8 * b[-1]["held_out"]["plain"]["held_out_kl"]
+    assert a[-1]["train_anchor_kl"] > 0 and a[-1]["masked_share"] == 0.0 and a[-1]["train_reward"] > 0.4
+    with pytest.raises(ValueError, match="--anchor above 0"):
+        policy.train(_args(files, tmp_path / "x.jsonl", "rl", distil=[str(paths["train"]), str(paths["targets"])], distil_rows=8,
+                           **{**run, "anchor": 0.0}), reward=low)
+    with pytest.raises(ValueError, match="multiple of --pass-rows"):
+        policy.train(_args(files, tmp_path / "y.jsonl", "rl", distil=[str(paths["train"]), str(paths["targets"])], distil_rows=12, **run), reward=low)
+    for how in ({"distil_rows": -8}, {"distil_rows": 0}):  # a negative count, and --distil with no rows to take
+        with pytest.raises(ValueError, match="with --distil-rows above 0"):
+            policy.train(_args(files, tmp_path / "z.jsonl", "rl", distil=[str(paths["train"]), str(paths["targets"])], **how, **run), reward=low)
+
+
+def test_the_answer_key_rewards_exactly_an_accepted_answer_that_then_ends(files, tmp_path):
+    answers = torch.full((8, 2, 3), -1, dtype=torch.int32)
+    answers[0, 0, :2], answers[0, 1, :1] = torch.tensor([7, 9]), torch.tensor([4])
+    prompts = policy.read_prompts(_prompts(tmp_path / "keyed.safetensors", 8, 2, answers))
+    short = policy.read_prompts(tmp_path / "keyed.safetensors", 4)  # only the prompts of at most 4 tokens
+    assert 0 < len(short.ids) < 8 and bool((short.length <= 4).all()) and torch.equal(short.ids, prompts.ids[short.index])
+    assert torch.equal(prompts.index, torch.arange(8)) and torch.equal(short.answers, prompts.answers[short.index])
+    with pytest.raises(ValueError, match="no prompt is 2 tokens or shorter"):
+        policy.read_prompts(tmp_path / "keyed.safetensors", 2)
+    wrote = [([7, 9], True), ([4], True), ([7, 9], False), ([7], True), ([7, 9, 1], True), ([], True)]
+    assert policy.answer_key(prompts, 0, wrote) == [1.0, 1.0, 0.0, 0.0, 0.0, 0.0]
+    assert policy.answer_key(prompts, 1, wrote) == [0.0] * 6  # a prompt with no accepted answer accepts nothing
+    with pytest.raises(ValueError, match="holds no answers"):
+        policy.answer_key(policy.read_prompts(files["held"]), 0, wrote)
+
+
+def test_the_command_line_runs_both_stages(files, tmp_path, capsys):
+    rows = torch.randint(0, 256, (8, 17), generator=torch.Generator().manual_seed(2))
+    save_file({"input_ids": rows.int()}, str(tmp_path / "plain.safetensors"))
+    distill.take_targets(files["teacher"], tmp_path / "plain.safetensors", tmp_path / "plain.teacher.safetensors", k=32)
+    answers = torch.randint(0, 255, (8, 1, 1), generator=torch.Generator().manual_seed(3)).int()
+    keyed = _prompts(tmp_path / "keyed.safetensors", 8, 5, answers)
+    common = ["--student", str(files["student"]), "--teacher", str(files["teacher"]), "--held-out", str(keyed), "--steps", "2",
+              "--eval-every", "1", "--eval-prompts", "4", "--samples", "4", "--max-new-tokens", "4", "--eos", "0", "--k", "32",
+              "--lr-latent", "1e-3", "--lr-scale", "1e-2", "--plain-held-out", str(tmp_path / "plain.safetensors"),
+              str(tmp_path / "plain.teacher.safetensors"), "--plain-rows", "4"]
+    assert policy.main(["opd", *common, "--prompts", str(files["prompts"]), "--log", str(tmp_path / "opd.jsonl"), "--check-update"]) == 0
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [r["event"] for r in lines] == ["eval", "eval", "eval", "end"] and "reward" not in lines[0]["held_out"]
+    assert math.isfinite(lines[0]["held_out"]["plain"]["held_out_kl"]) and lines[1]["steps_lowered"] in (0.0, 1.0)
+    assert policy.main(["rl", *common, "--prompts", str(keyed), "--log", str(tmp_path / "rl.jsonl"), "--anchor", "0.5"]) == 0
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [r["event"] for r in lines] == ["eval", "eval", "eval", "end"]
+    assert 0.0 <= lines[0]["held_out"]["reward"] <= 1.0 and lines[1]["train_anchor_kl"] > 0 and lines[1]["train_reward"] >= 0
+
+
+def test_a_run_is_refused_unless_its_inputs_belong_together(files, tmp_path):
+    with pytest.raises(ValueError, match="not a two-bit student"):
+        policy.train(_args(files, tmp_path / "x.jsonl", "opd", student=str(files["teacher"])))
+    other = tmp_path / "other-teacher"
+    ck.save(km.build(tiny_config(), seed=3), other, precision="fp32")
+    with pytest.raises(ValueError, match="the student's teacher is"):
+        policy.train(_args(files, tmp_path / "x.jsonl", "opd", teacher=str(other)))
+    with pytest.raises(ValueError, match="no reward to check or to shuffle"):
+        policy.train(_args(files, tmp_path / "x.jsonl", "opd", shuffle_rewards=True))
+    with pytest.raises(ValueError, match="holds no answers"):  # rl from the command line checks with the answer key
+        policy.train(_args(files, tmp_path / "x.jsonl", "rl", steps=1))
+    with pytest.raises(ValueError, match="cannot fill a step"):
+        policy.train(_args(files, tmp_path / "y.jsonl", "opd", prompts_per_step=64))
+    with pytest.raises(ValueError, match="a group of one"):  # its advantage is zero: it would train nothing
+        policy.train(_args(files, tmp_path / "y.jsonl", "rl", samples=1))
+    for name in ("eval_every", "eval_prompts", "eval_samples", "samples", "prompts_per_step", "pass_rows", "max_new_tokens"):
+        with pytest.raises(ValueError, match="is 1 or more"):  # refused before the models load, not at a division
+            policy.train(_args(files, tmp_path / "y.jsonl", "opd", **{name: 0}))
+    with pytest.raises(ValueError, match="token ID, or several"):
+        policy.train(_args(files, tmp_path / "y.jsonl", "opd", eos=[]))
+    save_file({"input_ids": torch.zeros(2, 4, dtype=torch.int32)}, str(tmp_path / "bad.safetensors"))
+    with pytest.raises(ValueError, match="must hold input_ids"):
+        policy.read_prompts(tmp_path / "bad.safetensors")
+    save_file({"input_ids": torch.zeros(2, 4, dtype=torch.int32), "length": torch.tensor([0, 9], dtype=torch.int32)},
+              str(tmp_path / "bad.safetensors"))
+    with pytest.raises(ValueError, match="between 1 and 4 tokens"):
+        policy.read_prompts(tmp_path / "bad.safetensors")
+    assert not (tmp_path / "y.jsonl").exists()
+
+
+@pytest.mark.parametrize("device", ["mps", "cuda"])
+def test_the_stages_run_on_an_accelerator(files, tmp_path, device):
+    """Sampling, the teacher's scoring, the anchor and the step with both models on a device; and with the teacher
+    left on the CPU, the batch is moved to it and back."""
+    if not (torch.backends.mps.is_available() if device == "mps" else torch.cuda.is_available()):
+        pytest.skip(f"{device.upper()} hardware unavailable")
+    how = dict(steps=2, eval_every=2, eval_prompts=4, device=device, check_update=True)
+    opd = _evals(policy.train(_args(files, tmp_path / "opd.jsonl", "opd", student=str(files["drifted"]), **how)))
+    assert opd[-1]["step_reverse_kl_after"] < opd[-1]["step_reverse_kl_before"] and opd[-1]["masked_share"] < 0.01
+    assert opd[0]["held_out"]["reverse_kl"] == pytest.approx(files["away"][-1]["held_out"]["reverse_kl"], rel=0.5)
+    rl = _evals(policy.train(_args(files, tmp_path / "rl.jsonl", "rl", anchor=1.0, teacher_device="cpu", **how), reward=low))
+    assert math.isfinite(rl[-1]["held_out"]["reward"]) and rl[-1]["train_anchor_kl"] > 0 and rl[-1]["peak_memory_bytes"] > 0

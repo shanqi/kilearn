@@ -1,0 +1,492 @@
+"""T0: supervised fine-tuning of a two-bit student on chat rows (kilearn/w2/sft.py) on tiny models: the loss is on
+the assistant's tokens alone, by a gradient computed by hand; and held-out numbers are logged by part. Each claim has
+a negative control."""
+
+import argparse
+import json
+import math
+
+from pathlib import Path
+
+import pytest
+import torch
+from safetensors.torch import load_file, save_file
+
+from kilearn import checkpoint as ck
+from kilearn import loop
+from kilearn import model as km
+from kilearn import params as kp
+from kilearn import signals as ks
+from kilearn import teacher as kt
+from kilearn.w2 import distill
+from kilearn.w2 import sft
+
+from kilearn.testing import tiny_config, two_bit_start
+
+pytestmark = [pytest.mark.t0, pytest.mark.usefixtures("two_bit_shapes")]  # the study shapes (conftest.py)
+
+PARTS = ("thinking_off", "thinking_on")
+PAD = 255
+
+
+def _chat(n, seed, width=17, vocab=256, everything=False):
+    """Random chat rows: a prompt of 2 to 6 tokens, an answer to the row's end, padding after it. With
+    `everything`, full rows whose every token but the first is trained: the pilot's rows, as chat rows."""
+    g = torch.Generator().manual_seed(seed)
+    rows = torch.randint(0, vocab - 1, (n, width), generator=g)
+    length = torch.full((n,), width) if everything else torch.randint(9, width + 1, (n,), generator=g)
+    prompt = torch.ones(n, dtype=torch.long) if everything else torch.randint(2, 7, (n,), generator=g)
+    at = torch.arange(width)[None, :]
+    rows[at >= length[:, None]] = PAD
+    trained = (at >= prompt[:, None]) & (at < length[:, None])
+    return rows, trained, length, torch.arange(n) % 2
+
+
+def _write(root, name, n, seed, teacher, **how):
+    rows, trained, length, part = _chat(n, seed, **how)
+    paths = {"rows": root / f"{name}.safetensors", "mask": root / f"{name}.mask.safetensors",
+             "targets": root / f"{name}.teacher.safetensors"}
+    save_file({"input_ids": rows.int()}, str(paths["rows"]))
+    sft.write_mask(paths["mask"], rows, trained, length, part, PARTS)
+    distill.take_targets(teacher, paths["rows"], paths["targets"], k=32)
+    return paths
+
+
+@pytest.fixture(scope="module")
+def files(tmp_path_factory):
+    root = tmp_path_factory.mktemp("sft")
+    model = km.build(tiny_config(), seed=0)  # a 16-bit teacher trained a little, so its distributions are not flat
+    rows = torch.randint(0, 256, (16, 17), generator=torch.Generator().manual_seed(7))
+    loop.train(model, kp.Full(), iter(lambda: kt.rows_batch(rows), None), [ks.CrossEntropy()], "fp32", steps=30,
+               optimizer=torch.optim.AdamW(model.parameters(), lr=3e-3))
+    ck.save(model, root / "teacher", precision="fp32")
+    two_bit_start(root / "teacher", root / "student")
+    return {"root": root, "teacher": root / "teacher", "student": root / "student",
+            "train": _write(root, "train", 32, 1, root / "teacher"), "held": _write(root, "held", 8, 2, root / "teacher"),
+            "all": _write(root, "all", 32, 1, root / "teacher", everything=True)}
+
+
+def _args(files, log, rows="train", **changes):
+    held = files["held"]
+    values = dict(student=str(files["student"]), rows=str(files[rows]["rows"]), mask=str(files[rows]["mask"]),
+                  targets=str(files[rows]["targets"]), log=str(log),
+                  held_out=[["chat", str(held["rows"]), str(held["mask"]), str(held["targets"])]],
+                  plain_held_out=None, plain_rows=0, steps=12, eval_every=4, batch_rows=8, micro_batches=1, fused=False,
+                  compute="fp32", lr_floor=0.0, lr_rotation=None, rotation="basis",
+                  lam=0.5, temperature=1.0, lr_latent=1e-3, lr_scale=1e-2, warmup=0.1, max_grad_norm=None, seed=0,
+                  device="cpu", save=None)
+    return argparse.Namespace(**{**values, **changes})
+
+
+def _student(files):
+    """The saved start, set up as the stage trains it, and its teacher's digest."""
+    model, manifest = ck.load(files["student"])
+    params, optimizer = distill.stage_optimizer(model, False, 1e-2, 1e-3)
+    return model, loop.start(model, params, manifest["precision"], optimizer), manifest["lineage"]["parent"]
+
+
+def _gradient(model, run, batch, lam=0.5):
+    model.zero_grad(set_to_none=True)
+    loop.step_loss(model, [batch], list(ks.distillation(lam, 1.0)), run.params, run.precision)
+    return {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
+
+
+def _by_hand(model, run, batch, weight, lam=0.5):
+    """(1 − λ)·CE + λ·KL, each a mean over the positions `weight` marks, from the model's own logits: the KL over
+    the teacher's listed IDs and one bucket for the rest, in float64."""
+    model.zero_grad(set_to_none=True)
+    with kp.compute(run.precision, model):
+        logq = torch.log_softmax(model(input_ids=batch.input_ids).logits.double(), -1)
+    ce = -logq.gather(-1, batch.labels[..., None])[..., 0]
+    listed, logp = logq.gather(-1, batch.teacher.ids), batch.teacher.logprobs.double()
+    rest_p, rest_q = batch.teacher.tail.double(), 1.0 - listed.exp().sum(-1)
+    kl = (logp.exp() * (logp - listed)).sum(-1) + rest_p * (rest_p.log() - rest_q.log())
+    weight = weight.double()
+    (((1 - lam) * ce + lam * kl) * weight).sum().div(weight.sum()).backward()
+    return {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
+
+
+def _far(a, b):
+    """How far two gradients are, relative to the first: the largest difference over the largest entry."""
+    return max(float((a[n] - b[n]).abs().max()) for n in a) / max(float(a[n].abs().max()) for n in a)
+
+
+def test_the_loss_is_on_the_assistants_tokens_alone_by_a_gradient_computed_by_hand(files):
+    """The step's gradient on a chat batch is that of (1 − λ)·CE + λ·KL averaged over the assistant's tokens,
+    computed here from the logits. Averaged over every position instead — the pilot's rows — it is another
+    gradient: the negative control. What a prompt or padding position's target says changes nothing, to the bit."""
+    model, run, digest = _student(files)
+    chat = sft.read_chat(files["train"]["rows"], files["train"]["mask"])
+    targets = kt.load(files["train"]["targets"], rows=chat.rows, teacher_digest=digest)
+    index = torch.tensor([0, 3, 5, 6])
+    batch = sft.chat_batch(chat, index, targets, "cpu")
+    width = int(chat.length[index].max())
+    assert batch.input_ids.shape == (4, width - 1) and torch.equal(batch.loss_mask, chat.trained[index, 1:width])
+    assert 0 < int(batch.loss_mask.sum()) < batch.loss_mask.numel() and not bool(batch.loss_mask[:, 0].any())
+    got = _gradient(model, run, batch)
+    # fp32 against a float64 loss on the same fp32 logits: 2e-6 measured; the control differs by 0.4.
+    assert _far(got, _by_hand(model, run, batch, batch.loss_mask)) < 1e-4
+    assert _far(got, _by_hand(model, run, batch, torch.ones_like(batch.loss_mask))) > 0.05
+    # The teacher's distribution at one position, its probabilities handed to other IDs: still a distribution.
+    row, position = 1, int(batch.loss_mask[1].float().argmax())  # the first trained position of a row
+    for at, moves in ((position - 1, False), (position, True)):  # the last prompt position, then the first answer one
+        swapped = batch.teacher.logprobs.clone()
+        swapped[row, at] = swapped[row, at].flip(0)
+        other = ks.Batch(batch.input_ids, batch.labels, batch.loss_mask, {},
+                         ks.Teacher(batch.teacher.ids, swapped, batch.teacher.tail, 1.0))
+        assert batch.loss_mask[row, at].item() is moves
+        assert (_far(got, _gradient(model, run, other)) > 0) is moves
+
+
+def test_each_row_of_a_chat_batch_is_trained_toward_its_own_teacher_targets(files):
+    """A chat batch carries the stored teacher targets of exactly the rows it holds, in their order, cut as the rows
+    are. The gradient test above computes its loss from the batch's own targets, so it agrees with a batch that holds
+    another row's targets; this compares them with the stored targets of those rows, read on their own. Negative
+    control: the next rows' targets are other targets."""
+    _, _, digest = _student(files)
+    chat = sft.read_chat(files["train"]["rows"], files["train"]["mask"])
+    targets = kt.load(files["train"]["targets"], rows=chat.rows, teacher_digest=digest)
+    index = torch.tensor([0, 3, 5, 6])
+    batch = sft.chat_batch(chat, index, targets, "cpu")
+    width = int(chat.length[index].max())
+    own = _rows_of(targets, index)
+    for name in ("ids", "logprobs", "tail"):
+        assert torch.equal(getattr(batch.teacher, name), getattr(own, name)[:, :width - 1]), name
+    others = _rows_of(targets, (index + 1) % len(chat.rows))
+    assert not torch.equal(batch.teacher.logprobs, others.logprobs[:, :width - 1])
+
+
+def _rows_of(targets, index):
+    """The stored targets of rows `index`, read without the stage's code: by the store's own `select`, or by indexing
+    the targets held in memory."""
+    if isinstance(targets, kt.Stored):
+        return targets.select(index, "cpu")
+    return ks.Teacher(targets.ids[index], targets.logprobs[index], targets.tail[index], targets.temperature)
+
+
+def test_padding_and_batching_change_nothing(files):
+    """A batch is cut to its longest row and a shorter row is padded: the scores are the ones each row gets alone,
+    whatever the padding token is."""
+    model, run, digest = _student(files)
+    chat = sft.read_chat(files["held"]["rows"], files["held"]["mask"])
+    targets = kt.load(files["held"]["targets"], rows=chat.rows, teacher_digest=digest)
+    assert len(set(chat.length.tolist())) > 2  # rows of several lengths
+    together = sft.evaluate(model, run.precision, chat, targets, batch_rows=8, device="cpu")
+    alone = sft.evaluate(model, run.precision, chat, targets, batch_rows=1, device="cpu")
+    repadded = chat.rows.clone()
+    repadded[torch.arange(17)[None, :] >= chat.length[:, None]] = 3
+    other = sft.evaluate(model, run.precision, sft.ChatRows(repadded, chat.trained, chat.length, chat.part, chat.parts),
+                         targets, batch_rows=8, device="cpu")
+    for scores in (alone, other):
+        assert scores["kl"] == pytest.approx(together["kl"], rel=1e-5) and scores["ce"] == pytest.approx(together["ce"], rel=1e-5)
+    assert together["tokens"] == int(chat.trained.sum()) and together["rows"] == 8
+    assert {name: part["rows"] for name, part in together["parts"].items()} == {"thinking_off": 4, "thinking_on": 4}
+    assert sum(part["tokens"] for part in together["parts"].values()) == together["tokens"]
+    rows = together["per_row"]  # each row's own sums, in the rows' order: they add up to the means
+    assert rows["tokens"] == chat.trained.sum(1).tolist() and len(rows["kl"]) == len(rows["ce"]) == 8
+    assert sum(rows["kl"]) / sum(rows["tokens"]) == pytest.approx(together["kl"], rel=1e-5)
+    assert sum(rows["ce"]) / sum(rows["tokens"]) == pytest.approx(together["ce"], rel=1e-5)
+    assert rows["kl"] == pytest.approx(alone["per_row"]["kl"], rel=1e-3, abs=1e-5)
+    # Negative control: scored at every position, the pilot's way, the number is another one.
+    plain = distill.evaluate(model, run.precision, chat.rows, targets, batch_rows=8, device="cpu")
+    assert abs(plain["held_out_kl"] - together["kl"]) > 1e-4
+
+
+def test_the_error_of_a_mean_over_tokens_is_that_of_a_ratio_over_rows():
+    """Rows of one token each: the standard error of a mean. Rows whose totals are in proportion to their
+    lengths: every row says the same, and the error is zero."""
+    mean, error = sft._ratio(torch.tensor([2.0, 0.0, 1.0, 5.0]).double(), torch.ones(4).double())
+    values = torch.tensor([2.0, 0.0, 1.0, 5.0])
+    assert mean == 2.0 and error == pytest.approx(float(values.std() / 2.0))
+    assert sft._ratio(torch.tensor([1.0, 2.0, 3.0]).double(), torch.tensor([2.0, 4.0, 6.0]).double()) == (0.5, 0.0)
+    assert sft._ratio(torch.tensor([1.0]).double(), torch.tensor([4.0]).double()) == (0.25, None)
+
+
+def test_a_run_logs_by_part_and_the_assistants_loss_falls(files, tmp_path):
+    """12 steps of 8 rows on the tiny student. On the rows it trains on, the KL over the assistant's tokens falls
+    from one interval to the last (the rows are random tokens: held-out numbers barely move, as in the pilot's
+    test). Negative control: the same run with both learning rates at zero moves nothing at all."""
+    records = sft.train(_args(files, tmp_path / "a.jsonl", save=str(tmp_path / "out"),
+                              plain_held_out=[str(files["all"]["rows"]), str(files["all"]["targets"])], plain_rows=8))
+    assert [r["event"] for r in records] == ["start", "eval", "eval", "eval", "eval", "saved", "end"]
+    assert [json.loads(line) for line in (tmp_path / "a.jsonl").read_text(encoding="utf-8").splitlines()] == records
+    start, evals, end = records[0], records[1:5], records[-1]
+    chat = sft.read_chat(files["train"]["rows"], files["train"]["mask"])
+    assert start["stage"] == "sft" and start["precision"] == "w2-h32-fp32" and start["parts"] == {"thinking_off": 16, "thinking_on": 16}
+    assert start["trained_tokens_in_rows"] == int(chat.trained.sum()) and start["rows_per_step"] == 8
+    assert [e["step"] for e in evals] == [0, 4, 8, 12] and evals[0]["train_kl"] is None and evals[0]["trained_tokens"] == 0
+    # 12 steps of 8 rows are three passes over the 32 rows: every count is three times the rows' own.
+    assert end["trained_tokens"] == 3 * int(chat.trained.sum()) and end["positions"] == 3 * int((chat.length - 1).sum())
+    assert end["trained_tokens_thinking_off"] + end["trained_tokens_thinking_on"] == end["trained_tokens"]
+    assert end["trained_tokens_thinking_on"] == 3 * int(chat.trained[chat.part == 1].sum())
+    for e in evals:
+        scores = e["held_out"]["chat"]
+        assert set(scores["parts"]) == set(PARTS) and scores["rows"] == 8 and scores["kl_se"] > 0
+        assert all(math.isfinite(scores[k]) and scores[k] > 0 for k in ("kl", "ce"))
+        assert math.isfinite(e["held_out"]["plain"]["held_out_kl"])
+    # The answers are random tokens the teacher gives 5.7 nats: their next-token loss falls (5.79 to 5.38) and pulls
+    # the student from the teacher (the KL rises, 0.020 to 0.032). With the KL alone, the KL falls (0.018 to 0.009).
+    assert evals[-1]["train_ce"] < evals[1]["train_ce"] - 0.2 and evals[-1]["train_kl"] > evals[1]["train_kl"]
+    distilled = [r for r in sft.train(_args(files, tmp_path / "kl.jsonl", lam=1.0)) if r["event"] == "eval"]
+    assert distilled[-1]["train_kl"] < 0.8 * distilled[1]["train_kl"] and all(e["train_ce"] is None for e in distilled)
+    assert all(e["codes_changed"] > 0 and e["positions_per_second"] > 0 for e in evals[1:])
+    # What was saved is what was scored, and it loads as the next stage's student.
+    model, manifest = ck.load(tmp_path / "out")
+    held = sft.read_chat(files["held"]["rows"], files["held"]["mask"])
+    targets = kt.load(files["held"]["targets"], rows=held.rows, teacher_digest=start["teacher_digest"])
+    final = sft.evaluate(model, manifest["precision"], held, targets, batch_rows=8, device="cpu")
+    assert final["kl"] == pytest.approx(evals[-1]["held_out"]["chat"]["kl"], abs=1e-6)
+    assert manifest["lineage"]["parent"] == start["teacher_digest"] and manifest["digest"] == records[-2]["digest"]
+    # A floor of 1 holds the peak rate after the warm-up: the last interval still changes codes at the first's pace.
+    held = [r for r in sft.train(_args(files, tmp_path / "floor.jsonl", lr_floor=1.0)) if r["event"] == "eval"]
+    assert held[-1]["codes_changed"] > 2 * evals[-1]["codes_changed"] and records[0]["lr_floor"] == 0.0
+    assert records[0]["rotation_products_to"] == sft.w2.DENSE_BLOCK  # which arithmetic a trained rotation ran
+    still = [r for r in sft.train(_args(files, tmp_path / "still.jsonl", lr_latent=0.0, lr_scale=0.0)) if r["event"] == "eval"]
+    assert all(e["held_out"]["chat"]["kl"] == still[0]["held_out"]["chat"]["kl"] for e in still)
+    assert all(e["codes_changed"] == 0.0 for e in still[1:]) and still[-1]["train_kl"] == pytest.approx(still[1]["train_kl"], rel=0.2)
+
+
+def test_the_rotation_trains_in_the_stage_and_is_saved_as_a_fixed_one(files, tmp_path):
+    """With a rate for it, each rotated linear's rotation trains beside the weights: its angles leave the Hadamard
+    matrix, the saved student is a fixed-rotation model that scores what the run last scored, and the next stage
+    goes on from its stored angles. Negative control: without the rate there are no angles, the log says so, and
+    the run ends at another student."""
+    turned = sft.train(_args(files, tmp_path / "r.jsonl", lr_rotation=1e-2, save=str(tmp_path / "out")))
+    start, evals, saved = turned[0], [r for r in turned if r["event"] == "eval"], turned[-2]
+    assert start["lr_rotation"] == 1e-2 and start["rotation"] == "basis" and start["angles_trained"] > 0
+    assert evals[0]["rotation_rms_angle"] == 0.0 and evals[-1]["rotation_rms_angle"] > 1e-3
+    assert evals[-1]["rotation_largest_angle"] >= evals[-1]["rotation_rms_angle"]
+    assert saved["event"] == "saved" and saved["rotations_stored"] == start["two_bit_linears"]
+    model, manifest = ck.load(tmp_path / "out")
+    assert not sft.w2.angle_names(model) and all("w2_angles" in m._buffers for m in sft.w2.linears(model).values())
+    held = sft.read_chat(files["held"]["rows"], files["held"]["mask"])
+    targets = kt.load(files["held"]["targets"], rows=held.rows, teacher_digest=start["teacher_digest"])
+    final = sft.evaluate(model, manifest["precision"], held, targets, batch_rows=8, device="cpu")
+    assert final["kl"] == pytest.approx(evals[-1]["held_out"]["chat"]["kl"], abs=1e-6)
+    again = [r for r in sft.train(_args(files, tmp_path / "again.jsonl", student=str(tmp_path / "out"), lr_rotation=1e-2,
+                                        steps=4)) if r["event"] == "eval"]
+    assert again[0]["rotation_rms_angle"] == pytest.approx(evals[-1]["rotation_rms_angle"], rel=1e-6)
+    assert again[0]["held_out"]["chat"]["kl"] == pytest.approx(final["kl"], abs=1e-6)
+    assert again[-1]["rotation_rms_angle"] != again[0]["rotation_rms_angle"]
+    fixed = sft.train(_args(files, tmp_path / "f.jsonl", save=str(tmp_path / "fixed")))
+    assert fixed[0]["lr_rotation"] is None and fixed[0]["rotation"] is None and fixed[0]["angles_trained"] == 0
+    assert all(r["rotation_rms_angle"] is None for r in fixed if r["event"] == "eval") and fixed[-2]["rotations_stored"] is None
+    assert fixed[-3]["held_out"]["chat"]["kl"] != evals[-1]["held_out"]["chat"]["kl"]
+    as_layer = sft.train(_args(files, tmp_path / "l.jsonl", lr_rotation=1e-2, rotation="layer", steps=4))
+    assert as_layer[0]["rotation"] == "layer" and as_layer[-2]["rotation_rms_angle"] > 1e-3
+
+
+def test_recomputed_layers_give_the_same_run(files, tmp_path):
+    """--recompute keeps each decoder layer's input alone through the forward and makes its activations again in
+    the backward pass: memory for more rows a pass, and the same gradients, so the same readings and the same
+    student to the last bits of an fp32 sum taken in another order."""
+    plain = sft.train(_args(files, tmp_path / "plain.jsonl", save=str(tmp_path / "plain")))
+    again = sft.train(_args(files, tmp_path / "again.jsonl", save=str(tmp_path / "again"), recompute=1))
+    assert again[0]["layers_recomputed"] > 0 and "layers_recomputed" not in plain[0]
+    last = lambda records: [r for r in records if r["event"] == "eval"][-1]
+    assert last(again)["train_kl"] == pytest.approx(last(plain)["train_kl"], rel=1e-5)
+    a, b = (load_file(str(tmp_path / name / ck.WEIGHTS_FILE)) for name in ("again", "plain"))
+    assert a.keys() == b.keys() and max(float((a[n].double() - b[n].double()).abs().max()) for n in a) <= 1e-6
+    assert any(not torch.equal(a[n], load_file(str(Path(files["student"]) / ck.WEIGHTS_FILE))[n]) for n in a)  # it trained
+
+
+def test_a_student_with_group_offsets_trains_them_only_at_a_rate(files, tmp_path):
+    """A student on a grid with a minimum for each group (w2m4): without --lr-offset the stage holds the offsets
+    where the student has them, to the bit, and trains the rest; with a rate they train with the weights, and the
+    saved student is still on the grid with offsets."""
+    start = two_bit_start(files["teacher"], tmp_path / "start", tables=True, offset_bits=4)  # the offset grids come with grid tables
+    assert kp.contract(start["precision"]).w2.offset_bits == 4
+    before = load_file(str(tmp_path / "start" / ck.WEIGHTS_FILE))
+    offsets = [name for name in before if name.endswith("w2_offset")]
+    assert offsets
+    runs = {}
+    lines = {}
+    for name, rate in (("held", None), ("trained", 0.5)):
+        records = sft.train(_args(files, tmp_path / f"{name}.jsonl", student=str(tmp_path / "start"), save=str(tmp_path / name), lr_offset=rate))
+        lines[name] = [r for r in records if r["event"] == "eval"]
+        runs[name] = load_file(str(tmp_path / name / ck.WEIGHTS_FILE))
+        assert kp.contract(json.loads((tmp_path / name / "kiln_manifest.json").read_text(encoding="utf-8"))["precision"]).w2.offset_bits == 4
+    assert all(torch.equal(runs["held"][name], before[name]) for name in offsets)
+    assert any(not torch.equal(runs["trained"][name], before[name]) for name in offsets)
+    others = [name for name in before if name.endswith(".weight") and not torch.equal(runs["held"][name], before[name])]
+    assert others  # the stage trained: only the offsets were held
+    # The reading lines carry the offsets' fields as the pilot's do. Held: nothing changes from line to line and
+    # there is no rate. Trained: the rate is the stage's schedule on the rate given, groups change step, the
+    # latents leave their steps. A student without offsets: every field None.
+    assert all(set(distill.OFFSET_LINE) <= set(r) for r in lines["held"] + lines["trained"])
+    assert [r["offsets_changed"] for r in lines["held"]] == [None] + [0.0] * (len(lines["held"]) - 1)
+    assert all(r["offset_rate"] is None and r["offset_drift_largest"] == 0.0 for r in lines["held"])
+    trained = lines["trained"]
+    assert trained[0]["offsets_changed"] is None and any(r["offsets_changed"] > 0 for r in trained[1:])
+    assert trained[0]["offset_rate"] == 0.5 * distill.schedule(0, 12, max(1, round(0.1 * 12)), 0.0)
+    assert all(0 < r["offset_rate"] <= 0.5 for r in trained) and trained[-1]["offset_rate"] < trained[0]["offset_rate"]
+    assert trained[-1]["offset_drift_largest"] > 0
+    assert all(0.0 <= r["offsets_with_zero"] <= 1.0 and 0.0 <= r["offsets_moved"] <= 1.0 for r in trained)
+    assert trained[-1]["offset_adam_ratio"] is not None and lines["held"][-1]["offset_adam_ratio"] is None
+    plain = [r for r in sft.train(_args(files, tmp_path / "plain.jsonl", steps=4)) if r["event"] == "eval"]
+    assert all(r[name] is None for r in plain for name in distill.OFFSET_LINE)
+
+
+def test_the_offsets_window_holds_their_rate_at_zero_then_opens_it(files, tmp_path):
+    """--offset-from and --offset-warmup, in steps: with a window as long as the stage the offsets end where the
+    student has them, to the bit, while the rest trains; with a window that opens inside it they move. And the
+    window is refused without the rate it is the window of."""
+    two_bit_start(files["teacher"], tmp_path / "start", tables=True, offset_bits=4)
+    before = load_file(str(tmp_path / "start" / ck.WEIGHTS_FILE))
+    offsets = [name for name in before if name.endswith("w2_offset")]
+    runs, rates = {}, {}
+    for name, window in (("closed", dict(offset_from=12)), ("opened", dict(offset_from=4, offset_warmup=4))):
+        records = sft.train(_args(files, tmp_path / f"{name}.jsonl", student=str(tmp_path / "start"), save=str(tmp_path / name),
+                                  lr_offset=0.5, **window))
+        runs[name], rates[name] = load_file(str(tmp_path / name / ck.WEIGHTS_FILE)), [r["offset_rate"] for r in records if r["event"] == "eval"]
+    # The logged rate is the one the step takes: 0 while the window is closed, the schedule's once it has opened.
+    assert rates["closed"] == [0.0] * 4 and rates["opened"][0] == 0.0 and rates["opened"][-1] > 0
+    assert all(torch.equal(runs["closed"][name], before[name]) for name in offsets)
+    assert any(not torch.equal(runs["opened"][name], before[name]) for name in offsets)
+    assert any(name.endswith(".weight") and not torch.equal(runs["closed"][name], before[name]) for name in before)
+    with pytest.raises(ValueError, match="the window of --lr-offset"):
+        sft.train(_args(files, tmp_path / "refused.jsonl", student=str(tmp_path / "start"), offset_from=4))
+
+
+def test_a_length_window_gives_steps_of_one_length_from_the_same_rows(files, tmp_path):
+    """--length-window W: each W steps' rows of the epoch's permutation are sorted by length and cut into steps, and
+    the steps shuffled. Asserted on the order itself: the rows of every window are the permutation's own, inside a
+    window no step's rows are shorter than a shorter step's longest, the steps are not left in order of length, the
+    rows a last partial step leaves out are the permutation's, and the order is a function of seed and epoch. And
+    on a run: it trains each row once an epoch as before, and says so in its start record."""
+    from kilearn import data as kd
+    length = torch.Generator().manual_seed(3)
+    length = torch.randint(5, 200, (203,), generator=length)
+    step, window = 8, 4
+    plain = kd.permutation(len(length), 7, 2)
+    assert torch.equal(sft.epoch_order(length, step, 7, 2), plain) and torch.equal(sft.epoch_order(length, step, 7, 2, 1), plain)
+    order = sft.epoch_order(length, step, 7, 2, window)
+    whole = len(length) - len(length) % step
+    assert torch.equal(order[whole:], plain[whole:]) and sorted(order.tolist()) == list(range(len(length)))
+    assert torch.equal(order, sft.epoch_order(length, step, 7, 2, window))
+    assert not torch.equal(order, sft.epoch_order(length, step, 7, 3, window))
+    out_of_order = 0
+    for at in range(0, whole, window * step):
+        mine, theirs = order[at:at + window * step][:whole - at], plain[at:at + window * step][:whole - at]
+        assert sorted(mine.tolist()) == sorted(theirs.tolist())  # a window holds the permutation's rows for it
+        bands = sorted((int(length[s].min()), int(length[s].max())) for s in mine.split(step))
+        assert all(a[1] <= b[0] for a, b in zip(bands, bands[1:]))  # the steps' lengths do not cross
+        shortest = [int(length[s].min()) for s in mine.split(step)]
+        out_of_order += shortest != sorted(shortest)
+    assert out_of_order >= whole // (window * step) // 2  # the steps are shuffled, not left from short to long
+    spread = lambda o: sum(int(length[s].max() - length[s].min()) for s in o[:whole].split(step)) / (whole // step)
+    assert spread(order) < spread(plain) / 2
+    # A run of one epoch: 32 rows, 4 a step, 8 steps.
+    records = {w: sft.train(_args(files, tmp_path / f"w{w}.jsonl", steps=8, batch_rows=4, length_window=w)) for w in (1, 4)}
+    assert records[4][0]["length_window"] == 4 and records[1][0]["length_window"] == 1
+    last = lambda rs: [r for r in rs if r["event"] == "eval"][-1]
+    assert last(records[4])["trained_tokens"] == last(records[1])["trained_tokens"]  # the same rows, each once
+    assert last(records[4])["positions"] == last(records[1])["positions"]
+    padded = {w: last(records[w])["positions_with_padding"] for w in (1, 4)}
+    assert last(records[1])["positions"] < padded[4] < padded[1]  # and less padding forwarded with them
+
+
+def test_micro_batches_give_the_step_of_one_batch(files, tmp_path):
+    """Four passes of two rows are one optimizer step over the same eight rows, though each pass is cut to its own
+    longest row: the loop counts the assistant's tokens over the whole step before the first forward."""
+    evals = lambda **how: [r for r in sft.train(_args(files, tmp_path / f"{len(how)}.jsonl", **how)) if r["event"] == "eval"]
+    for a, b in zip(evals(), evals(batch_rows=2, micro_batches=4)):
+        assert a["trained_tokens"] == b["trained_tokens"] and a["positions"] == b["positions"]
+        assert b["held_out"]["chat"]["kl"] == pytest.approx(a["held_out"]["chat"]["kl"], rel=2e-3)
+        assert a["train_kl"] is None or b["train_kl"] == pytest.approx(a["train_kl"], rel=2e-3)
+
+
+def test_a_student_with_its_tables_on_a_grid_trains_under_its_16_bit_sibling(files, tmp_path):
+    """The real student holds its vocabulary tables on the sixteen-level grid and may compute in 16 bits: the stage
+    takes the saved start's contract from its manifest, runs under the sibling it is asked for, trains the tables'
+    scales and latents with the linears', and saves under the contract it ran in."""
+    two_bit_start(files["teacher"], tmp_path / "student", tables=True)
+    records = sft.train(_args(files, tmp_path / "v4.jsonl", student=str(tmp_path / "student"), compute="bf16", steps=4,
+                              eval_every=2, save=str(tmp_path / "out")))
+    start, evals = records[0], [r for r in records if r["event"] == "eval"]
+    assert start["precision"] == "w2-h32-v4-bf16" and len(evals) == 3
+    assert all(math.isfinite(e["held_out"]["chat"]["kl"]) for e in evals) and evals[-1]["codes_changed"] > 0
+    model, manifest = ck.load(tmp_path / "out")
+    assert manifest["precision"] == "w2-h32-v4-bf16" and "lm_head.w2_rho" in manifest["lineage"]["trainable"]
+    with pytest.raises(ValueError, match="unknown compute dtype"):
+        sft.train(_args(files, tmp_path / "x.jsonl", compute="fp16"))
+
+
+def test_a_mask_is_refused_unless_it_is_the_mask_of_these_rows(files, tmp_path):
+    rows, trained, length, part = _chat(8, 5)
+    good = lambda **changes: sft.check_chat(**{**dict(rows=rows, trained=trained, length=length, part=part, parts=PARTS), **changes})
+    good()
+    first, padded, none = trained.clone(), trained.clone(), trained.clone()
+    first[2, 0], none[4] = True, False
+    short = int(length.argmin())
+    assert int(length[short]) < 17
+    padded[short, int(length[short])] = True
+    for bad, why in ((first, "first token or on its padding"), (padded, "first token or on its padding"),
+                     (none, "at least one trained token")):
+        with pytest.raises(ValueError, match=why):
+            good(trained=bad)
+    with pytest.raises(ValueError, match="bool"):
+        good(trained=trained.float())
+    with pytest.raises(ValueError, match="between 2 and 17"):
+        good(length=length + 17)
+    with pytest.raises(ValueError, match="named parts"):
+        good(part=part + 1)
+    with pytest.raises(ValueError, match="mask of other token rows"):
+        sft.read_chat(files["held"]["rows"], files["train"]["mask"])
+    with pytest.raises(ValueError, match="not a chat-rows mask"):
+        sft.read_chat(files["held"]["rows"], files["held"]["targets"])
+
+
+def test_a_run_is_refused_unless_its_inputs_belong_together(files, tmp_path):
+    held = files["held"]
+    with pytest.raises(ValueError, match="not a two-bit student"):  # the 16-bit teacher is not a student
+        sft.train(_args(files, tmp_path / "x.jsonl", student=str(files["teacher"])))
+    with pytest.raises(ValueError, match="other token rows"):  # targets taken on other rows
+        sft.train(_args(files, tmp_path / "x.jsonl", targets=str(held["targets"])))
+    with pytest.raises(ValueError, match="distinct names"):
+        sft.train(_args(files, tmp_path / "x.jsonl", held_out=2 * [["chat", str(held["rows"]), str(held["mask"]), str(held["targets"])]]))
+    with pytest.raises(ValueError, match="distils at"):
+        sft.train(_args(files, tmp_path / "x.jsonl", temperature=2.0))
+    with pytest.raises(ValueError, match="cannot fill a step"):
+        sft.train(_args(files, tmp_path / "x.jsonl", batch_rows=64))
+    for steps in ([0], [4], [2, 9]):  # a student kept on the way is kept inside the run, beside a result
+        with pytest.raises(ValueError, match="--save-at names steps inside the run"):
+            sft.train(_args(files, tmp_path / "x.jsonl", steps=4, save_at=steps, save=str(tmp_path / "kept")))
+    with pytest.raises(ValueError, match="--save-at names steps inside the run"):
+        sft.train(_args(files, tmp_path / "x.jsonl", steps=4, save_at=[2]))
+    (tmp_path / "taken-step-2").mkdir()
+    with pytest.raises(FileExistsError, match="nothing is written over"):
+        sft.train(_args(files, tmp_path / "x.jsonl", steps=4, save_at=[2], save=str(tmp_path / "taken")))
+    for name in ("eval_every", "batch_rows", "micro_batches"):
+        with pytest.raises(ValueError, match="is 1 or more"):
+            sft.train(_args(files, tmp_path / "x.jsonl", **{name: 0}))
+    other = tmp_path / "other-teacher"
+    ck.save(km.build(tiny_config(), seed=3), other, precision="fp32")
+    two_bit_start(other, tmp_path / "other-student")
+    with pytest.raises(ValueError, match="is from teacher"):  # a student of another teacher than the targets'
+        sft.train(_args(files, tmp_path / "x.jsonl", student=str(tmp_path / "other-student")))
+    assert not (tmp_path / "x.jsonl").exists()
+
+
+def test_the_command_line_runs_the_stage(files, tmp_path, capsys):
+    train, held = files["train"], files["held"]
+    assert sft.main(["train", "--student", str(files["student"]), "--rows", str(train["rows"]), "--mask", str(train["mask"]),
+                     "--targets", str(train["targets"]), "--held-out", "chat", str(held["rows"]), str(held["mask"]),
+                     str(held["targets"]), "--plain-held-out", str(files["all"]["rows"]), str(files["all"]["targets"]),
+                     "--plain-rows", "4", "--steps", "2", "--eval-every", "1", "--log", str(tmp_path / "cli.jsonl"),
+                     "--lr-latent", "1e-3", "--lr-scale", "1e-2"]) == 0
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [r["event"] for r in lines] == ["eval", "eval", "eval", "end"]
+    assert set(lines[0]["held_out"]) == {"chat", "plain"}
+
+
+@pytest.mark.parametrize("device", ["mps", "cuda"])
+def test_the_stage_runs_on_an_accelerator_and_scores_what_the_cpu_scores(files, tmp_path, device):
+    if not (torch.backends.mps.is_available() if device == "mps" else torch.cuda.is_available()):
+        pytest.skip(f"{device.upper()} hardware unavailable")
+    evals = lambda where: [r for r in sft.train(_args(files, tmp_path / f"{where}.jsonl", device=where, batch_rows=4,
+                                                      micro_batches=2)) if r["event"] == "eval"]
+    on_device, on_cpu = evals(device), evals("cpu")
+    assert on_device[0]["held_out"]["chat"]["kl"] == pytest.approx(on_cpu[0]["held_out"]["chat"]["kl"], abs=1e-4)
+    assert all(math.isfinite(e["held_out"]["chat"]["kl"]) and e["peak_memory_bytes"] > 0 for e in on_device)
+    assert all(e["train_kl"] > 0 and e["positions_per_second"] > 0 for e in on_device[1:])

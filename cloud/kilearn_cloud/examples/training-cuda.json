@@ -1,0 +1,64 @@
+{
+  "schema": "kiln.cloud.training/1",
+  "runtime": {
+    "source_digest": "38fb5554b41967c64dd58212b10f4edfe692567b03fed96fc50155d952521825",
+    "environment_digest": "cde7cec5593979a03a3b3c8bc23ce855ac2f2540594bdc27e7f9064175c07ae9",
+    "image_digest": "eff985e7e725a98f5ed3ae314798e7780f52ab4201bffeb50e4eb01f5e19abc8"
+  },
+  "base": {
+    "schema": "kiln.cloud.artifact/1",
+    "kind": "checkpoint",
+    "digest": "d89af677feb14e9dd740fb70e67cfec5f35e0c796c88f743dbd59e677e8a69b3"
+  },
+  "data": {
+    "schema": "kiln.cloud.artifact/1",
+    "kind": "dataset",
+    "digest": "ac4de8552e89a13bd5b8ac29169e600995d6df414561d4f8c13079a137257ee7"
+  },
+  "tokenizer": {
+    "schema": "kiln.cloud.artifact/1",
+    "kind": "tokenizer",
+    "digest": "e8ea8bf99cd0bc9519a2a7d45bfbae2b74a8f72916d67b83f7ed4c8a04212c41"
+  },
+  "chat_template": {
+    "schema": "kiln.cloud.artifact/1",
+    "kind": "chat_template",
+    "digest": "b9e5e1192dc3080bb3b92e344185e7324fa772e31ecb70cfd41146500ece42d6"
+  },
+  "params": {
+    "type": "Full"
+  },
+  "signals": [
+    {
+      "type": "CrossEntropy"
+    }
+  ],
+  "optimizer": {
+    "type": "AdamW",
+    "lr": 0.001,
+    "betas": [
+      0.9,
+      0.999
+    ],
+    "eps": 1e-08,
+    "weight_decay": 0.01,
+    "amsgrad": false
+  },
+  "precision": "fp32",
+  "seed": 17,
+  "batch_size": 2,
+  "sequence_length": 16,
+  "micro_batches": 1,
+  "steps": 5,
+  "max_grad_norm": 1.0,
+  "deterministic_algorithms": true,
+  "resume": null,
+  "resources": {
+    "device": "cuda",
+    "nodes": 1,
+    "accelerators": 1,
+    "cpu_cores": 2,
+    "memory_bytes": 4294967296,
+    "accelerator_memory_bytes": 8589934592
+  }
+}
