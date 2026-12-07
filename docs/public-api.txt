@@ -170,6 +170,7 @@ module kilearn.model
     .layers(self, count: 'int') -> 'tuple[int, ...]'
     .recomputes(self, index: 'int') -> 'bool'
     .record(self) -> 'dict'
+  SHORTCUTS: dict
   StrictLoadError: class kilearn.model.StrictLoadError(RuntimeError)(mismatches: 'list[mf.Mismatch]')
   architecture: def kilearn.model.architecture(model: 'nn.Module') -> 'str'
   build: def kilearn.model.build(config: 'PretrainedConfig | Mapping', *, dtype: 'torch.dtype' = torch.float32, seed: 'int' = 0, init: 'bool' = True) -> 'nn.Module'

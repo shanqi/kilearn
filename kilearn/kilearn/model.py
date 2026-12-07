@@ -8,7 +8,7 @@ from __future__ import annotations
 import functools
 import sys
 from dataclasses import dataclass
-from typing import Mapping, Sequence
+from typing import Callable, Mapping, Sequence
 
 import torch
 from torch import nn
@@ -18,8 +18,8 @@ from transformers.initialization import no_init_weights
 
 from kilearn import manifest as mf
 
-__all__ = ["Recompute", "StrictLoadError", "architecture", "build", "config_sha256", "load_state_strict", "place",
-           "recompute_layers", "recomputed", "stored_state"]
+__all__ = ["Recompute", "SHORTCUTS", "StrictLoadError", "architecture", "build", "config_sha256", "load_state_strict",
+           "place", "recompute_layers", "recomputed", "stored_state"]
 
 
 class StrictLoadError(RuntimeError):
@@ -37,11 +37,11 @@ def build(config: PretrainedConfig | Mapping, *, dtype: torch.dtype = torch.floa
         config = AutoConfig.for_model(**dict(config))
     torch.manual_seed(seed)
     if init:
-        return _guard_linear_attention(AutoModelForCausalLM.from_config(config, dtype=dtype))
+        return _shortcuts(_guard_linear_attention(AutoModelForCausalLM.from_config(config, dtype=dtype)))
     with no_init_weights():
         model = AutoModelForCausalLM.from_config(config, dtype=dtype)
     model.tie_weights()  # skipped with the initialisation: without it a tied configuration comes back with two tables
-    return _guard_linear_attention(model)
+    return _shortcuts(_guard_linear_attention(model))
 
 
 _FLA_ON_CPU = ("flash-linear-attention is loaded, so transformers sends {layer}'s linear attention to its Triton "
@@ -90,6 +90,55 @@ def _guard_linear_attention(model: nn.Module) -> nn.Module:
         cls = type(layer)
         if cls.__name__.endswith("GatedDeltaNet") and not getattr(cls, "_kilearn_refuses_cpu", False):
             layer.__class__ = _refusing_cpu(cls)
+    return model
+
+
+def _selector_within_budget(forward):
+    """Qwen4ExpTextQSAIndexer's forward, taking its own result directly where it is known without its loop. The
+    selector keeps, for each query, the top `token_budget` of the tokens it sees: the keys pooled in blocks of
+    `compress_ratio`, the best `token_budget // compress_ratio` blocks, then the last incomplete block. A query that sees
+    no more than `token_budget` tokens has no more blocks than that and keeps every one: the selector's mask is then
+    the visible mask itself (head 0 of it, as the loop reads it), boolean or additive as the loop returns it. When the
+    keys fit the budget (attention_mask's last dimension) that holds for every query. transformers computes it with a
+    Python loop over every query of every row (a torch.nonzero that waits on the device each time), which dominated a
+    training step; the shortcut skips that loop, and the selector's weights receive no gradient either way
+    (onboard.NO_GRADIENT). With a cache (transformers makes one on every forward unless use_cache is off) it appends
+    the selector's token keys as the loop does, so a later step past the budget, which the loop computes, reads the
+    keys it would have written. Keys past the budget: the loop."""
+    @functools.wraps(forward)
+    def shortcut(self, hidden_states, position_embeddings, attention_mask, past_key_values=None, *args, **kwargs):
+        if args or kwargs or attention_mask is None or attention_mask.shape[-1] > self.token_budget:
+            return forward(self, hidden_states, position_embeddings, attention_mask, past_key_values, *args, **kwargs)
+        if past_key_values is not None:  # the cache the loop keeps: its token keys, as it computes them
+            batch_size, seq_length, _ = hidden_states.shape
+            token_k = self.index_qk_proj(hidden_states)[..., self.index_n_heads * self.index_head_dim:]
+            past_key_values.update_indexer(token_k.reshape(batch_size, seq_length, -1, self.index_head_dim).squeeze(2),
+                                           self.layer_idx)
+        visible = (attention_mask if attention_mask.dtype == torch.bool else attention_mask == 0)[:, :1]
+        if attention_mask.is_floating_point():
+            return torch.where(visible, attention_mask.new_zeros(()), torch.finfo(attention_mask.dtype).min)
+        return visible
+    return shortcut
+
+
+# Modules whose forward kilearn replaces by one that returns the same result where it is known without the module's
+# own computation, and runs that computation otherwise: by transformers class name, the replacement's maker. Each is
+# installed as a subclass that keeps the class's name, module and qualified name (as _refusing_cpu), so whatever
+# reads a module's class by name reads the same, and is proven equal to the class's own forward by kilearn's tests.
+SHORTCUTS: dict[str, Callable] = {"Qwen4ExpTextQSAIndexer": _selector_within_budget}
+_SHORTCUT_CLASSES: dict[type, type] = {}
+
+
+def _shortcuts(model: nn.Module) -> nn.Module:
+    """Each module of `model` whose class SHORTCUTS names is given its class's shortcut subclass."""
+    for module in model.modules():
+        cls = type(module)
+        if cls.__name__ in SHORTCUTS and not getattr(cls, "_kilearn_shortcut", False):
+            if cls not in _SHORTCUT_CLASSES:
+                _SHORTCUT_CLASSES[cls] = type(cls.__name__, (cls,), {
+                    "forward": SHORTCUTS[cls.__name__](cls.forward), "__module__": cls.__module__,
+                    "__qualname__": cls.__qualname__, "__doc__": cls.__doc__, "_kilearn_shortcut": True})
+            module.__class__ = _SHORTCUT_CLASSES[cls]
     return model
 
 

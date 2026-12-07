@@ -193,7 +193,10 @@ this repository, and CONTRIBUTING lists what each covers. Runnable examples are 
   sparse-attention selector, which picks tokens by a top-k and so receives no gradient, is declared as such
   (`onboard.NO_GRADIENT`) rather than failing G8. Its n-gram table (20.5B weights, read a few rows a token) is
   declared host-resident (`onboard.HOST_RESIDENT`): placed on an accelerator (`model.place`, a checkpoint load onto a
-  device, kilearn-run's backends), the model leaves the table in host memory and the rest goes to the card.
+  device, kilearn-run's backends), the model leaves the table in host memory and the rest goes to the card. Its
+  sparse-attention selector loops over every query in Python in transformers; where its result is known without the
+  loop (the keys fit its token budget, so it keeps every visible token) kilearn takes it directly
+  (`model.SHORTCUTS`, proven equal to the loop, logits and gradients, by the tests).
 - Precision. bf16 keeps fp32 master weights; stored in bf16, updates below bf16 precision are lost, which a test
   shows. Under bf16 autocast, Qwen3.5's linear-attention recurrence reports float32 but computes in bf16 (state off
   by 4e-3 in 128 tokens); declared fp32 islands make it match fp32 exactly.

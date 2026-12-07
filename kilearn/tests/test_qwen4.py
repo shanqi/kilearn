@@ -271,3 +271,76 @@ def test_the_record_carries_the_host_table_and_require_refuses_a_change(tmp_path
     monkeypatch.setitem(onboard.HOST_RESIDENT, QWEN4, {TABLE: "reworded"})
     with pytest.raises(onboard.NotOnboarded, match="kept in host memory changed"):
         onboard.require(model, "fp32")
+
+
+# --- the selector's shortcut (model.SHORTCUTS) ------------------------------------------------------------------------
+
+SELECTOR = "Qwen4ExpTextQSAIndexer"
+
+
+def _loop_only(model):
+    """The same model with each selector back on transformers' own class: its per-query loop."""
+    for module in model.modules():
+        if getattr(type(module), "_kilearn_shortcut", False):
+            module.__class__ = type(module).__mro__[1]
+    return model
+
+
+def _projections_run(model) -> list[int]:
+    """A counter of the selectors' projection calls: the loop computes it, the shortcut only to fill a cache."""
+    calls = [0]
+    for module in model.modules():
+        if type(module).__name__ == SELECTOR:
+            module.index_qk_proj.register_forward_hook(lambda *_: calls.__setitem__(0, calls[0] + 1))
+    return calls
+
+
+def _logits_and_gradients(model, ids, **kwargs):
+    model.requires_grad_(True)
+    model.zero_grad(set_to_none=True)
+    logits = model(input_ids=ids, **kwargs).logits
+    torch.nn.functional.cross_entropy(logits[:, :-1].reshape(-1, logits.shape[-1]), ids[:, 1:].reshape(-1)).backward()
+    return logits.detach(), {n: p.grad.detach() for n, p in model.named_parameters() if p.grad is not None}
+
+
+def test_each_selector_carries_its_shortcut_under_its_own_name(tmp_path):
+    model = _fresh(tmp_path, "m")
+    selectors = [m for m in model.modules() if type(m).__name__ == SELECTOR]
+    assert selectors and all(getattr(type(m), "_kilearn_shortcut", False) for m in selectors)
+    assert all(type(m).__mro__[1].__name__ == SELECTOR and type(m).__module__ == type(m).__mro__[1].__module__
+               for m in selectors)
+
+
+@pytest.mark.parametrize("cache", [False, True])
+@pytest.mark.parametrize("length,shortcut", [(8, True), (24, False)])  # the shrunk selector's budget is 8 tokens
+def test_the_selector_shortcut_gives_the_loops_logits_and_gradients(tmp_path, length, shortcut, cache):
+    """Within the budget the shortcut is taken (without a cache the selector's projection never runs) and logits and
+    every gradient are the loop's to the bit; past it the loop runs, as transformers wrote it. With the cache
+    transformers makes by default, the shortcut fills it as the loop does."""
+    fast, loop_ = _fresh(tmp_path, "fast"), _loop_only(_fresh(tmp_path, "loop"))
+    assert fast.config.indexer_budget == 8
+    calls = _projections_run(fast)
+    ids = torch.randint(0, fast.config.vocab_size, (2, length), generator=torch.Generator().manual_seed(0))
+    logits_fast, grads_fast = _logits_and_gradients(fast, ids, use_cache=cache)
+    logits_loop, grads_loop = _logits_and_gradients(loop_, ids, use_cache=cache)
+    if not cache:
+        assert (calls[0] == 0) == shortcut
+    assert torch.equal(logits_fast, logits_loop)
+    assert grads_fast.keys() == grads_loop.keys() and all(torch.equal(grads_fast[n], grads_loop[n]) for n in grads_fast)
+
+
+def test_generating_across_the_budget_reads_the_keys_the_shortcut_cached(tmp_path):
+    """A 6-token prompt and 6 new tokens: the first steps are within the shrunk budget of 8 (the shortcut, filling
+    the selector's key cache), the last ones past it (the loop, reading those keys). The same tokens and the same
+    cached keys as the loop throughout."""
+    from transformers import DynamicCache
+
+    fast, loop_ = _fresh(tmp_path, "fast"), _loop_only(_fresh(tmp_path, "loop"))
+    ids = torch.randint(0, fast.config.vocab_size, (1, 6), generator=torch.Generator().manual_seed(0))
+    caches = [DynamicCache(config=fast.config), DynamicCache(config=loop_.config)]
+    with torch.no_grad():
+        a = fast.generate(ids, max_new_tokens=6, do_sample=False, past_key_values=caches[0])
+        b = loop_.generate(ids, max_new_tokens=6, do_sample=False, past_key_values=caches[1])
+    assert torch.equal(a, b) and a.shape[1] == 12
+    keys = [[layer.indexer_keys for layer in c.layers if getattr(layer, "is_indexer_initialized", False)] for c in caches]
+    assert keys[0] and len(keys[0]) == len(keys[1]) and all(torch.equal(x, y) for x, y in zip(*keys))
