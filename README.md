@@ -45,6 +45,9 @@ replay 0%: base_task 4.344  base_locality 4.468  adapter_task 4.117  adapter_loc
 replay 25%: base_task 4.344  base_locality 4.468  adapter_task 4.118  adapter_locality 4.348  fingerprint_moved_by 5.382
 ```
 
+Before these lines, transformers prints a note that `flash-linear-attention` is not installed. The example runs on
+the CPU and does not need it.
+
 Both adapters lower the task loss. Without the general text, the loss on general text rises from 4.47 to 7.54; with
 it, the loss is 4.35, close to the base model's 4.47.
 
