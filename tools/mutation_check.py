@@ -254,6 +254,10 @@ MUTATIONS = [
      "        if not isinstance(model.get_submodule(name), nn.Embedding):", "        if False:"),
     ("the selector's shortcut is taken for keys past its budget", "kilearn/model.py",
      "attention_mask.shape[-1] > self.token_budget:", "attention_mask.shape[-1] > 4 * self.token_budget:"),
+    ("the selector's shortcut gives every row of a padded batch the last row's mask", "kilearn/model.py",
+     "        visible = (attention_mask if attention_mask.dtype == torch.bool else attention_mask == 0)[:, :1]",
+     "        visible = (attention_mask if attention_mask.dtype == torch.bool else attention_mask == 0)[-1:, :1]"
+     ".expand(attention_mask.shape[0], -1, -1, -1)"),
     ("the selector's shortcut leaves the cache without the keys the loop would write", "kilearn/model.py",
      "        if past_key_values is not None:  # the cache the loop keeps: its token keys, as it computes them",
      "        if False:"),

@@ -3,6 +3,7 @@ the experts and n-gram table merged as transformers' loader merges them, the spa
 no gradient by design, packed rows refused until G7 passes, and LoRA on each group of its non-expert linears."""
 
 import json
+import sys
 
 import pytest
 import torch
@@ -344,3 +345,76 @@ def test_generating_across_the_budget_reads_the_keys_the_shortcut_cached(tmp_pat
     assert torch.equal(a, b) and a.shape[1] == 12
     keys = [[layer.indexer_keys for layer in c.layers if getattr(layer, "is_indexer_initialized", False)] for c in caches]
     assert keys[0] and len(keys[0]) == len(keys[1]) and all(torch.equal(x, y) for x, y in zip(*keys))
+
+
+def _collated(lengths, vocab, seed=0):
+    """Rows of these lengths as kilearn-run's training collate builds a batch (kilearn_run.data.stream.collate): padded
+    on the right with 0 to the longest, targets shifted one on, padding out of the loss, and no attention mask."""
+    g = torch.Generator().manual_seed(seed)
+    ids = torch.zeros(len(lengths), max(lengths), dtype=torch.long)
+    target = torch.zeros(len(lengths), max(lengths), dtype=torch.bool)
+    for i, n in enumerate(lengths):
+        ids[i, :n] = torch.randint(1, vocab, (n,), generator=g)
+        target[i, :n] = True
+    return ks.Batch(ids[:, :-1], ids[:, 1:], target[:, 1:], {})
+
+
+def _loop_calls(monkeypatch) -> list[int]:
+    """A counter of the selector's loop iterations: transformers' loop calls torch.nonzero once a query."""
+    calls, nonzero = [0], torch.nonzero
+
+    def counted(*args, **kwargs):
+        if sys._getframe(1).f_code.co_qualname == f"{SELECTOR}.forward":
+            calls[0] += 1
+        return nonzero(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "nonzero", counted)
+    return calls
+
+
+# The shrunk selector's budget is 8 tokens; a row of n tokens is an input of n - 1 positions.
+@pytest.mark.parametrize("lengths,shortcut", [((6, 9), True), ((9, 4, 7), True), ((6, 25), False)])
+def test_a_padded_training_batch_through_kilearns_loop_is_the_selector_loops(tmp_path, monkeypatch, lengths, shortcut):
+    """kilearn's own training path (loop._logits, loop.step_loss) on rows of different lengths padded as training pads
+    them: the selector sees the model's causal mask (the right padding comes after every real token), takes the
+    shortcut while the batch fits its budget and the loop past it, and the logits at every real position and every
+    gradient are the loop's to the bit."""
+    fast, loop_ = _fresh(tmp_path, "fast"), _loop_only(_fresh(tmp_path, "loop"))
+    batch = _collated(lengths, fast.config.vocab_size)
+    real = batch.loss_mask
+    calls = _loop_calls(monkeypatch)
+    out = {}
+    for name, model in (("fast", fast), ("loop", loop_)):
+        before = calls[0]
+        with torch.no_grad():
+            logits = loop._logits(model, batch)
+        model.requires_grad_(True)
+        model.zero_grad(set_to_none=True)
+        loop.step_loss(model, [batch], [ks.CrossEntropy()], precision="fp32")
+        out[name] = (logits[real], {n: p.grad.detach().clone() for n, p in model.named_parameters() if p.grad is not None},
+                     calls[0] - before)
+    assert (out["fast"][2] == 0) == shortcut and out["loop"][2] > 0
+    assert torch.equal(out["fast"][0], out["loop"][0])
+    grads_fast, grads_loop = out["fast"][1], out["loop"][1]
+    assert grads_fast.keys() == grads_loop.keys() and all(torch.equal(grads_fast[n], grads_loop[n]) for n in grads_fast)
+
+
+def test_a_left_padded_batch_with_its_attention_mask_is_the_selector_loops(tmp_path, monkeypatch):
+    """Scoring and generating pad on the left and pass the padding mask: rows then see different keys, and the
+    shortcut returns each row's own visible keys, as the loop keeps them. The last row is the most padded, so a
+    shortcut that gave every row one row's mask would hide real keys from the others."""
+    fast, loop_ = _fresh(tmp_path, "fast"), _loop_only(_fresh(tmp_path, "loop"))
+    lengths, width = (8, 6, 3), 8  # within the budget of 8
+    g = torch.Generator().manual_seed(0)
+    ids = torch.zeros(len(lengths), width, dtype=torch.long)
+    mask = torch.zeros(len(lengths), width, dtype=torch.long)
+    for i, n in enumerate(lengths):
+        ids[i, width - n:] = torch.randint(1, fast.config.vocab_size, (n,), generator=g)
+        mask[i, width - n:] = 1
+    calls = _loop_calls(monkeypatch)
+    with torch.no_grad():
+        a = fast(input_ids=ids, attention_mask=mask, use_cache=False).logits
+        assert calls[0] == 0
+        b = loop_(input_ids=ids, attention_mask=mask, use_cache=False).logits
+    real = mask.bool()
+    assert calls[0] > 0 and torch.equal(a[real], b[real])
