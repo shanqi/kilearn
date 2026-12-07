@@ -16,7 +16,7 @@ from kilearn import model as km
 from kilearn.testing import tiny_config
 from kilearn_run import cli, testing
 from kilearn_run.data import chat
-from safetensors.torch import save_file
+from safetensors.torch import load_file, save_file
 
 pytestmark = pytest.mark.t0
 
@@ -384,6 +384,7 @@ def test_two_train_commands_of_one_seed_save_one_rng_state_and_train_as_a_librar
     """`kilearn-run train` in two processes of their own, one recipe and seed: the global generators each checkpoint
     captures are the same (before, they were each process's own entropy). Their losses and weights are those of a
     `Runner` run as a library in this process, which seeds nothing: the run's own generators were seeded already."""
+    import os
     import subprocess
     import sys
 
@@ -393,9 +394,13 @@ def test_two_train_commands_of_one_seed_save_one_rng_state_and_train_as_a_librar
 
     recipe = _copy_task_recipe(tmp_path, word_tokenizer, tiny_base)
     runs = tmp_path / "runs"
+    # The commands run on as many threads as this process, which the suite may have set (kilearn/tests/conftest.py
+    # sets one), so the library run and the commands share out their sums alike.
+    threads = str(torch.get_num_threads())
+    env = {**os.environ, "OMP_NUM_THREADS": threads, "MKL_NUM_THREADS": threads}
     for name in ("first", "second"):
         done = subprocess.run([sys.executable, "-m", "kilearn_run.cli", "train", str(recipe), "--out", str(runs),
-                               "--name", name], capture_output=True, text=True)
+                               "--name", name], capture_output=True, text=True, env=env)
         assert done.returncode in (0, 2), done.stderr[-2000:]
     Runner(rc.load(recipe), runs, name="library").run()
 
@@ -412,9 +417,17 @@ def test_two_train_commands_of_one_seed_save_one_rng_state_and_train_as_a_librar
                                       "python": 7, "numpy": 7, "torch": 7} and seeded[2] is None
     losses = [[json.loads(line)["loss"] for line in (runs / name / "metrics.jsonl").read_text().splitlines()]
               for name in ("first", "second", "library")]
-    assert len(losses[0]) == 4 and losses[0] == losses[1] == losses[2]
-    weights = [final(name, "model.safetensors").read_bytes() for name in ("first", "second", "library")]
-    assert weights[0] == weights[1] == weights[2]
+    # The same to the rounding of the CPU's own kernels: equal on a Mac, and on one CI CPU model (AMD EPYC 9V45) a
+    # cross-entropy apart in its twelfth digit. A run seeded with 8 instead of 7 is 2.3e-2 apart in its losses and
+    # 5.2e-2 in its weights.
+    assert len(losses[0]) == 4
+    for other in losses[1:]:
+        assert [step.keys() for step in other] == [step.keys() for step in losses[0]]
+        assert all(b[k] == pytest.approx(a[k], rel=1e-9) for a, b in zip(losses[0], other, strict=True) for k in a)
+    weights = [load_file(str(final(name, "model.safetensors"))) for name in ("first", "second", "library")]
+    for other in weights[1:]:
+        assert other.keys() == weights[0].keys()
+        assert max(float((other[n].double() - weights[0][n].double()).abs().max()) for n in other) <= 1e-5
 
 
 @pytest.mark.slow

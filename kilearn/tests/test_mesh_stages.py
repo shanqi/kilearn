@@ -76,8 +76,8 @@ def test_sft_sharded_across_two_ranks_is_the_one_process_run(files, tmp_path, ex
     and each is given the step's total: two ranks, each one pass of 4 rows a step, against one process with two
     passes of 4. Same 8 rows a step, same gradient, same optimizer. The held-out chat set has 9 rows, which the
     ranks do not share equally: a row's sums are taken over the ranks, and every part's reading must agree. The
-    plain rows are read as the pilot reads them. Tolerance as for the pilot's sharded run: 1e-6 on a stored tensor
-    after eight steps at these rates, 1e-4 relative on a reading. With a rotation trained, its angles too."""
+    plain rows are read as the pilot reads them. Tolerance: 5e-4 on a stored tensor after four and eight steps at
+    these rates, 1e-4 relative on a reading. With a rotation trained, its angles too."""
     train, held = files["train"], files["held"]
     extra = dict(extra)
     if extra.pop("student", None):
@@ -102,7 +102,7 @@ def test_sft_sharded_across_two_ranks_is_the_one_process_run(files, tmp_path, ex
            "log": str(tmp_path / "alone.jsonl"), "save": str(tmp_path / "alone"), "save_at": [4]}))
     # With the rotation fixed the sharded run also recomputes its layers in the backward pass (--recompute): the
     # same gradients, so it is held to the same one-process run, which does not. (With a trained rotation the two
-    # together sit at that case's line of 1e-5 itself, 1.02e-5 in one case; the option is tested there in one process.)
+    # together came to 1.02e-5 in one case; the option is tested there in one process.)
     command = [sys.executable, "-m", "kilearn.cli.w2_sft", "train", "--mesh", "--micro-batches", "1", "--save-at", "4", *([] if extra else ["--recompute"]),
                "--held-out", "chat", held["rows"], held["mask"], held["targets"], "--plain-held-out", *files["plain"],
                "--log", tmp_path / "mesh.jsonl", "--save", tmp_path / "mesh"]
@@ -141,8 +141,11 @@ def test_sft_sharded_across_two_ranks_is_the_one_process_run(files, tmp_path, ex
     assert [r["step"] for r in kept] == [4] and kept[0]["trained_tokens"] == reference[1]["trained_tokens"]
     halfway = {name: load_file(str(tmp_path / f"{name}-step-4" / distill.GATHERED_WEIGHTS)) for name in ("alone", "mesh")}
     assert halfway["alone"].keys() == halfway["mesh"].keys()
+    # A stored tensor matches the one process to the rounding of the processes' own CPU kernels: 3e-8 on a Mac, and up
+    # to 4.3e-5 on one CI CPU model (AMD EPYC 7763). Ranks that each divide by their own total instead of the step's
+    # leave the weights 0.06 apart after four steps (0.33 with a trained rotation), and the readings above fail first.
     assert max(float((halfway["alone"][n].double() - halfway["mesh"][n].double()).abs().max())
-               for n in halfway["alone"]) <= (1e-5 if extra else 1e-6)  # the lines the run is held to at its end
+               for n in halfway["alone"]) <= 5e-4  # the line the run is held to at its end
     trained = set(json.loads((tmp_path / "mesh-step-4" / distill.GATHERED_FILE).read_text(encoding="utf-8"))["trainable"])
     assert any(name.endswith(tuple(w2.ANGLES.values())) for name in trained) == ("lr_rotation" in extra)
     distill.assemble(tmp_path / "mesh-step-4", tmp_path / "mesh-step-4-checkpoint")
@@ -153,7 +156,7 @@ def test_sft_sharded_across_two_ranks_is_the_one_process_run(files, tmp_path, ex
     assert got.keys() == want.keys() and (not extra or made["rotations_stored"] > 0)
     distance = max(float((got[n].double() - want[n].double()).abs().max()) for n in want)
     print("largest difference of a stored tensor, sharded against one process:", distance)
-    assert distance <= (1e-5 if extra else 1e-6)
+    assert distance <= 5e-4
 
 
 @pytest.mark.parametrize("extra", [[], ["--lr-rotation", "0.05"]], ids=["plain", "rotation"])
@@ -364,9 +367,12 @@ def test_writers_and_sharded_trainers_are_the_one_process_stage(written, tmp_pat
             assert ours[-1]["rotation_largest_angle"] > 0
             assert distill.assemble(tmp_path / f"{name}-student", tmp_path / f"{name}-checkpoint")["rotations_stored"] > 0
             continue
+        # With a trained rotation each process rounds every weight again as the rotation turns, so the reading carries
+        # the CPU's rounding: 8.5e-4 relative on one CI CPU model. A reading one step off differs by 1.9e-2 or more.
+        reading = 5e-3 if "lr_rotation" in extra else 1e-4
         for a, b in zip(ours, reference):
             assert a["written_tokens"] == b["written_tokens"]
-            assert a["held_out"]["plain"]["held_out_kl"] == pytest.approx(b["held_out"]["plain"]["held_out_kl"], rel=1e-4)
+            assert a["held_out"]["plain"]["held_out_kl"] == pytest.approx(b["held_out"]["plain"]["held_out_kl"], rel=reading)
             for key in ("train_reverse_kl", "train_reward", "train_anchor_kl", "train_plain_kl", "train_ended", "masked_share",
                         "codes_changed", "codes_flipped_back"):
                 assert (a[key] is None) == (b[key] is None), key
