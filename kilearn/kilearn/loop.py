@@ -155,13 +155,51 @@ def token_logprobs(model: nn.Module, batch: Batch, *, params: kp.Whole = kp.Full
         return _token_logprobs(model, batch, temperature=temperature)
 
 
+def _reference_scores(model: nn.Module, batch: Batch, *, params: kp.Whole, precision: str, full: bool):
+    """The reference policy on one micro-batch, without gradient: the base model with every adapter off, under the
+    policy's own routing, precision and packing. The log-probability of each label [B, T], and with `full` the
+    reference's whole log-softmax at the loss positions [N, V] (N = loss positions), float32."""
+    from kilearn import adapters  # adapters imports params and model, never the loop; kept local all the same
+
+    with torch.no_grad(), adapters.disabled(model), params.bind(model, batch), kp.compute(
+            precision, model, onboard.fp32_modules(model, precision), onboard.lowered(model, precision)):
+        logprobs = torch.log_softmax(_logits(model, batch).float(), dim=-1)
+        selected = -F.nll_loss(logprobs.reshape(-1, logprobs.shape[-1]), batch.labels.reshape(-1),
+                               reduction="none").reshape(batch.labels.shape)
+        return selected, (logprobs[batch.loss_mask] if full else None)
+
+
+def _scores_with_reference(model: nn.Module, batch: Batch, *, teacher_at: Sequence[float], params: kp.Whole,
+                           precision: str, reference: torch.Tensor, reference_full: torch.Tensor | None):
+    """The policy's scores of one micro-batch, as `scores` gives them, and the `Reference` a reference-KL signal
+    trains on, from the same forward. The exact KL(policy ‖ reference) is summed over the whole vocabulary at the
+    loss positions only, where its weight is; every other position is zero."""
+    for t in teacher_at:
+        ks.check_teacher(batch, t)
+    if "segment_ids" in batch.fields and not onboard.certifies_packing(onboard.require(model, precision)):
+        raise ValueError("this architecture's support record does not certify segment isolation (G7)")
+    with params.bind(model, batch), kp.compute(precision, model, onboard.fp32_modules(model, precision),
+                                                onboard.lowered(model, precision)):
+        logits = _logits(model, batch)
+        logprobs = torch.log_softmax(logits.float(), dim=-1)
+        selected = -F.nll_loss(logprobs.reshape(-1, logits.shape[-1]), batch.labels.reshape(-1),
+                               reduction="none").reshape(batch.labels.shape)
+        sparse = {t: ks.student_at(logits, batch.teacher, t, logprobs if t == 1.0 else None) for t in teacher_at}
+        exact = None
+        if reference_full is not None:
+            policy = logprobs[batch.loss_mask]
+            per_position = (policy.exp() * (policy - reference_full.to(policy.device))).sum(-1)
+            exact = selected.new_zeros(batch.labels.shape).masked_scatter(batch.loss_mask, per_position)
+        return selected, sparse, ks.Reference(selected, reference.to(selected.device), exact)
+
+
 def _normaliser(signal: Signal, weights: Sequence[dict], groups: Sequence[torch.Tensor], n: int) -> torch.Tensor:
     """The denominator for one signal in each of `n` groups over the whole step — from the batch alone, before any
     forward pass."""
     per_group = lambda values, g: torch.zeros(n, dtype=torch.float64, device="cpu").index_add_(
         0, g.detach().cpu().flatten(), values.detach().cpu().flatten().double())
     tokens = sum(per_group(w[signal.name], g) for w, g in zip(weights, groups))
-    if signal.aggregation == "token":  # mean over every weighted token of the group in the step
+    if signal.aggregation in ("token", "sequence"):  # mean over the weight: tokens, or sequences (signals.sequence_weights)
         return tokens
     if signal.aggregation == "constant":  # Dr.GRPO: sequences × positions, independent of response lengths
         slots = sum(per_group(torch.ones(g.shape, device="cpu"), g) for g in groups)  # every position of the group's tokens
@@ -252,9 +290,21 @@ def step_loss(model: nn.Module, micro_batches: Sequence[Batch], signals: Sequenc
     sums = {s.name: torch.zeros(n, dtype=torch.float64, device="cpu") for s in signals}
     masked = {s.name: 0.0 for s in signals}
     teacher_at = sorted({s.temperature for s in signals if getattr(s, "temperature", None) is not None})
+    # A signal that declares `reference` (ReferenceKL) is given the policy's and the reference's scores. The reference
+    # is scored only when one is present and has weight this step, so a step without one is the step it always was.
+    forms = {s.reference for s in signals if getattr(s, "reference", None) is not None and totals[s.name].any()}
     for batch, w, g in zip(micro_batches, weights, groups):
-        tlp, sparse = (scores(model, batch, teacher_at=teacher_at, params=params, precision=precision)
-                       if teacher_at else (token_logprobs(model, batch, params=params, precision=precision), {}))
+        ref = None
+        if forms:
+            reference, reference_full = _reference_scores(model, batch, params=params, precision=precision,
+                                                          full="exact" in forms)
+            tlp, sparse, ref = _scores_with_reference(model, batch, teacher_at=teacher_at, params=params,
+                                                      precision=precision, reference=reference,
+                                                      reference_full=reference_full)
+            del reference_full
+        else:
+            tlp, sparse = (scores(model, batch, teacher_at=teacher_at, params=params, precision=precision)
+                           if teacher_at else (token_logprobs(model, batch, params=params, precision=precision), {}))
         # The precision context owns the forward; loss reduction and backward must not inherit caller autocast.
         with torch.autocast(tlp.device.type, enabled=False):
             loss = tlp.new_zeros(())
@@ -262,8 +312,10 @@ def step_loss(model: nn.Module, micro_batches: Sequence[Batch], signals: Sequenc
                 if not totals[s.name].any():  # nothing to learn from this signal this step: contributes exactly zero
                     continue
                 # A signal that declares a temperature is given the student's log-probabilities of the teacher's
-                # IDs at it; every other signal, the label's.
-                per_token = s.loss(sparse.get(getattr(s, "temperature", None), tlp), batch)
+                # IDs at it; one that declares a reference, the policy's and the reference's scores; every other
+                # signal, the label's.
+                per_token = s.loss(ref if getattr(s, "reference", None) is not None
+                                   else sparse.get(getattr(s, "temperature", None), tlp), batch)
                 if per_token.shape != batch.labels.shape:  # a [B, 1] loss would broadcast over every weighted token
                     raise ValueError(f"signal {s.name!r} loss must be per token, [B, T] like the labels "
                                      f"{list(batch.labels.shape)}, got {list(per_token.shape)}")

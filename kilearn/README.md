@@ -23,10 +23,10 @@ Around them:
 
 | Module | What it is |
 |---|---|
-| `kilearn.signals` | `Batch`, `Signal`; `CrossEntropy` (SFT, CPT) and `PolicyGradient` (OPD, RL); `ForwardKL`, `MixedKL`, `Weighted` and `distillation()` for distillation |
-| `kilearn.advantages` | where OPD and RL differ: `opd` (per token, a teacher) and `grpo` (per sequence, rewards) |
+| `kilearn.signals` | `Batch`, `Signal`; `CrossEntropy` (SFT, CPT) and `PolicyGradient` (OPD, RL); `ForwardKL`, `MixedKL`, `Weighted` and `distillation()` for distillation; `ReferenceKL`, a KL penalty to the base with the adapter off (exact over the vocabulary, or k3). `CrossEntropy`, `PolicyGradient` and `ReferenceKL` average by token (the default) or by sequence (`aggregation="sequence"`: each sequence's token mean, then the mean over sequences) |
+| `kilearn.advantages` | where OPD and RL differ: `opd` (per token, a teacher) and `grpo` (per sequence, rewards; Dr.GRPO by default, `scale="std"` divides by each group's population standard deviation) |
 | `kilearn.params` | `Full`, `Subset`, and the four questions every `params` choice answers; precision contracts (fp32 masters, bf16 matmuls, fp32 islands) |
-| `kilearn.adapters` | LoRA and the adapter bank (K adapters in one loop) as `params` choices; PEFT-layout export; attach pinned to its base |
+| `kilearn.adapters` | LoRA and the adapter bank (K adapters in one loop) as `params` choices; PEFT-layout export; attach pinned to its base; `disabled(model)`, every adapter off inside a block (the reference policy of `ReferenceKL`) |
 | `kilearn.manifest` | every artifact's identity, lineage and reference; the differ |
 | `kilearn.fingerprint` | training-side logprobs every runtime must reproduce |
 | `kilearn.onboard` | the onboarding gate (G0, G1, G7, G8), release wrappers, and the support record `train()` requires |

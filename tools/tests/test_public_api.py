@@ -64,7 +64,7 @@ def test_negative_control_a_changed_signature_shows_in_the_diff(api, monkeypatch
     changed = [line for line in api.diff(expected, actual).splitlines()
                if line[:1] in "+-" and not line.startswith(("+++", "---"))]
     assert changed == ["-  grpo: def kilearn.advantages.grpo(rewards: 'torch.Tensor', groups: 'torch.Tensor', "
-                       "loss_mask: 'torch.Tensor') -> 'torch.Tensor'",
+                       "loss_mask: 'torch.Tensor', *, scale: 'str' = 'none', eps: 'float' = 1e-06) -> 'torch.Tensor'",
                        "+  grpo: def kilearn.advantages.grpo(rewards, groups, loss_mask, scale=1.0)"]
 
 

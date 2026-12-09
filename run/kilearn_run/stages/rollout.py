@@ -10,6 +10,7 @@ starts from `Row`s.
 
 from __future__ import annotations
 
+import math
 import random
 import time
 from dataclasses import dataclass, field
@@ -125,7 +126,13 @@ def load_init_adapter(model, adapter_dir: str | Path, base_manifest: Mapping, pa
 class RLTrainer:
     """The base loaded once; a LoRA adapter and its AdamW state kept across rounds; one update a round."""
 
-    def __init__(self, recipe, backend=None, *, records_dir=None, init_adapter: str | Path | None = None):
+    def __init__(self, recipe, backend=None, *, records_dir=None, init_adapter: str | Path | None = None,
+                 kl_beta: float = 0.0, kl_form: str = "exact", kl_clip: float | None = None,
+                 aggregation: str = "token"):
+        """`kl_beta` > 0 adds a KL penalty to the reference policy (the base, adapter off) at every loss token, at
+        that coefficient, in `kl_form` "exact" or "k3" (kilearn.signals.ReferenceKL). 0, the default, is the update
+        it always was. `aggregation` is the policy gradient's, the KL's and the warm start's: "token" (the
+        default), or "sequence", each sequence's token mean averaged over sequences."""
         from kilearn_run import site
         from kilearn_run.device import backend_for
 
@@ -142,7 +149,13 @@ class RLTrainer:
         self.seconds = {"load": t1 - t0, "prepare": time.perf_counter() - t1}
         self.init = load_init_adapter(self.loaded.model, init_adapter, self.loaded.manifest, recipe.params) \
             if init_adapter else None
-        self.signal = ks.PolicyGradient()
+        self.signal = ks.PolicyGradient(aggregation=aggregation)
+        self.aggregation = aggregation
+        if (isinstance(kl_beta, bool) or not isinstance(kl_beta, (int, float)) or not math.isfinite(kl_beta)
+                or kl_beta < 0):
+            raise ValueError("kl_beta must be a finite number >= 0")
+        self.kl = (ks.Weighted(ks.ReferenceKL(kl_form, clip=kl_clip, aggregation=aggregation), float(kl_beta))
+                   if kl_beta > 0 else None)
         self.steps = 0
 
     def step(self, rr: RoundRows, *, lr: float, drop_zero: bool = True) -> dict:
@@ -158,9 +171,13 @@ class RLTrainer:
             return out
         self.backend.synchronize()
         t0 = time.perf_counter()
-        m = self.backend.step(self.session, batches, [self.signal], max_grad_norm=self.recipe.max_grad_norm, lr=lr)
+        signals = [self.signal] + ([self.kl] if self.kl is not None else [])
+        m = self.backend.step(self.session, batches, signals, max_grad_norm=self.recipe.max_grad_norm, lr=lr)
         self.backend.synchronize()
         self.steps += 1
+        if self.kl is not None:  # the weighted term's mean is beta × KL; the KL itself is reported
+            kl = m.loss.get(self.kl.name)
+            out["kl"] = kl / self.kl.coefficient if kl is not None else None
         weight = m.weight.get(self.signal.name, 0.0)
         masked = m.masked.get(self.signal.name, 0.0)
         out.update(loss=m.loss.get(self.signal.name), weight=weight, masked=masked,
@@ -178,7 +195,7 @@ class RLTrainer:
         if not fits:
             out["skipped"] = "no rows"
             return out
-        ce = ks.CrossEntropy()
+        ce = ks.CrossEntropy("token" if self.aggregation == "constant" else self.aggregation)
         rng = random.Random(seed)
         t0 = time.perf_counter()
         for ep in range(epochs):

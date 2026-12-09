@@ -26,7 +26,8 @@ from kilearn import params as kp
 from kilearn import w2
 
 __all__ = ["Bank", "BankLinear", "LoRA", "LoRALinear", "Override", "PEFT_PREFIX", "Slot", "adapted_modules",
-           "adapter_state", "attach", "export", "load_bank", "load_train_state", "save", "save_bank", "verify"]
+           "adapter_state", "attach", "disabled", "export", "load_bank", "load_train_state", "save", "save_bank",
+           "verify"]
 
 
 WEIGHTS_FILE = "adapter_model.safetensors"
@@ -42,6 +43,8 @@ BANK_CONFIG_FILE = "kiln_bank.json"  # the bank's specification: targets and slo
 class LoRALinear(nn.Module):
     """A Linear with a low-rank update. `weight` and `bias` are the original tensors, so their names are unchanged."""
 
+    adapter_off = False  # set only inside `disabled`: the forward is the base's alone
+
     def __init__(self, base: nn.Linear, rank: int, alpha: float):
         super().__init__()
         self.in_features, self.out_features = base.in_features, base.out_features
@@ -54,6 +57,8 @@ class LoRALinear(nn.Module):
         nn.init.zeros_(self.lora_B.weight)  # a fresh adapter is exactly the base
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.adapter_off:
+            return F.linear(x, self.weight, self.bias)
         return F.linear(x, self.weight, self.bias) + self.lora_B(self.lora_A(x)) * self.scale
 
 
@@ -577,7 +582,11 @@ class BankLinear(nn.Module):
             self.lora_B.append(nn.Parameter(torch.zeros(self.out_features, s.rank, **kwargs)))
         self.adapter_id: torch.Tensor | None = None  # set by Bank.bind for one forward pass
 
+    adapter_off = False  # set only inside `disabled`: the forward is the base's alone, whatever the routing
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.adapter_off:
+            return F.linear(x, self.weight, self.bias)
         if self.adapter_id is None:
             raise RuntimeError("an adapter bank was called without routing — wrap the forward in params.bind(model, batch)")
         out = F.linear(x, self.weight, self.bias)
@@ -588,6 +597,25 @@ class BankLinear(nn.Module):
             if rows.numel():
                 flat_out = flat_out.index_add(0, rows, F.linear(F.linear(flat_x.index_select(0, rows), a), b) * self.scales[k])
         return flat_out.reshape(out.shape)
+
+
+@contextlib.contextmanager
+def disabled(model: nn.Module):
+    """The base model inside: every adapter's update (LoRA and bank slots alike) switched off for the forward passes
+    run in the block, and restored on the way out, an exception included. A KL to the reference policy reads the base
+    this way: the same weights, the same precision and the same forward as the policy, with no second copy."""
+    modules = [m for m in model.modules() if isinstance(m, (LoRALinear, BankLinear))]
+    before = [m.__dict__.get("adapter_off") for m in modules]
+    for m in modules:
+        m.adapter_off = True
+    try:
+        yield model
+    finally:
+        for m, was in zip(modules, before):
+            if was is None:
+                del m.adapter_off  # back to the class default, as it was
+            else:
+                m.adapter_off = was
 
 
 def bank_modules(model: nn.Module) -> dict[str, BankLinear]:

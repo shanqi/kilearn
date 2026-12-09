@@ -185,3 +185,26 @@ def test_the_warm_step_lowers_the_loss_on_its_rows(trainer):
     after = [sum(own_logprobs(trainer, r.ids, r.sampled)) for r in rows]
     assert len(out["steps"]) == 6 and out["steps"][-1]["loss"] < out["steps"][0]["loss"]
     assert sum(after) > sum(before)
+
+
+def test_a_reference_kl_starts_at_zero_and_grows_as_the_adapter_moves(tmp_path, word_tokenizer, tiny_base, tiny_records):
+    recipe = pg_recipe(tmp_path, word_tokenizer, tiny_base)
+    trainer = rl.RLTrainer(recipe, backend_for("torch:cpu"), records_dir=tiny_records, kl_beta=0.04)
+    rows = rows_for(trainer)
+    first = trainer.step(rl.RoundRows(rows, {}), lr=5e-3)
+    assert first["kl"] == pytest.approx(0.0, abs=1e-7)  # a fresh adapter is the base
+    for _ in range(2):
+        for r in rows:
+            r.sampler_logprobs = own_logprobs(trainer, r.ids, r.sampled)
+        last = trainer.step(rl.RoundRows(rows, {}), lr=5e-3)
+    assert last["kl"] > 0
+
+
+def test_without_a_kl_beta_the_step_reports_no_kl_and_a_bad_beta_is_refused(tmp_path, word_tokenizer, tiny_base,
+                                                                           tiny_records):
+    recipe = pg_recipe(tmp_path, word_tokenizer, tiny_base)
+    trainer = rl.RLTrainer(recipe, backend_for("torch:cpu"), records_dir=tiny_records)
+    assert "kl" not in trainer.step(rl.RoundRows(rows_for(trainer), {}), lr=5e-3)
+    for bad in (-0.1, float("nan"), True):
+        with pytest.raises(ValueError):
+            rl.RLTrainer(recipe, backend_for("torch:cpu"), records_dir=tiny_records, kl_beta=bad)

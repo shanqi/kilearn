@@ -29,7 +29,7 @@ __all__ = ["SIGNALS", "STREAMS", "batch_from_spec", "batch_to_spec", "check_stre
 
 
 TYPES = {t.__name__: t for t in (kp.Full, kp.Subset, ka.LoRA, ka.Override, ka.Bank, ka.Slot, ks.CrossEntropy,
-                                 ks.PolicyGradient, ks.ForwardKL, ks.MixedKL, ks.Weighted, kc.CompileSpec,
+                                 ks.PolicyGradient, ks.ReferenceKL, ks.ForwardKL, ks.MixedKL, ks.Weighted, kc.CompileSpec,
                                  kr.Policy, kr.Purpose)}
 DTYPES = {"int64": torch.int64, "bool": torch.bool, "float32": torch.float32}
 
@@ -44,7 +44,8 @@ STREAMS: dict[str, str] = {
 }
 # Each signal type, by its interface name, and the streams it trains on. `Weighted` is the signal it weights.
 SIGNALS: dict[str, tuple[str, ...]] = {"CrossEntropy": ("rows",), "ForwardKL": ("rows", "rollouts"),
-                                       "MixedKL": ("rows", "rollouts"), "PolicyGradient": ("rollouts",)}
+                                       "MixedKL": ("rows", "rollouts"), "PolicyGradient": ("rollouts",),
+                                       "ReferenceKL": ("rows", "rollouts")}
 # What callers registered beyond kilearn's own, and who registered it (register_stream, register_signal). A name is
 # registered once: kilearn's own wins, and when kilearn later declares a name itself, the caller's entry is refused.
 REGISTERED: dict[str, dict[str, str]] = {"signals": {}, "streams": {}}

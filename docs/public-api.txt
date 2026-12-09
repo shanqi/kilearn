@@ -23,6 +23,7 @@ module kilearn.adapters
   adapted_modules: def kilearn.adapters.adapted_modules(model: 'nn.Module') -> 'dict[str, LoRALinear]'
   adapter_state: def kilearn.adapters.adapter_state(model: 'nn.Module') -> 'dict[str, torch.Tensor]'
   attach: def kilearn.adapters.attach(model: 'nn.Module', adapter_dir: 'str | Path', *, base_manifest: 'Mapping') -> 'dict'
+  disabled: def kilearn.adapters.disabled(model: 'nn.Module')
   export: def kilearn.adapters.export(model: 'nn.Module', slot: 'int', out_dir: 'str | Path', *, base_manifest: 'Mapping', precision: 'str', step: 'int' = 0, data_sha256: 'str | None' = None, parent: 'str | None' = None, codec: 'Mapping[str, str] | None' = None) -> 'dict'
   load_bank: def kilearn.adapters.load_bank(model: 'nn.Module', bank_dir: 'str | Path', *, base_manifest: 'Mapping') -> 'dict'
   load_train_state: def kilearn.adapters.load_train_state(artifact_dir: 'str | Path', *, restore_rng: 'bool' = False) -> 'dict'
@@ -31,7 +32,7 @@ module kilearn.adapters
   verify: def kilearn.adapters.verify(artifact_dir: 'str | Path') -> 'tuple[dict, dict[str, torch.Tensor]]'
 
 module kilearn.advantages
-  grpo: def kilearn.advantages.grpo(rewards: 'torch.Tensor', groups: 'torch.Tensor', loss_mask: 'torch.Tensor') -> 'torch.Tensor'
+  grpo: def kilearn.advantages.grpo(rewards: 'torch.Tensor', groups: 'torch.Tensor', loss_mask: 'torch.Tensor', *, scale: 'str' = 'none', eps: 'float' = 1e-06) -> 'torch.Tensor'
   opd: def kilearn.advantages.opd(student_logprobs: 'torch.Tensor', teacher_logprobs: 'torch.Tensor', loss_mask: 'torch.Tensor', coef: 'float' = 1.0) -> 'torch.Tensor'
 
 module kilearn.checkpoint
@@ -263,7 +264,7 @@ module kilearn.rollout
 
 module kilearn.signals
   Batch: class kilearn.signals.Batch(object)(input_ids: 'torch.Tensor', labels: 'torch.Tensor', loss_mask: 'torch.Tensor', fields: 'Mapping[str, torch.Tensor]' = <factory>, teacher: 'Teacher | None' = None) -> None
-  CrossEntropy: class kilearn.signals.CrossEntropy(object)() -> None
+  CrossEntropy: class kilearn.signals.CrossEntropy(object)(aggregation: 'str' = 'token') -> None
     .excluded(self, token_logprobs: 'torch.Tensor', batch: 'Batch') -> 'torch.Tensor'
     .loss(self, token_logprobs: 'torch.Tensor', batch: 'Batch') -> 'torch.Tensor'
     .weight(self, batch: 'Batch') -> 'torch.Tensor'
@@ -279,6 +280,12 @@ module kilearn.signals
     .excluded(self, token_logprobs: 'torch.Tensor', batch: 'Batch') -> 'torch.Tensor'
     .loss(self, token_logprobs: 'torch.Tensor', batch: 'Batch') -> 'torch.Tensor'
     .weight(self, batch: 'Batch') -> 'torch.Tensor'
+  Reference: class kilearn.signals.Reference(tuple)(policy: ForwardRef('torch.Tensor'), reference: ForwardRef('torch.Tensor'), exact: ForwardRef('torch.Tensor | None'))
+  ReferenceKL: class kilearn.signals.ReferenceKL(object)(form: 'str' = 'exact', clip: 'float | None' = None, aggregation: 'str' = 'token') -> None
+    .excluded(self, token_logprobs: 'torch.Tensor', batch: 'Batch') -> 'torch.Tensor'
+    .loss(self, scores: 'Reference', batch: 'Batch') -> 'torch.Tensor'
+    .reference: property
+    .weight(self, batch: 'Batch') -> 'torch.Tensor'
   Signal: class kilearn.signals.Signal(typing.Protocol)(*args, **kwargs)
     .excluded(self, token_logprobs: 'torch.Tensor', batch: 'Batch') -> 'torch.Tensor'
     .loss(self, token_logprobs: 'torch.Tensor', batch: 'Batch') -> 'torch.Tensor'
@@ -289,6 +296,7 @@ module kilearn.signals
     .excluded(self, token_logprobs: 'torch.Tensor', batch: 'Batch') -> 'torch.Tensor'
     .loss(self, scores, batch: 'Batch') -> 'torch.Tensor'
     .name: property
+    .reference: property
     .required_fields: property
     .temperature: property
     .weight(self, batch: 'Batch') -> 'torch.Tensor'
@@ -890,7 +898,7 @@ module kilearn_run.stages
 
 module kilearn_run.stages.rollout
   ADV: str = 'advantages'
-  RLTrainer: class kilearn_run.stages.rollout.RLTrainer(object)(recipe, backend=None, *, records_dir=None, init_adapter: 'str | Path | None' = None)
+  RLTrainer: class kilearn_run.stages.rollout.RLTrainer(object)(recipe, backend=None, *, records_dir=None, init_adapter: 'str | Path | None' = None, kl_beta: 'float' = 0.0, kl_form: 'str' = 'exact', kl_clip: 'float | None' = None, aggregation: 'str' = 'token')
     .gap(self, rr: 'RoundRows', *, rows: 'int' = 64) -> 'dict'
     .save(self, out_dir: 'str | Path', *, codec: 'Mapping | None' = None) -> 'dict'
     .sft(self, rr: 'RoundRows', *, lr: 'float', epochs: 'int', rows_per_step: 'int' = 16, seed: 'int' = 0) -> 'dict'

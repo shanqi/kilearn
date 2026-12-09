@@ -8,11 +8,35 @@ from typing import ClassVar, Mapping, NamedTuple, Protocol
 
 import torch
 
-__all__ = ["Batch", "CrossEntropy", "ForwardKL", "MixedKL", "PolicyGradient", "Signal", "Sparse", "Weighted",
-           "check_batch", "check_finite", "check_teacher", "distillation"]
+__all__ = ["Batch", "CrossEntropy", "ForwardKL", "MixedKL", "PolicyGradient", "Reference", "ReferenceKL", "Signal",
+           "Sparse", "Weighted", "check_batch", "check_finite", "check_teacher", "distillation"]
 
 
-AGGREGATIONS = ("token", "constant")
+AGGREGATIONS = ("token", "constant", "sequence")
+
+
+def sequence_weights(batch: "Batch") -> torch.Tensor:
+    """[B, T]: each loss position's share of its own sequence, 1 / (that sequence's loss positions), and 0 off the
+    mask. A sequence is a row, or a (row, segment) of a packed row. Summed over a step these weights count the
+    sequences that have a loss position, so the "sequence" aggregation is the mean over sequences of each sequence's
+    own token mean, the same however the sequences are split over micro-batches or packed into rows."""
+    mask = batch.loss_mask.float()
+    segments = batch.fields.get("segment_ids")
+    if segments is None:
+        count = mask.sum(1, keepdim=True)
+        return mask / count.clamp_min(1.0)
+    out = torch.zeros_like(mask)
+    for row in range(mask.shape[0]):
+        ids = segments[row].long()
+        counts = torch.zeros(int(ids.max()) + 1, dtype=mask.dtype, device=mask.device).index_add_(0, ids, mask[row])
+        out[row] = mask[row] / counts[ids].clamp_min(1.0)
+    return out
+
+
+def _aggregated(signal, batch: "Batch") -> torch.Tensor:
+    """A signal's per-token weight under its aggregation: the mask, or for "sequence" each position's share of its
+    sequence."""
+    return sequence_weights(batch) if signal.aggregation == "sequence" else batch.loss_mask.float()
 
 
 @dataclass(frozen=True)
@@ -346,6 +370,7 @@ class Weighted:
     required_fields = property(lambda self: self.signal.required_fields)
     aggregation = property(lambda self: self.signal.aggregation)
     temperature = property(lambda self: getattr(self.signal, "temperature", None))
+    reference = property(lambda self: getattr(self.signal, "reference", None))
 
     def weight(self, batch: Batch) -> torch.Tensor:
         return self.signal.weight(batch)
@@ -368,14 +393,19 @@ def distillation(lam: float, temperature: float, reverse: float = 0.0) -> tuple[
 
 @dataclass(frozen=True)
 class CrossEntropy:
-    """Next-token cross-entropy: SFT and CPT."""
+    """Next-token cross-entropy: SFT and CPT. `aggregation` "token" (the default) is the mean over every loss token of
+    the step; "sequence" the mean over sequences of each sequence's own token mean."""
 
+    aggregation: str = "token"
     name: ClassVar[str] = "ce"
     required_fields: ClassVar[tuple[str, ...]] = ()
-    aggregation: ClassVar[str] = "token"
+
+    def __post_init__(self):
+        if self.aggregation not in ("token", "sequence"):
+            raise ValueError("cross-entropy aggregates by token or by sequence")
 
     def weight(self, batch: Batch) -> torch.Tensor:
-        return batch.loss_mask.float()
+        return _aggregated(self, batch)
 
     def loss(self, token_logprobs: torch.Tensor, batch: Batch) -> torch.Tensor:
         return -token_logprobs
@@ -418,7 +448,7 @@ class PolicyGradient:
             raise ValueError(f"sampler_logprobs must be log-probabilities (<= 0), got values up to "
                              f"{float(record.max()):.4g}: a negative log-likelihood or a probability is another "
                              "convention, and every token would leave the ratio band")
-        return batch.loss_mask.float()
+        return _aggregated(self, batch)
 
     def _keep(self, log_ratio: torch.Tensor) -> torch.Tensor:
         with torch.no_grad():  # the mask is a detached decision; an overflowed ratio may decide it but never trains
@@ -439,3 +469,74 @@ class PolicyGradient:
         exponent = torch.where(keep, log_ratio, torch.where(finite, torch.zeros_like(log_ratio),
                                                             torch.full_like(log_ratio, float("nan"))))
         return -batch.fields["advantages"] * torch.exp(exponent) * keep
+
+
+class Reference(NamedTuple):
+    """What a signal that declares `reference` is given in place of the label's log-probabilities: from one
+    micro-batch, the policy's log-probability of each label (with its gradient), the reference policy's (the base
+    with every adapter off, without gradient), and where a signal asks for it the exact KL(policy ‖ reference) over
+    the whole vocabulary at every loss position (with its gradient; zero at the other positions)."""
+
+    policy: torch.Tensor  # [B, T]
+    reference: torch.Tensor  # [B, T], detached
+    exact: torch.Tensor | None  # [B, T], or None when no signal of the step asked for the exact form
+
+
+REFERENCE_FORMS = ("exact", "k3")
+
+
+@dataclass(frozen=True)
+class ReferenceKL:
+    """A KL penalty to the reference policy, the base model with the adapter off, at every loss token.
+
+    `form` "exact" is KL(policy ‖ reference) at each position, summed over the whole vocabulary from both models'
+    full distributions: Σ_v π(v) (log π(v) − log π_ref(v)). "k3" is Schulman's estimate of the same divergence from
+    the sampled token alone: with r = log π_ref(label) − log π(label), exp(r) − r − 1, unbiased under on-policy
+    samples and never negative. `clip` bounds r to [−clip, clip] before exp (k3 only), as some trainers do; None
+    leaves it unbounded.
+
+    Off by default: a step without this signal is the step it always was, to the bit, and the loop scores no
+    reference for it. Mixed with a policy gradient through `Weighted`, its coefficient is the KL's beta; each is
+    normalised by its own weight, so the beta is per token of the mean, not of the sum."""
+
+    form: str = "exact"
+    clip: float | None = None
+    aggregation: str = "token"
+    name: ClassVar[str] = "kl_ref"
+    required_fields: ClassVar[tuple[str, ...]] = ()
+
+    def __post_init__(self):
+        if self.form not in REFERENCE_FORMS:
+            raise ValueError(f"a reference KL's form is one of {REFERENCE_FORMS}, got {self.form!r}")
+        if self.aggregation not in AGGREGATIONS:
+            raise ValueError(f"aggregation must be one of {AGGREGATIONS}")
+        if self.clip is not None:
+            if self.form != "k3":
+                raise ValueError("clip bounds k3's log-ratio; the exact form has no ratio to bound")
+            if (isinstance(self.clip, bool) or not isinstance(self.clip, (int, float)) or not math.isfinite(self.clip)
+                    or self.clip <= 0):
+                raise ValueError("a k3 clip must be a finite positive number")
+
+    @property
+    def reference(self) -> str:
+        """The loop scores the batch under the reference too, and the full distribution only for "exact"."""
+        return self.form
+
+    def weight(self, batch: Batch) -> torch.Tensor:
+        return _aggregated(self, batch)
+
+    def loss(self, scores: Reference, batch: Batch) -> torch.Tensor:
+        if not isinstance(scores, Reference):
+            raise TypeError("ReferenceKL takes the loop's Reference scores: the loop passes them to a signal that "
+                            "declares `reference`")
+        if self.form == "exact":
+            if scores.exact is None:
+                raise ValueError("the exact reference KL was asked for and the loop did not compute it")
+            return scores.exact
+        log_ratio = scores.reference.detach() - scores.policy
+        if self.clip is not None:
+            log_ratio = log_ratio.clamp(-self.clip, self.clip)
+        return torch.exp(log_ratio) - log_ratio - 1.0
+
+    def excluded(self, token_logprobs: torch.Tensor, batch: Batch) -> torch.Tensor:
+        return torch.zeros_like(batch.loss_mask)
