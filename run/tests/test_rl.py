@@ -208,3 +208,28 @@ def test_without_a_kl_beta_the_step_reports_no_kl_and_a_bad_beta_is_refused(tmp_
     for bad in (-0.1, float("nan"), True):
         with pytest.raises(ValueError):
             rl.RLTrainer(recipe, backend_for("torch:cpu"), records_dir=tiny_records, kl_beta=bad)
+
+
+def test_the_ppo_form_stops_a_favoured_clipped_token_and_trains_the_other_side(tmp_path, word_tokenizer, tiny_base,
+                                                                               tiny_records):
+    """Records 1 nat low make every ratio e (above 1.28). With A > 0 the clipped term is the smaller: no gradient,
+    all weight counted as masked, the adapter unchanged. With A < 0 the unclipped term is the smaller: it trains."""
+    recipe = pg_recipe(tmp_path, word_tokenizer, tiny_base)
+    for adv, trains in ((0.5, False), (-0.5, True)):
+        trainer = rl.RLTrainer(recipe, backend_for("torch:cpu"), records_dir=tiny_records, pg_form="ppo",
+                               pg_band=(0.8, 1.28))
+        rows = rows_for(trainer, n=2, adv=adv)
+        for r in rows:
+            r.sampler_logprobs = [lp - 1.0 for lp in r.sampler_logprobs]
+        before = lora_state(trainer)
+        out = trainer.step(rl.RoundRows(rows, {}), lr=1e-2)
+        moved = any(not torch.equal(before[n], p) for n, p in lora_state(trainer).items())
+        assert moved is trains and out["masked_share"] == (0.0 if trains else 1.0)
+
+
+def test_the_ppo_form_needs_its_band_and_an_unknown_form_is_refused(tmp_path, word_tokenizer, tiny_base, tiny_records):
+    recipe = pg_recipe(tmp_path, word_tokenizer, tiny_base)
+    with pytest.raises(ValueError, match="needs pg_band"):
+        rl.RLTrainer(recipe, backend_for("torch:cpu"), records_dir=tiny_records, pg_form="ppo")
+    with pytest.raises(ValueError, match="form must be one of"):
+        rl.RLTrainer(recipe, backend_for("torch:cpu"), records_dir=tiny_records, pg_form="clip", pg_band=(0.8, 1.2))

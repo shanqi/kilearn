@@ -128,11 +128,15 @@ class RLTrainer:
 
     def __init__(self, recipe, backend=None, *, records_dir=None, init_adapter: str | Path | None = None,
                  kl_beta: float = 0.0, kl_form: str = "exact", kl_clip: float | None = None,
-                 aggregation: str = "token"):
+                 aggregation: str = "token", pg_form: str = "masked",
+                 pg_band: tuple[float, float] | None = None):
         """`kl_beta` > 0 adds a KL penalty to the reference policy (the base, adapter off) at every loss token, at
         that coefficient, in `kl_form` "exact" or "k3" (kilearn.signals.ReferenceKL). 0, the default, is the update
         it always was. `aggregation` is the policy gradient's, the KL's and the warm start's: "token" (the
-        default), or "sequence", each sequence's token mean averaged over sequences."""
+        default), or "sequence", each sequence's token mean averaged over sequences. `pg_form` is the policy
+        gradient's (kilearn.signals.PolicyGradient): "masked" (the default) with `pg_band` as its ratio band
+        (None: [0.5, 2]), or "ppo", the clipped surrogate, whose clip range `pg_band` must then give, e.g.
+        (0.8, 1.28)."""
         from kilearn_run import site
         from kilearn_run.device import backend_for
 
@@ -149,7 +153,11 @@ class RLTrainer:
         self.seconds = {"load": t1 - t0, "prepare": time.perf_counter() - t1}
         self.init = load_init_adapter(self.loaded.model, init_adapter, self.loaded.manifest, recipe.params) \
             if init_adapter else None
-        self.signal = ks.PolicyGradient(aggregation=aggregation)
+        if pg_form == "ppo" and pg_band is None:
+            raise ValueError("pg_form 'ppo' needs pg_band, its clip range (low, high), e.g. (0.8, 1.28): the masked "
+                             "form's default band [0.5, 2] is not a ppo range")
+        band = {} if pg_band is None else {"low": float(pg_band[0]), "high": float(pg_band[1])}
+        self.signal = ks.PolicyGradient(aggregation=aggregation, form=pg_form, **band)
         self.aggregation = aggregation
         if (isinstance(kl_beta, bool) or not isinstance(kl_beta, (int, float)) or not math.isfinite(kl_beta)
                 or kl_beta < 0):

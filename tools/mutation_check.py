@@ -2110,6 +2110,31 @@ MUTATIONS = [
      "    if precision not in kp.REGISTERED_CONTRACTS:"),
     ("contributions: a run keeps no record of what was contributed", "kilearn/loop.py",
      "admission=record, contributions=contributions.load())", "admission=record)"),
+    # PolicyGradient(form="ppo"): the clipped surrogate.
+    ("pg ppo: the surrogate takes the larger term", "kilearn/signals.py",
+     "        return -torch.minimum(ratio * advantages, ratio.clamp(self.low, self.high) * advantages)",
+     "        return -torch.maximum(ratio * advantages, ratio.clamp(self.low, self.high) * advantages)"),
+    ("pg ppo: the clip is dropped (plain importance sampling)", "kilearn/signals.py",
+     "        return -torch.minimum(ratio * advantages, ratio.clamp(self.low, self.high) * advantages)",
+     "        return -(ratio * advantages)"),
+    ("pg ppo: a non-finite log-ratio is clamped into a quietly clipped token", "kilearn/signals.py",
+     "        bounded = torch.where(finite, log_ratio.clamp(-self.LOG_RATIO_CLAMP, self.LOG_RATIO_CLAMP),\n"
+     "                              torch.full_like(log_ratio, float(\"nan\")))",
+     "        bounded = log_ratio.clamp(-self.LOG_RATIO_CLAMP, self.LOG_RATIO_CLAMP)"),
+    ("pg ppo: a finite overflowing ratio is not clamped before exp", "kilearn/signals.py",
+     "        bounded = torch.where(finite, log_ratio.clamp(-self.LOG_RATIO_CLAMP, self.LOG_RATIO_CLAMP),",
+     "        bounded = torch.where(finite, log_ratio,"),
+    ("pg ppo: the step counts the side the clip does not stop", "kilearn/signals.py",
+     "            return ((advantages > 0) & (ratio > self.high)) | ((advantages < 0) & (ratio < self.low))",
+     "            return ((advantages > 0) & (ratio < self.low)) | ((advantages < 0) & (ratio > self.high))"),
+    ("pg ppo: a range without ratio 1 is accepted", "kilearn/signals.py",
+     '        if self.form == "ppo" and not (self.low <= 1.0 <= self.high and self.low < self.high):',
+     "        if False:"),
+    ("pg ppo: an unknown form is accepted", "kilearn/signals.py",
+     "        if self.form not in self.FORMS:", "        if False:"),
+    ("pg ppo: the form is ignored and the masked loss trains", "kilearn/signals.py",
+     '        if self.form == "ppo":\n            return self._ppo_loss(',
+     '        if False:\n            return self._ppo_loss('),
 ]
 
 

@@ -547,6 +547,11 @@ MUTATIONS = [
      "    p.add_argument(\"--steps\", type=_whole(1), default=3)", "    p.add_argument(\"--steps\", type=int, default=3)"),
     ("cli: a dashboard port past 65535 is accepted", CLI,
      "        if value < low or (high is not None and value > high):", "        if value < low:"),
+    ("rl trainer: pg_form ppo is accepted without its clip range", ROLLOUT,
+     '        if pg_form == "ppo" and pg_band is None:', "        if False:"),
+    ("rl trainer: pg_form and pg_band never reach the policy gradient", ROLLOUT,
+     "        self.signal = ks.PolicyGradient(aggregation=aggregation, form=pg_form, **band)",
+     "        self.signal = ks.PolicyGradient(aggregation=aggregation)"),
 ]
 
 _CONFTEST = '''import pathlib

@@ -418,10 +418,17 @@ class CrossEntropy:
 class PolicyGradient:
     """One signal for OPD and RL. They differ only in the advantage, which is computed outside the loop.
 
-    The ratio is taken against the sampler's own logprobs — the logprobs of the distribution it actually drew from, at
-    its temperature; tokens whose ratio leaves [low, high] are masked out (token-level masked importance sampling),
-    which bounds the damage from a trainer/sampler numerics mismatch. An excluded token contributes exactly zero,
-    however far the sampler disagreed.
+    The ratio r is taken against the sampler's own logprobs — the logprobs of the distribution it actually drew from,
+    at its temperature. `form` says how r is bounded:
+
+    - "masked" (the default): tokens whose ratio leaves [low, high] are masked out (token-level masked importance
+      sampling), which bounds the damage from a trainer/sampler numerics mismatch. An excluded token contributes
+      exactly zero, however far the sampler disagreed. The loss is −A·r.
+    - "ppo": the clipped surrogate −min(r·A, clip(r, low, high)·A), with low ≤ 1 ≤ high (for example 0.8 and 1.28,
+      an asymmetric "clip-higher" range). A token has no gradient only past the bound its advantage favours: A > 0 and
+      r > high, or A < 0 and r < low; on the other side the unclipped term is the smaller and trains. The log-ratio
+      is clamped to ±20 before exp(), as in the usual implementations, so an overflowing finite ratio is clipped,
+      not masked. The aggregation (token, sequence, constant) is the same in both forms.
     """
 
     name: ClassVar[str] = "pg"
@@ -429,15 +436,25 @@ class PolicyGradient:
     low: float = 0.5
     high: float = 2.0
     aggregation: str = "token"
+    form: str = "masked"
+
+    FORMS: ClassVar[tuple[str, ...]] = ("masked", "ppo")
+    LOG_RATIO_CLAMP: ClassVar[float] = 20.0
 
     def __post_init__(self):
         if self.aggregation not in AGGREGATIONS:
             raise ValueError(f"aggregation must be one of {AGGREGATIONS}")
+        if self.form not in self.FORMS:
+            raise ValueError(f"form must be one of {self.FORMS}, got {self.form!r}")
         bounds = (self.low, self.high)
         if (any(isinstance(b, bool) or not isinstance(b, (int, float)) or not math.isfinite(b) for b in bounds)
                 or not 0 < self.low <= self.high):
             raise ValueError("the ratio band must satisfy 0 < low <= high, both finite: an inverted band keeps no "
                              "token and trains nothing")
+        if self.form == "ppo" and not (self.low <= 1.0 <= self.high and self.low < self.high):
+            # At r = 1 (the first step on fresh samples) a range that leaves out 1 clips every token on one side.
+            raise ValueError("the ppo ratio band must hold 1 (low <= 1 <= high, low < high): the policy starts at "
+                             "ratio 1, and a band without it clips from the first step")
 
     def weight(self, batch: Batch) -> torch.Tensor:
         # A log-probability is never positive. A record in another convention — the NLL, sign flipped, or plain
@@ -455,11 +472,22 @@ class PolicyGradient:
             ratio = torch.exp(log_ratio)
             return (ratio >= self.low) & (ratio <= self.high)
 
+    def _clipped(self, log_ratio: torch.Tensor, advantages: torch.Tensor) -> torch.Tensor:
+        """Where the ppo surrogate takes the clipped term and so gives no gradient (detached)."""
+        with torch.no_grad():
+            ratio = torch.exp(log_ratio.clamp(-self.LOG_RATIO_CLAMP, self.LOG_RATIO_CLAMP))
+            return ((advantages > 0) & (ratio > self.high)) | ((advantages < 0) & (ratio < self.low))
+
     def excluded(self, token_logprobs: torch.Tensor, batch: Batch) -> torch.Tensor:
-        return ~self._keep(token_logprobs.detach() - batch.fields["sampler_logprobs"])
+        log_ratio = token_logprobs.detach() - batch.fields["sampler_logprobs"]
+        if self.form == "ppo":
+            return self._clipped(log_ratio, batch.fields["advantages"])
+        return ~self._keep(log_ratio)
 
     def loss(self, token_logprobs: torch.Tensor, batch: Batch) -> torch.Tensor:
         log_ratio = token_logprobs - batch.fields["sampler_logprobs"]
+        if self.form == "ppo":
+            return self._ppo_loss(log_ratio, batch.fields["advantages"])
         keep = self._keep(log_ratio)
         # A finite but excluded log-ratio never enters exp() on the gradient path: exp(100) is inf, and inf × 0 is
         # NaN. Fields are finite (check_finite), so a non-finite log-ratio comes from the model; it
@@ -469,6 +497,15 @@ class PolicyGradient:
         exponent = torch.where(keep, log_ratio, torch.where(finite, torch.zeros_like(log_ratio),
                                                             torch.full_like(log_ratio, float("nan"))))
         return -batch.fields["advantages"] * torch.exp(exponent) * keep
+
+    def _ppo_loss(self, log_ratio: torch.Tensor, advantages: torch.Tensor) -> torch.Tensor:
+        # A non-finite log-ratio comes from the model (fields are checked finite): NaN, so the loop's quarantine sees
+        # it; a clamp alone would turn +inf into a quietly clipped token.
+        finite = torch.isfinite(log_ratio)
+        bounded = torch.where(finite, log_ratio.clamp(-self.LOG_RATIO_CLAMP, self.LOG_RATIO_CLAMP),
+                              torch.full_like(log_ratio, float("nan")))
+        ratio = torch.exp(bounded)
+        return -torch.minimum(ratio * advantages, ratio.clamp(self.low, self.high) * advantages)
 
 
 class Reference(NamedTuple):

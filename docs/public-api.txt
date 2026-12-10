@@ -276,7 +276,7 @@ module kilearn.signals
     .excluded(self, token_logprobs: 'torch.Tensor', batch: 'Batch') -> 'torch.Tensor'
     .loss(self, student: 'Sparse', batch: 'Batch') -> 'torch.Tensor'
     .weight(self, batch: 'Batch') -> 'torch.Tensor'
-  PolicyGradient: class kilearn.signals.PolicyGradient(object)(low: 'float' = 0.5, high: 'float' = 2.0, aggregation: 'str' = 'token') -> None
+  PolicyGradient: class kilearn.signals.PolicyGradient(object)(low: 'float' = 0.5, high: 'float' = 2.0, aggregation: 'str' = 'token', form: 'str' = 'masked') -> None
     .excluded(self, token_logprobs: 'torch.Tensor', batch: 'Batch') -> 'torch.Tensor'
     .loss(self, token_logprobs: 'torch.Tensor', batch: 'Batch') -> 'torch.Tensor'
     .weight(self, batch: 'Batch') -> 'torch.Tensor'
@@ -901,7 +901,7 @@ module kilearn_run.stages
 
 module kilearn_run.stages.rollout
   ADV: str = 'advantages'
-  RLTrainer: class kilearn_run.stages.rollout.RLTrainer(object)(recipe, backend=None, *, records_dir=None, init_adapter: 'str | Path | None' = None, kl_beta: 'float' = 0.0, kl_form: 'str' = 'exact', kl_clip: 'float | None' = None, aggregation: 'str' = 'token')
+  RLTrainer: class kilearn_run.stages.rollout.RLTrainer(object)(recipe, backend=None, *, records_dir=None, init_adapter: 'str | Path | None' = None, kl_beta: 'float' = 0.0, kl_form: 'str' = 'exact', kl_clip: 'float | None' = None, aggregation: 'str' = 'token', pg_form: 'str' = 'masked', pg_band: 'tuple[float, float] | None' = None)
     .gap(self, rr: 'RoundRows', *, rows: 'int' = 64) -> 'dict'
     .save(self, out_dir: 'str | Path', *, codec: 'Mapping | None' = None) -> 'dict'
     .sft(self, rr: 'RoundRows', *, lr: 'float', epochs: 'int', rows_per_step: 'int' = 16, seed: 'int' = 0) -> 'dict'
