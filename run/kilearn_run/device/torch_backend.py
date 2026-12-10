@@ -42,7 +42,8 @@ from kilearn_run.device.options import ALLOC_ENV, RunOptions, rotary_angles_in_f
 from kilearn_run.device.precision import assert_base_dtype
 from kilearn_run.recipe import OptimizerSpec, ParamsSpec
 
-__all__ = ["TorchBackend", "build_params", "read_through", "seed_adapter", "warm"]
+__all__ = ["TorchBackend", "build_params", "cool", "drop_from_cache", "read_through", "seed_adapter",
+           "shares_host_memory", "warm"]
 
 
 DTYPES = {"fp32": torch.float32, "bf16": torch.bfloat16}
@@ -129,7 +130,7 @@ class TorchBackend:
             props = torch.cuda.get_device_properties(self.device)
             facts |= {"device_name": props.name, "total_memory_bytes": props.total_memory,
                       "compute_capability": f"{props.major}.{props.minor}", "cuda": torch.version.cuda,
-                      "bf16": torch.cuda.is_bf16_supported(),
+                      "bf16": torch.cuda.is_bf16_supported(), "shares_host_memory": shares_host_memory(self.device),
                       # the allocator setting CUDA read when it started, and where it came from: the recipe, the
                       # project, the job's environment, or kilearn-run's default
                       "allocator": {"settings": next((os.environ[n] for n in ALLOC_ENV if n in os.environ), None),
@@ -169,6 +170,15 @@ class TorchBackend:
         km.place(model, self.device, host=onboard.host_resident(model))  # a declared table stays in host memory
         self.synchronize()
         seconds["to_device"] = time.perf_counter() - t0
+        if shares_host_memory(self.device):
+            # The read-through above left the whole weights file in the page cache, and on a GPU that shares the
+            # host's memory that cache competes with the run's own allocations. On a DGX Spark (GB10, 128 GB) a Qwen
+            # 3.8 27B load left 45-48 GB cached and about 10 GB free, and twice the adapter save that follows stalled
+            # copying a few small tensors off the card; once it sat for 17 minutes, and dropping the cache got it
+            # going within a minute (2026-12-10). The model is on the card now, so the file's pages go.
+            t0 = time.perf_counter()
+            if cool(artifact_dir):
+                seconds["drop_cache"] = time.perf_counter() - t0
         if self.device.type == "mps" and self.device_options.mps_fp32_rotary:
             self.mps_fp32_rotary = rotary_angles_in_fp32(model)
         return Loaded(model=model, manifest=manifest, artifact_dir=Path(artifact_dir), base_dtype=base_dtype,
@@ -369,6 +379,34 @@ def read_through(path: str | Path, *, chunk: int = 32 << 20, workers: int = 8) -
 def warm(artifact_dir: str | Path) -> int:
     """Read an artifact's weights file through, so a load that follows finds it in the page cache."""
     return read_through(Path(artifact_dir) / ck.WEIGHTS_FILE)
+
+
+def drop_from_cache(path: str | Path) -> bool:
+    """Ask the kernel to drop a file's pages from the page cache (`posix_fadvise` with `POSIX_FADV_DONTNEED`). It is
+    advice: pages still mapped or dirty stay, and nothing about the file changes. False where the platform has no
+    such call (macOS)."""
+    advise = getattr(os, "posix_fadvise", None)
+    if advise is None:
+        return False
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        advise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+    finally:
+        os.close(fd)
+    return True
+
+
+def cool(artifact_dir: str | Path) -> bool:
+    """Drop an artifact's weights file from the page cache once its model is loaded: `warm`'s counterpart."""
+    return drop_from_cache(Path(artifact_dir) / ck.WEIGHTS_FILE)
+
+
+def shares_host_memory(device: torch.device) -> bool:
+    """Whether a device's memory is the host's own: a CUDA device that reports itself integrated (a DGX Spark's GB10,
+    Jetson). The page cache then competes with the run for the same memory."""
+    if device.type != "cuda":
+        return False
+    return bool(getattr(torch.cuda.get_device_properties(device), "is_integrated", False))
 
 
 def assert_config_identity(model: nn.Module, manifest: Mapping) -> None:

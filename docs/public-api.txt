@@ -675,8 +675,11 @@ module kilearn_run.device.torch_backend
     .step(self, session: 'Session', micro_batches: 'Sequence[Batch]', signals: 'Sequence[Signal]', *, max_grad_norm: 'float | None', lr: 'float') -> 'StepMetrics'
     .synchronize(self) -> 'None'
   build_params: def kilearn_run.device.torch_backend.build_params(spec: 'ParamsSpec')
+  cool: def kilearn_run.device.torch_backend.cool(artifact_dir: 'str | Path') -> 'bool'
+  drop_from_cache: def kilearn_run.device.torch_backend.drop_from_cache(path: 'str | Path') -> 'bool'
   read_through: def kilearn_run.device.torch_backend.read_through(path: 'str | Path', *, chunk: 'int' = 33554432, workers: 'int' = 8) -> 'int'
   seed_adapter: def kilearn_run.device.torch_backend.seed_adapter(model: 'nn.Module', seed: 'int') -> 'int'
+  shares_host_memory: def kilearn_run.device.torch_backend.shares_host_memory(device: 'torch.device') -> 'bool'
   warm: def kilearn_run.device.torch_backend.warm(artifact_dir: 'str | Path') -> 'int'
 
 module kilearn_run.evals
