@@ -279,7 +279,11 @@ A backend owns where and how kilearn's step runs, never what it computes (`base.
 
 - **`load`** is kilearn's strict load in the stored dtypes (`checkpoint.load(stored_dtypes=True)`): a base stored in bf16
   (its fp32 islands in fp32) comes back held in bf16 and frozen, and `precision.assert_base_dtype` refuses a base in
-  another dtype than the recipe declares, never casts it.
+  another dtype than the recipe declares, never casts it. On a CUDA device that shares the host's memory (it reports
+  itself integrated: a DGX Spark's GB10), the weights file is dropped from the page cache once the model is on the
+  device (`torch_backend.cool`, `posix_fadvise` `DONTNEED`), and `seconds["drop_cache"]` records it: the read-through
+  leaves the whole file cached, and there that cache competes with the run (a 27B load on a Spark left 45-48 GB
+  cached and stalled the next adapter save, 2026-12-10). A CUDA backend's facts say so (`shares_host_memory`).
 - **`prepare(loaded, params=, precision=, optimizer=, admit=, ...)`** ends in kilearn's `loop.start(admit=)`. Admission
   is the caller's: `admit(model, precision)` returns the record a run keeps or raises, under the project's policy and
   support records. It must pickle (a module-level function or a `functools.partial` of one) so that a replicated

@@ -5,6 +5,8 @@ them (their names are kept); admission is the caller's, so these tests admit thr
 from __future__ import annotations
 
 import contextlib
+import os
+from pathlib import Path
 
 import pytest
 import torch
@@ -20,6 +22,7 @@ from kilearn.testing import tiny_config
 
 from kilearn_run import recipe as rc
 from kilearn_run.device import backend_for, first_device
+from kilearn_run.device import torch_backend as tb
 from kilearn_run.device.precision import realize_islands
 from kilearn_run.device.torch_backend import read_through
 from kilearn_run.testing import bf16_base, recorded_ranks
@@ -255,6 +258,40 @@ def test_reading_a_file_through_reads_every_byte_once(tmp_path):
     assert read_through(path, chunk=1000, workers=3) == path.stat().st_size == 10500
     (tmp_path / "empty.bin").write_bytes(b"")
     assert read_through(tmp_path / "empty.bin") == 0
+
+
+def test_dropping_a_file_from_the_page_cache_advises_the_kernel_and_says_where_it_cannot(tmp_path, monkeypatch):
+    path = tmp_path / "weights.bin"
+    path.write_bytes(b"x" * 4096)
+    advised = []
+    monkeypatch.setattr(tb.os, "posix_fadvise", lambda fd, offset, length, advice: advised.append(
+        (os.fstat(fd).st_ino, offset, length, advice)), raising=False)
+    monkeypatch.setattr(tb.os, "POSIX_FADV_DONTNEED", 4, raising=False)
+    assert tb.drop_from_cache(path) and advised == [(path.stat().st_ino, 0, 0, 4)]  # the whole file, once
+    assert path.read_bytes() == b"x" * 4096  # advice only: the file is what it was
+    monkeypatch.delattr(tb.os, "posix_fadvise")
+    assert not tb.drop_from_cache(path)  # macOS has no posix_fadvise: nothing is dropped and nothing fails
+
+
+def test_a_load_on_a_device_that_shares_host_memory_drops_the_weights_file_from_the_cache(tmp_path, word_tokenizer,
+                                                                                         monkeypatch):
+    """A DGX Spark's GB10 (2026-12-10): the read-through leaves the whole weights file cached, and there the cache
+    competes with the run for the same memory. The load drops it once the model is on the device; elsewhere it stays."""
+    artifact = bf16_base(tmp_path, word_tokenizer)
+    cooled = []
+    monkeypatch.setattr(tb, "cool", lambda path: cooled.append(Path(path)) or True)
+    plain = backend_for("torch:cpu").load(artifact, base_dtype="bf16")
+    assert cooled == [] and "drop_cache" not in plain.seconds
+    monkeypatch.setattr(tb, "shares_host_memory", lambda device: True)
+    shared = backend_for("torch:cpu").load(artifact, base_dtype="bf16")
+    assert cooled == [Path(artifact)] and list(shared.seconds) == ["read", "load", "to_device", "drop_cache"]
+    assert all(torch.equal(a, b) for a, b in zip(shared.model.state_dict().values(), plain.model.state_dict().values()))
+
+
+def test_only_an_integrated_cuda_device_shares_host_memory():
+    assert not tb.shares_host_memory(torch.device("cpu")) and not tb.shares_host_memory(torch.device("mps"))
+    if torch.cuda.is_available():
+        assert tb.shares_host_memory(torch.device("cuda:0")) == bool(torch.cuda.get_device_properties(0).is_integrated)
 
 
 def test_releasing_a_cuda_device_that_was_never_used_is_not_an_error():
