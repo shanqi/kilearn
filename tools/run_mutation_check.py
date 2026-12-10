@@ -552,6 +552,18 @@ MUTATIONS = [
     ("rl trainer: pg_form and pg_band never reach the policy gradient", ROLLOUT,
      "        self.signal = ks.PolicyGradient(aggregation=aggregation, form=pg_form, **band)",
      "        self.signal = ks.PolicyGradient(aggregation=aggregation)"),
+    ("rl trainer: kl_against never reaches the reference KL", ROLLOUT,
+     "        self.kl = (ks.Weighted(ks.ReferenceKL(kl_form, clip=kl_clip, aggregation=aggregation, "
+     "against=kl_against),",
+     "        self.kl = (ks.Weighted(ks.ReferenceKL(kl_form, clip=kl_clip, aggregation=aggregation),"),
+    ("rl trainer: the start snapshot is never put on the run", ROLLOUT,
+     "        self.session.run.reference_start = ka.snapshot(self.loaded.model)",
+     "        self._start_later = ka.snapshot"),
+    ("rl trainer: the start reference is never taken at construction", ROLLOUT,
+     "        if self.kl is not None and kl_against == \"start\":\n            self.hold_reference_here()",
+     "        if False:\n            self.hold_reference_here()"),
+    ("rl trainer: a start reference is held for a KL against the base", ROLLOUT,
+     '        if self.kl is None or self.kl.against != "start":', "        if self.kl is None:"),
 ]
 
 _CONFTEST = '''import pathlib

@@ -371,6 +371,7 @@ class Weighted:
     aggregation = property(lambda self: self.signal.aggregation)
     temperature = property(lambda self: getattr(self.signal, "temperature", None))
     reference = property(lambda self: getattr(self.signal, "reference", None))
+    against = property(lambda self: getattr(self.signal, "against", None))
 
     def weight(self, batch: Batch) -> torch.Tensor:
         return self.signal.weight(batch)
@@ -520,11 +521,15 @@ class Reference(NamedTuple):
 
 
 REFERENCE_FORMS = ("exact", "k3")
+REFERENCE_POLICIES = ("base", "start")
 
 
 @dataclass(frozen=True)
 class ReferenceKL:
-    """A KL penalty to the reference policy, the base model with the adapter off, at every loss token.
+    """A KL penalty to the reference policy at every loss token. `against` says which: "base" (the default), the base
+    model with the adapter off; or "start", the adapter as it was when the run began (the caller takes its
+    `adapters.snapshot` and the loop is given it), so a run that starts from a trained adapter is held near that
+    adapter rather than pulled back to the base. From a fresh adapter (lora_B = 0) the two are the same policy.
 
     `form` "exact" is KL(policy ‖ reference) at each position, summed over the whole vocabulary from both models'
     full distributions: Σ_v π(v) (log π(v) − log π_ref(v)). "k3" is Schulman's estimate of the same divergence from
@@ -539,12 +544,15 @@ class ReferenceKL:
     form: str = "exact"
     clip: float | None = None
     aggregation: str = "token"
+    against: str = "base"
     name: ClassVar[str] = "kl_ref"
     required_fields: ClassVar[tuple[str, ...]] = ()
 
     def __post_init__(self):
         if self.form not in REFERENCE_FORMS:
             raise ValueError(f"a reference KL's form is one of {REFERENCE_FORMS}, got {self.form!r}")
+        if self.against not in REFERENCE_POLICIES:
+            raise ValueError(f"a reference KL is against one of {REFERENCE_POLICIES}, got {self.against!r}")
         if self.aggregation not in AGGREGATIONS:
             raise ValueError(f"aggregation must be one of {AGGREGATIONS}")
         if self.clip is not None:

@@ -129,10 +129,12 @@ class RLTrainer:
     def __init__(self, recipe, backend=None, *, records_dir=None, init_adapter: str | Path | None = None,
                  kl_beta: float = 0.0, kl_form: str = "exact", kl_clip: float | None = None,
                  aggregation: str = "token", pg_form: str = "masked",
-                 pg_band: tuple[float, float] | None = None):
-        """`kl_beta` > 0 adds a KL penalty to the reference policy (the base, adapter off) at every loss token, at
-        that coefficient, in `kl_form` "exact" or "k3" (kilearn.signals.ReferenceKL). 0, the default, is the update
-        it always was. `aggregation` is the policy gradient's, the KL's and the warm start's: "token" (the
+                 pg_band: tuple[float, float] | None = None, kl_against: str = "base"):
+        """`kl_beta` > 0 adds a KL penalty to the reference policy at every loss token, at that coefficient, in
+        `kl_form` "exact" or "k3" (kilearn.signals.ReferenceKL). 0, the default, is the update it always was. The
+        reference is `kl_against`: "base" (the default), the base with the adapter off; or "start", the adapter
+        as this trainer began, `init_adapter` when one is given, frozen there for every round.
+        `aggregation` is the policy gradient's, the KL's and the warm start's: "token" (the
         default), or "sequence", each sequence's token mean averaged over sequences. `pg_form` is the policy
         gradient's (kilearn.signals.PolicyGradient): "masked" (the default) with `pg_band` as its ratio band
         (None: [0.5, 2]), or "ppo", the clipped surrogate, whose clip range `pg_band` must then give, e.g.
@@ -162,9 +164,21 @@ class RLTrainer:
         if (isinstance(kl_beta, bool) or not isinstance(kl_beta, (int, float)) or not math.isfinite(kl_beta)
                 or kl_beta < 0):
             raise ValueError("kl_beta must be a finite number >= 0")
-        self.kl = (ks.Weighted(ks.ReferenceKL(kl_form, clip=kl_clip, aggregation=aggregation), float(kl_beta))
-                   if kl_beta > 0 else None)
+        self.kl = (ks.Weighted(ks.ReferenceKL(kl_form, clip=kl_clip, aggregation=aggregation, against=kl_against),
+                               float(kl_beta)) if kl_beta > 0 else None)
         self.steps = 0
+        if self.kl is not None and kl_against == "start":
+            self.hold_reference_here()
+
+    def hold_reference_here(self) -> None:
+        """The adapter as it is now becomes the KL reference (against "start") for every later step. Taken at
+        construction, after `init_adapter` is in place; a caller that trains before round 0 (a warm start's `sft`)
+        takes it again, so round 0's adapter is the reference. Refused when the KL is not against the start."""
+        from kilearn import adapters as ka
+
+        if self.kl is None or self.kl.against != "start":
+            raise ValueError("this trainer's KL is not against the start: there is no start reference to hold")
+        self.session.run.reference_start = ka.snapshot(self.loaded.model)
 
     def step(self, rr: RoundRows, *, lr: float, drop_zero: bool = True) -> dict:
         # A row longer than seq_len is left out and counted, so one long episode cannot end the run.

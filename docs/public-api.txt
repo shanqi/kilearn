@@ -22,6 +22,7 @@ module kilearn.adapters
   Slot: class kilearn.adapters.Slot(object)(rank: 'int', alpha: 'float', seed: 'int') -> None
   adapted_modules: def kilearn.adapters.adapted_modules(model: 'nn.Module') -> 'dict[str, LoRALinear]'
   adapter_state: def kilearn.adapters.adapter_state(model: 'nn.Module') -> 'dict[str, torch.Tensor]'
+  at: def kilearn.adapters.at(model: 'nn.Module', frozen: 'dict[str, torch.Tensor]')
   attach: def kilearn.adapters.attach(model: 'nn.Module', adapter_dir: 'str | Path', *, base_manifest: 'Mapping') -> 'dict'
   disabled: def kilearn.adapters.disabled(model: 'nn.Module')
   export: def kilearn.adapters.export(model: 'nn.Module', slot: 'int', out_dir: 'str | Path', *, base_manifest: 'Mapping', precision: 'str', step: 'int' = 0, data_sha256: 'str | None' = None, parent: 'str | None' = None, codec: 'Mapping[str, str] | None' = None) -> 'dict'
@@ -29,6 +30,7 @@ module kilearn.adapters
   load_train_state: def kilearn.adapters.load_train_state(artifact_dir: 'str | Path', *, restore_rng: 'bool' = False) -> 'dict'
   save: def kilearn.adapters.save(model: 'nn.Module', out_dir: 'str | Path', *, base_manifest: 'Mapping', precision: 'str', step: 'int' = 0, data_sha256: 'str | None' = None, parent: 'str | None' = None, codec: 'Mapping[str, str] | None' = None, train_state: 'Mapping | None' = None) -> 'dict'
   save_bank: def kilearn.adapters.save_bank(model: 'nn.Module', out_dir: 'str | Path', *, base_manifest: 'Mapping', precision: 'str', step: 'int' = 0, data_sha256: 'str | None' = None, parent: 'str | None' = None, codec: 'Mapping[str, str] | None' = None, train_state: 'Mapping | None' = None) -> 'dict'
+  snapshot: def kilearn.adapters.snapshot(model: 'nn.Module') -> 'dict[str, torch.Tensor]'
   verify: def kilearn.adapters.verify(artifact_dir: 'str | Path') -> 'tuple[dict, dict[str, torch.Tensor]]'
 
 module kilearn.advantages
@@ -129,13 +131,13 @@ module kilearn.gguf.ternary
   placed_in_cells: def kilearn.gguf.ternary.placed_in_cells(level: 'torch.Tensor', offset: 'torch.Tensor', reference: 'torch.Tensor', per_weight: 'torch.Tensor') -> 'torch.Tensor'
 
 module kilearn.loop
-  Run: class kilearn.loop.Run(object)(params: 'kp.Whole', precision: 'str', packing: 'bool', next_step: 'int' = 0, quarantined: 'set' = <factory>, admission: 'Any' = None, contributions: 'list' = <factory>) -> None
+  Run: class kilearn.loop.Run(object)(params: 'kp.Whole', precision: 'str', packing: 'bool', next_step: 'int' = 0, quarantined: 'set' = <factory>, admission: 'Any' = None, contributions: 'list' = <factory>, reference_start: 'dict | None' = None) -> None
   StepMetrics: class kilearn.loop.StepMetrics(object)(step: 'int', loss: 'dict[str, float]', weight: 'dict[str, float]', grad_norm: 'float', quarantined: 'tuple[str, ...]' = (), masked: 'dict[str, float]' = <factory>) -> None
   clip_and_quarantine: def kilearn.loop.clip_and_quarantine(model: 'nn.Module', run: 'Run', *, max_grad_norm: 'float | None' = None) -> 'tuple[float, tuple[str, ...]]'
   scores: def kilearn.loop.scores(model: 'nn.Module', batch: 'Batch', *, teacher_at: 'Sequence[float]', params: 'kp.Whole' = Full(), precision: 'str' = 'fp32') -> 'tuple[torch.Tensor, dict[float, ks.Sparse]]'
   start: def kilearn.loop.start(model: 'nn.Module', params: 'kp.Whole', precision: 'str', optimizer: 'torch.optim.Optimizer', *, start_step: 'int' = 0, quarantined: 'Iterable[str]' = (), admit: 'Callable[[nn.Module, str], Any] | None' = None, packing: 'bool | None' = None) -> 'Run'
   step: def kilearn.loop.step(model: 'nn.Module', run: 'Run', micro_batches: 'Sequence[Batch]', signals: 'Sequence[Signal]', optimizer: 'torch.optim.Optimizer', *, max_grad_norm: 'float | None' = None, totals: 'dict | None' = None) -> 'StepMetrics'
-  step_loss: def kilearn.loop.step_loss(model: 'nn.Module', micro_batches: 'Sequence[Batch]', signals: 'Sequence[Signal]', params: 'kp.Whole' = Full(), precision: 'str' = 'fp32', packing: 'bool' = False, *, totals: 'dict | None' = None) -> 'dict'
+  step_loss: def kilearn.loop.step_loss(model: 'nn.Module', micro_batches: 'Sequence[Batch]', signals: 'Sequence[Signal]', params: 'kp.Whole' = Full(), precision: 'str' = 'fp32', packing: 'bool' = False, *, totals: 'dict | None' = None, start: 'dict | None' = None) -> 'dict'
   token_logprobs: def kilearn.loop.token_logprobs(model: 'nn.Module', batch: 'Batch', *, params: 'kp.Whole' = Full(), precision: 'str' = 'fp32', temperature: 'float' = 1.0) -> 'torch.Tensor'
   train: def kilearn.loop.train(model: 'nn.Module', params: 'kp.Whole', data: 'Iterator[Batch]', signals: 'Sequence[Signal]', precision: 'str', *, optimizer: 'torch.optim.Optimizer', steps: 'int', micro_batches: 'int' = 1, max_grad_norm: 'float | None' = None, start_step: 'int' = 0, quarantined: 'Iterable[str]' = ()) -> 'list[StepMetrics]'
 
@@ -281,7 +283,7 @@ module kilearn.signals
     .loss(self, token_logprobs: 'torch.Tensor', batch: 'Batch') -> 'torch.Tensor'
     .weight(self, batch: 'Batch') -> 'torch.Tensor'
   Reference: class kilearn.signals.Reference(tuple)(policy: ForwardRef('torch.Tensor'), reference: ForwardRef('torch.Tensor'), exact: ForwardRef('torch.Tensor | None'))
-  ReferenceKL: class kilearn.signals.ReferenceKL(object)(form: 'str' = 'exact', clip: 'float | None' = None, aggregation: 'str' = 'token') -> None
+  ReferenceKL: class kilearn.signals.ReferenceKL(object)(form: 'str' = 'exact', clip: 'float | None' = None, aggregation: 'str' = 'token', against: 'str' = 'base') -> None
     .excluded(self, token_logprobs: 'torch.Tensor', batch: 'Batch') -> 'torch.Tensor'
     .loss(self, scores: 'Reference', batch: 'Batch') -> 'torch.Tensor'
     .reference: property
@@ -292,6 +294,7 @@ module kilearn.signals
     .weight(self, batch: 'Batch') -> 'torch.Tensor'
   Sparse: class kilearn.signals.Sparse(tuple)(logprobs: ForwardRef('torch.Tensor'), tail: ForwardRef('torch.Tensor'))
   Weighted: class kilearn.signals.Weighted(object)(signal: 'Signal', coefficient: 'float') -> None
+    .against: property
     .aggregation: property
     .excluded(self, token_logprobs: 'torch.Tensor', batch: 'Batch') -> 'torch.Tensor'
     .loss(self, scores, batch: 'Batch') -> 'torch.Tensor'
@@ -901,8 +904,9 @@ module kilearn_run.stages
 
 module kilearn_run.stages.rollout
   ADV: str = 'advantages'
-  RLTrainer: class kilearn_run.stages.rollout.RLTrainer(object)(recipe, backend=None, *, records_dir=None, init_adapter: 'str | Path | None' = None, kl_beta: 'float' = 0.0, kl_form: 'str' = 'exact', kl_clip: 'float | None' = None, aggregation: 'str' = 'token', pg_form: 'str' = 'masked', pg_band: 'tuple[float, float] | None' = None)
+  RLTrainer: class kilearn_run.stages.rollout.RLTrainer(object)(recipe, backend=None, *, records_dir=None, init_adapter: 'str | Path | None' = None, kl_beta: 'float' = 0.0, kl_form: 'str' = 'exact', kl_clip: 'float | None' = None, aggregation: 'str' = 'token', pg_form: 'str' = 'masked', pg_band: 'tuple[float, float] | None' = None, kl_against: 'str' = 'base')
     .gap(self, rr: 'RoundRows', *, rows: 'int' = 64) -> 'dict'
+    .hold_reference_here(self) -> 'None'
     .save(self, out_dir: 'str | Path', *, codec: 'Mapping | None' = None) -> 'dict'
     .sft(self, rr: 'RoundRows', *, lr: 'float', epochs: 'int', rows_per_step: 'int' = 16, seed: 'int' = 0) -> 'dict'
     .step(self, rr: 'RoundRows', *, lr: 'float', drop_zero: 'bool' = True) -> 'dict'

@@ -2135,6 +2135,23 @@ MUTATIONS = [
     ("pg ppo: the form is ignored and the masked loss trains", "kilearn/signals.py",
      '        if self.form == "ppo":\n            return self._ppo_loss(',
      '        if False:\n            return self._ppo_loss('),
+    ("kl start: the reference is the base whatever the signal is against", "kilearn/loop.py",
+     "    reference = adapters.disabled(model) if start is None else adapters.at(model, start)",
+     "    reference = adapters.disabled(model)"),
+    ("kl start: a signal against the start without one falls back to the base", "kilearn/loop.py",
+     '    if "start" in against and start is None:', "    if False:"),
+    ("kl start: the step never passes the run's start", "kilearn/loop.py",
+     "                    start=run.reference_start)", "                    start=None)"),
+    ("kl start: at() leaves the snapshot in the adapter", "kilearn/adapters.py",
+     "            for n, t in saved.items():\n                live[n].copy_(t)",
+     "            for n, t in saved.items():\n                pass"),
+    ("kl start: a snapshot shares the adapter's storage", "kilearn/adapters.py",
+     "    return {n: t.detach().clone() for n, t in tensors.items()}",
+     "    return {n: t.detach() for n, t in tensors.items()}"),
+    ("kl start: at() takes a snapshot of another shape", "kilearn/adapters.py",
+     "        if t.shape != live[n].shape or t.dtype != live[n].dtype:", "        if False:"),
+    ("kl start: an unknown reference is accepted", "kilearn/signals.py",
+     "        if self.against not in REFERENCE_POLICIES:", "        if False:"),
 ]
 
 

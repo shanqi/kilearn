@@ -26,8 +26,8 @@ from kilearn import params as kp
 from kilearn import w2
 
 __all__ = ["Bank", "BankLinear", "LoRA", "LoRALinear", "Override", "PEFT_PREFIX", "Slot", "adapted_modules",
-           "adapter_state", "attach", "disabled", "export", "load_bank", "load_train_state", "save", "save_bank",
-           "verify"]
+           "adapter_state", "at", "attach", "disabled", "export", "load_bank", "load_train_state", "save", "save_bank",
+           "snapshot", "verify"]
 
 
 WEIGHTS_FILE = "adapter_model.safetensors"
@@ -616,6 +616,49 @@ def disabled(model: nn.Module):
                 del m.adapter_off  # back to the class default, as it was
             else:
                 m.adapter_off = was
+
+
+def _lora_tensors(model: nn.Module) -> dict[str, torch.Tensor]:
+    return {f"{n}.{part}.weight": getattr(m, part).weight for n, m in adapted_modules(model).items()
+            for part in ("lora_A", "lora_B")}
+
+
+def snapshot(model: nn.Module) -> dict[str, torch.Tensor]:
+    """A frozen copy of every LoRA adapter's tensors (lora_A and lora_B), keyed as the parameters are named: the policy
+    as it is now. A KL reference that stays where a run started reads it through `at`. An adapter bank is refused: its
+    slots are separate policies, each with its own start."""
+    if any(isinstance(m, BankLinear) for m in model.modules()):
+        raise ValueError("an adapter bank has no single start to snapshot: export the slot and attach it")
+    tensors = _lora_tensors(model)
+    if not tensors:
+        raise ValueError("the model has no LoRA adapter to snapshot")
+    return {n: t.detach().clone() for n, t in tensors.items()}
+
+
+@contextlib.contextmanager
+def at(model: nn.Module, frozen: dict[str, torch.Tensor]):
+    """The model with its LoRA tensors set to `frozen` (a `snapshot`) for the forward passes in the block, and set
+    back to the bit on the way out, an exception included. The same modules, precision and forward as the policy's,
+    so a snapshot of the policy as it is gives the policy exactly. The tensors are written in place, without gradient:
+    run only gradient-free passes inside."""
+    live = _lora_tensors(model)
+    if set(frozen) != set(live):
+        missing, extra = sorted(set(live) - set(frozen)), sorted(set(frozen) - set(live))
+        raise ValueError(f"the snapshot does not match the model's adapter: missing {missing[:3]}, extra {extra[:3]}")
+    for n, t in frozen.items():
+        if t.shape != live[n].shape or t.dtype != live[n].dtype:
+            raise ValueError(f"{n}: snapshot {tuple(t.shape)} {t.dtype} against the adapter's "
+                             f"{tuple(live[n].shape)} {live[n].dtype}")
+    saved = {n: t.detach().clone() for n, t in live.items()}
+    with torch.no_grad():
+        for n, t in frozen.items():
+            live[n].copy_(t)
+    try:
+        yield model
+    finally:
+        with torch.no_grad():
+            for n, t in saved.items():
+                live[n].copy_(t)
 
 
 def bank_modules(model: nn.Module) -> dict[str, BankLinear]:

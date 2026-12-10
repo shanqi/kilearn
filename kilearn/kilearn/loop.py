@@ -155,13 +155,16 @@ def token_logprobs(model: nn.Module, batch: Batch, *, params: kp.Whole = kp.Full
         return _token_logprobs(model, batch, temperature=temperature)
 
 
-def _reference_scores(model: nn.Module, batch: Batch, *, params: kp.Whole, precision: str, full: bool):
-    """The reference policy on one micro-batch, without gradient: the base model with every adapter off, under the
-    policy's own routing, precision and packing. The log-probability of each label [B, T], and with `full` the
-    reference's whole log-softmax at the loss positions [N, V] (N = loss positions), float32."""
+def _reference_scores(model: nn.Module, batch: Batch, *, params: kp.Whole, precision: str, full: bool,
+                      start: dict | None = None):
+    """The reference policy on one micro-batch, without gradient: the base model with every adapter off, or with
+    `start` (an `adapters.snapshot`) the adapter as the run began, under the policy's own routing, precision and
+    packing. The log-probability of each label [B, T], and with `full` the reference's whole log-softmax at the loss
+    positions [N, V] (N = loss positions), float32."""
     from kilearn import adapters  # adapters imports params and model, never the loop; kept local all the same
 
-    with torch.no_grad(), adapters.disabled(model), params.bind(model, batch), kp.compute(
+    reference = adapters.disabled(model) if start is None else adapters.at(model, start)
+    with torch.no_grad(), reference, params.bind(model, batch), kp.compute(
             precision, model, onboard.fp32_modules(model, precision), onboard.lowered(model, precision)):
         logprobs = torch.log_softmax(_logits(model, batch).float(), dim=-1)
         selected = -F.nll_loss(logprobs.reshape(-1, logprobs.shape[-1]), batch.labels.reshape(-1),
@@ -213,7 +216,7 @@ def _normaliser(signal: Signal, weights: Sequence[dict], groups: Sequence[torch.
 
 def step_loss(model: nn.Module, micro_batches: Sequence[Batch], signals: Sequence[Signal],
               params: kp.Whole = kp.Full(), precision: str = "fp32", packing: bool = False, *,
-              totals: dict | None = None) -> dict:
+              totals: dict | None = None, start: dict | None = None) -> dict:
     """Run forward and backward over one optimizer step. The one visible place loss is aggregated.
 
     Each signal is normalised by its own total weight over the whole step, counted before the first forward pass,
@@ -225,10 +228,17 @@ def step_loss(model: nn.Module, micro_batches: Sequence[Batch], signals: Sequenc
     `totals` is that case: the caller's step is larger than these micro-batches (they are one rank's of a mesh), and
     it gives each signal's denominator in each group for this call — the whole step's total divided by the number of
     equal parts whose gradients are averaged. A signal's own weight here must have a positive denominator there.
+
+    `start` is where the run began (`adapters.snapshot`, carried as `Run.reference_start`): a reference KL against
+    "start" is scored with the adapter set to it. Such a signal without it is refused before any forward pass.
     """
     if not micro_batches:
         raise ValueError("a step needs at least one micro-batch")
     names = [s.name for s in signals]
+    against = {getattr(s, "against", None) for s in signals if getattr(s, "reference", None) is not None}
+    if "start" in against and start is None:
+        raise ValueError("a reference KL against the start needs the run's start (adapters.snapshot, as "
+                         "Run.reference_start); without it the step would score some other reference")
     if len(set(names)) != len(names):  # weights, totals and sums are keyed by name: a second "ce" replaces the first
         raise ValueError(f"signal names must be unique within a step, got {names}: each signal is normalised by its "
                          "own weight, and two under one name would share one")
@@ -301,7 +311,8 @@ def step_loss(model: nn.Module, micro_batches: Sequence[Batch], signals: Sequenc
         ref = None
         if forms:
             reference, reference_full = _reference_scores(model, batch, params=params, precision=precision,
-                                                          full="exact" in forms)
+                                                          full="exact" in forms,
+                                                          start=start if "start" in against else None)
             tlp, sparse, ref = _scores_with_reference(model, batch, teacher_at=teacher_at, params=params,
                                                       precision=precision, reference=reference,
                                                       reference_full=reference_full)
@@ -406,6 +417,9 @@ class Run:
     quarantined: set = field(default_factory=set)
     admission: Any = None  # what admitted the run: start()'s `admit` returned it; by default, the support record
     contributions: list = field(default_factory=list)  # what installed packages contributed (kilearn.contributions)
+    # adapters.snapshot of the adapter as the run began, for a reference KL against "start". A resumed run is given
+    # the original start again (a snapshot of the adapter it began from), not the adapter it resumes.
+    reference_start: dict | None = None
 
 
 def start(model: nn.Module, params: kp.Whole, precision: str, optimizer: torch.optim.Optimizer, *,
@@ -480,7 +494,8 @@ def step(model: nn.Module, run: Run, micro_batches: Sequence[Batch], signals: Se
     `totals`: see `step_loss`; a mesh's step gives them when its ranks' weights differ."""
     check_max_grad_norm(max_grad_norm)
     optimizer.zero_grad(set_to_none=True)
-    out = step_loss(model, micro_batches, signals, run.params, run.precision, run.packing, totals=totals)
+    out = step_loss(model, micro_batches, signals, run.params, run.precision, run.packing, totals=totals,
+                    start=run.reference_start)
     norm, new = clip_and_quarantine(model, run, max_grad_norm=max_grad_norm)
     optimizer.step()  # a parameter with no gradient — an absent or quarantined partition — is left untouched
     metrics = StepMetrics(step=run.next_step, loss=out["loss"], weight=out["weight"], grad_norm=norm, quarantined=new,

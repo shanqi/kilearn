@@ -200,6 +200,53 @@ def test_a_reference_kl_starts_at_zero_and_grows_as_the_adapter_moves(tmp_path, 
     assert last["kl"] > 0
 
 
+def test_a_kl_against_the_start_adapter_holds_the_run_there_not_at_the_base(tmp_path, word_tokenizer, tiny_base,
+                                                                           tiny_records):
+    """A run that continues a trained adapter: against "start" the KL is zero in round 0 and grows only as this run
+    moves; against the base (the negative control) the same start is already far from its reference."""
+    recipe = pg_recipe(tmp_path, word_tokenizer, tiny_base)
+    first = rl.RLTrainer(recipe, backend_for("torch:cpu"), records_dir=tiny_records)
+    for _ in range(3):
+        first.step(rl.RoundRows(rows_for(first), {}), lr=5e-3)
+    first.save(tmp_path / "start")
+
+    base = rl.RLTrainer(recipe, backend_for("torch:cpu"), records_dir=tiny_records, init_adapter=tmp_path / "start",
+                        kl_beta=0.04)
+    assert base.session.run.reference_start is None
+    assert base.step(rl.RoundRows(rows_for(base), {}), lr=5e-3)["kl"] > 1e-6
+
+    trainer = rl.RLTrainer(recipe, backend_for("torch:cpu"), records_dir=tiny_records,
+                           init_adapter=tmp_path / "start", kl_beta=0.04, kl_against="start")
+    want = lora_state(trainer)
+    assert all(torch.equal(trainer.session.run.reference_start[n], w) for n, w in want.items())
+    rows = rows_for(trainer)
+    assert trainer.step(rl.RoundRows(rows, {}), lr=5e-3)["kl"] == 0.0
+    for r in rows:
+        r.sampler_logprobs = own_logprobs(trainer, r.ids, r.sampled)
+    assert trainer.step(rl.RoundRows(rows, {}), lr=5e-3)["kl"] > 0
+    assert all(torch.equal(trainer.session.run.reference_start[n], w) for n, w in want.items())  # frozen there
+
+
+def test_after_a_warm_start_the_reference_is_held_at_round_zero(tmp_path, word_tokenizer, tiny_base, tiny_records):
+    recipe = pg_recipe(tmp_path, word_tokenizer, tiny_base)
+    trainer = rl.RLTrainer(recipe, backend_for("torch:cpu"), records_dir=tiny_records, kl_beta=0.04,
+                           kl_against="start")
+    rows = rows_for(trainer, n=8, adv=0.0)
+    trainer.sft(rl.RoundRows(rows, {}), lr=5e-3, epochs=2, rows_per_step=4)
+    for r in rows:
+        r.sampler_logprobs = own_logprobs(trainer, r.ids, r.sampled)
+    assert trainer.step(rl.RoundRows(rows_for(trainer), {}), lr=0.0)["kl"] > 0  # still the pre-warm adapter
+    trainer.hold_reference_here()
+    want = lora_state(trainer)
+    assert all(torch.equal(trainer.session.run.reference_start[n], w) for n, w in want.items())
+    assert trainer.step(rl.RoundRows(rows_for(trainer), {}), lr=5e-3)["kl"] == 0.0
+    base = rl.RLTrainer(recipe, backend_for("torch:cpu"), records_dir=tiny_records, kl_beta=0.04)
+    none = rl.RLTrainer(recipe, backend_for("torch:cpu"), records_dir=tiny_records)
+    for other in (base, none):
+        with pytest.raises(ValueError, match="not against the start"):
+            other.hold_reference_here()
+
+
 def test_without_a_kl_beta_the_step_reports_no_kl_and_a_bad_beta_is_refused(tmp_path, word_tokenizer, tiny_base,
                                                                            tiny_records):
     recipe = pg_recipe(tmp_path, word_tokenizer, tiny_base)
