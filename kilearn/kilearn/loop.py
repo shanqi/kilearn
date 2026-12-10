@@ -188,7 +188,11 @@ def _scores_with_reference(model: nn.Module, batch: Batch, *, teacher_at: Sequen
         exact = None
         if reference_full is not None:
             policy = logprobs[batch.loss_mask]
-            per_position = (policy.exp() * (policy - reference_full.to(policy.device))).sum(-1)
+            # The log-ratio is detached: the value is the same, and so is the gradient, Σ_v ∇π(v)·(log π(v) − log
+            # π_ref(v)), since the term dropped, Σ_v π(v)·∇log π(v), is ∇Σ_v π(v) = 0. Through log_softmax that term
+            # is a rounding remainder, not zero, and AdamW scales any remainder to about the learning rate: a step at
+            # policy = reference (an adapter's start) would move every weight. Detached, it is exactly zero there.
+            per_position = (policy.exp() * (policy - reference_full.to(policy.device)).detach()).sum(-1)
             exact = selected.new_zeros(batch.labels.shape).masked_scatter(batch.loss_mask, per_position)
         return selected, sparse, ks.Reference(selected, reference.to(selected.device), exact)
 

@@ -120,8 +120,11 @@ def test_null_form_a_fresh_adapter_is_the_reference_and_the_kl_is_zero_with_no_g
     ka.LoRA(TARGETS, rank=4, alpha=8.0).apply(model)  # lora_B = 0: the policy is the base
     out = loop.step_loss(model, [_batch(model)], [ks.ReferenceKL(form)])
     assert out["loss"]["kl_ref"] == pytest.approx(0.0, abs=1e-7)
-    for g in _grads(model).values():
-        assert float(g.abs().max()) < 1e-6
+    # Exactly zero, not merely small: AdamW divides a gradient by its own running size, so any remainder here becomes
+    # a step of about the learning rate on every weight (the exact form left one through log_softmax until the
+    # log-ratio was detached in loop._scores_with_reference).
+    for name, g in _grads(model).items():
+        assert int(torch.count_nonzero(g)) == 0, name
 
 
 def test_negative_control_a_moved_adapter_gives_a_positive_kl_and_a_gradient(model):
