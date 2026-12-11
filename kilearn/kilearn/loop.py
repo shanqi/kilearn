@@ -18,6 +18,7 @@ from torch.utils.checkpoint import checkpoint as _checkpoint
 from kilearn import contributions
 from kilearn import onboard
 from kilearn import params as kp
+from kilearn import routing as kr
 from kilearn import signals as ks
 from kilearn.signals import Batch, Signal, check_batch, check_fields, check_finite
 
@@ -35,6 +36,9 @@ class StepMetrics:
     masked: dict[str, float] = field(default_factory=dict)  # per signal, the weight the signal itself excluded
     # per policy-gradient signal, how far the trainer sat from the sampler as the step began (signals.mismatch_summary)
     mismatch: dict[str, dict] = field(default_factory=dict)
+    # when the step replayed a sampler's routing (kilearn.routing): its positions, and where the trainer would have
+    # chosen other experts (routing.summary)
+    routing: dict = field(default_factory=dict)
 
 
 class MismatchRefused(ValueError):
@@ -463,6 +467,7 @@ def step_loss(model: nn.Module, micro_batches: Sequence[Batch], signals: Sequenc
             if getattr(s, "temperature", None) is not None:
                 ks.check_teacher(batch, s.temperature)
         check_finite(batch)
+        kr.check(model, batch)  # a recording this model cannot replay is refused before any forward pass
         if "segment_ids" in batch.fields and not packing:
             raise ValueError("this batch packs several sequences per row, and this run does not allow it: its support "
                              "record does not certify segment isolation (G7), or start() was given packing=False — one "
@@ -519,71 +524,75 @@ def step_loss(model: nn.Module, micro_batches: Sequence[Batch], signals: Sequenc
     measured = {s.name: torch.zeros(6, dtype=torch.float64) for s in signals
                 if callable(getattr(s, "mismatch", None)) and totals[s.name].any()}
     teacher_at = sorted({s.temperature for s in signals if getattr(s, "temperature", None) is not None})
+    replayed: dict = {}
     # A signal that declares `reference` (ReferenceKL) is given the policy's and the reference's scores. The reference
     # is scored only when one is present and has weight this step, so a step without one is the step it always was.
     forms = {s.reference for s in signals if getattr(s, "reference", None) is not None and totals[s.name].any()}
     for batch, w, g in zip(micro_batches, weights, groups):
-        ref = None
-        scored = None
-        if head_chunk is not None:
-            # The positions some signal weighs: the loss is Σ per-token loss × weight, so nothing else enters it.
-            scored = torch.zeros(batch.labels.shape, dtype=torch.bool, device=batch.labels.device)
-            for value in w.values():
-                scored |= value.detach().to(scored.device) > 0
-        if forms and scored is not None:
-            reference, reference_rows = _reference_chunked(model, batch, scored, params=params, precision=precision,
-                                                           full="exact" in forms,
-                                                           start=start if "start" in against else None,
-                                                           head_chunk=head_chunk)
-            tlp, sparse, exact = _chunked_scores(model, batch, scored, teacher_at=teacher_at, params=params,
-                                                 precision=precision, head_chunk=head_chunk,
-                                                 reference_rows=reference_rows)
-            ref = ks.Reference(tlp, reference.to(tlp.device), exact)
-            del reference_rows
-        elif scored is not None:
-            tlp, sparse, _ = _chunked_scores(model, batch, scored, teacher_at=teacher_at, params=params,
-                                             precision=precision, head_chunk=head_chunk)
-        elif forms:
-            reference, reference_full = _reference_scores(model, batch, params=params, precision=precision,
-                                                          full="exact" in forms,
-                                                          start=start if "start" in against else None)
-            tlp, sparse, ref = _scores_with_reference(model, batch, teacher_at=teacher_at, params=params,
-                                                      precision=precision, reference=reference,
-                                                      reference_full=reference_full)
-            del reference_full
-        else:
-            tlp, sparse = (scores(model, batch, teacher_at=teacher_at, params=params, precision=precision)
-                           if teacher_at else (token_logprobs(model, batch, params=params, precision=precision), {}))
-        # The precision context owns the forward; loss reduction and backward must not inherit caller autocast.
-        with torch.autocast(tlp.device.type, enabled=False):
-            loss = tlp.new_zeros(())
-            for s in signals:
-                if not totals[s.name].any():  # nothing to learn from this signal this step: contributes exactly zero
-                    continue
-                # A signal that declares a temperature is given the student's log-probabilities of the teacher's
-                # IDs at it; one that declares a reference, the policy's and the reference's scores; every other
-                # signal, the label's.
-                per_token = s.loss(ref if getattr(s, "reference", None) is not None
-                                   else sparse.get(getattr(s, "temperature", None), tlp), batch)
-                if per_token.shape != batch.labels.shape:  # a [B, 1] loss would broadcast over every weighted token
-                    raise ValueError(f"signal {s.name!r} loss must be per token, [B, T] like the labels "
-                                     f"{list(batch.labels.shape)}, got {list(per_token.shape)}")
-                if scored is not None:
-                    # An unscored position holds 0 for its scores, and a signal may make anything of that (exp of a
-                    # large ratio): its loss is 0 there, as its weight is, so no inf × 0 reaches the step's sums.
-                    per_token = torch.where(scored.to(per_token.device), per_token, 0.0)
-                excluded = s.excluded(tlp, batch)
-                if excluded.shape != batch.labels.shape or excluded.dtype != torch.bool:
-                    raise ValueError(f"signal {s.name!r} excluded() must be a bool [B, T] tensor like the labels")
-                masked[s.name] += float((w[s.name].detach().cpu().double() * excluded.cpu()).sum())
-                if s.name in measured:
-                    measured[s.name] += s.mismatch(tlp, batch, w[s.name])
-                weighted = per_token * w[s.name]
-                denominator = totals[s.name][g].to(device=weighted.device, dtype=weighted.dtype)
-                sums[s.name].index_add_(0, g.flatten(), weighted.detach().cpu().flatten().double())
-                loss = loss + (weighted / torch.where(denominator > 0, denominator, 1.0).to(weighted.dtype)).sum()
-            if loss.requires_grad:
-                loss.backward()
+        # A sampler's routing, when the batch records one, is replayed over the forward and the backward alike.
+        with kr.replay(model, batch.fields.get(kr.ROUTED), replayed):
+            ref = None
+            scored = None
+            if head_chunk is not None:
+                # The positions some signal weighs: the loss is Σ per-token loss × weight, so nothing else enters it.
+                scored = torch.zeros(batch.labels.shape, dtype=torch.bool, device=batch.labels.device)
+                for value in w.values():
+                    scored |= value.detach().to(scored.device) > 0
+            if forms and scored is not None:
+                reference, reference_rows = _reference_chunked(model, batch, scored, params=params, precision=precision,
+                                                               full="exact" in forms,
+                                                               start=start if "start" in against else None,
+                                                               head_chunk=head_chunk)
+                tlp, sparse, exact = _chunked_scores(model, batch, scored, teacher_at=teacher_at, params=params,
+                                                     precision=precision, head_chunk=head_chunk,
+                                                     reference_rows=reference_rows)
+                ref = ks.Reference(tlp, reference.to(tlp.device), exact)
+                del reference_rows
+            elif scored is not None:
+                tlp, sparse, _ = _chunked_scores(model, batch, scored, teacher_at=teacher_at, params=params,
+                                                 precision=precision, head_chunk=head_chunk)
+            elif forms:
+                reference, reference_full = _reference_scores(model, batch, params=params, precision=precision,
+                                                              full="exact" in forms,
+                                                              start=start if "start" in against else None)
+                tlp, sparse, ref = _scores_with_reference(model, batch, teacher_at=teacher_at, params=params,
+                                                          precision=precision, reference=reference,
+                                                          reference_full=reference_full)
+                del reference_full
+            else:
+                tlp, sparse = (scores(model, batch, teacher_at=teacher_at, params=params, precision=precision)
+                               if teacher_at
+                               else (token_logprobs(model, batch, params=params, precision=precision), {}))
+            # The precision context owns the forward; loss reduction and backward must not inherit caller autocast.
+            with torch.autocast(tlp.device.type, enabled=False):
+                loss = tlp.new_zeros(())
+                for s in signals:
+                    if not totals[s.name].any():  # nothing to learn from this signal this step: it contributes 0
+                        continue
+                    # A signal that declares a temperature is given the student's log-probabilities of the teacher's
+                    # IDs at it; one that declares a reference, the policy's and the reference's scores; every other
+                    # signal, the label's.
+                    per_token = s.loss(ref if getattr(s, "reference", None) is not None
+                                       else sparse.get(getattr(s, "temperature", None), tlp), batch)
+                    if per_token.shape != batch.labels.shape:  # a [B, 1] loss would broadcast over every weighted token
+                        raise ValueError(f"signal {s.name!r} loss must be per token, [B, T] like the labels "
+                                         f"{list(batch.labels.shape)}, got {list(per_token.shape)}")
+                    if scored is not None:
+                        # An unscored position holds 0 for its scores, and a signal may make anything of that (exp of a
+                        # large ratio): its loss is 0 there, as its weight is, so no inf × 0 reaches the step's sums.
+                        per_token = torch.where(scored.to(per_token.device), per_token, 0.0)
+                    excluded = s.excluded(tlp, batch)
+                    if excluded.shape != batch.labels.shape or excluded.dtype != torch.bool:
+                        raise ValueError(f"signal {s.name!r} excluded() must be a bool [B, T] tensor like the labels")
+                    masked[s.name] += float((w[s.name].detach().cpu().double() * excluded.cpu()).sum())
+                    if s.name in measured:
+                        measured[s.name] += s.mismatch(tlp, batch, w[s.name])
+                    weighted = per_token * w[s.name]
+                    denominator = totals[s.name][g].to(device=weighted.device, dtype=weighted.dtype)
+                    sums[s.name].index_add_(0, g.flatten(), weighted.detach().cpu().flatten().double())
+                    loss = loss + (weighted / torch.where(denominator > 0, denominator, 1.0).to(weighted.dtype)).sum()
+                if loss.requires_grad:
+                    loss.backward()
     # A routed slot can have a zero gradient from a masked loss while a neighbor trains. AdamW would still apply
     # its decay and stored momentum; only grad=None leaves both its parameters and optimizer state untouched.
     active_groups = {g for total in totals.values() for g in (total > 0).nonzero().flatten().tolist()}
@@ -602,6 +611,8 @@ def step_loss(model: nn.Module, micro_batches: Sequence[Batch], signals: Sequenc
         caps = {s.name: getattr(s, "cap", None) for s in signals}
         out["mismatch"] = {name: ks.mismatch_summary(m, truncation=caps[name] is not None)
                            for name, m in measured.items()}
+    if any(kr.ROUTED in b.fields for b in micro_batches):  # a step without a recording returns what it always did
+        out["routing"] = kr.summary(replayed)
     return out
 
 
@@ -769,7 +780,7 @@ def step(model: nn.Module, run: Run, micro_batches: Sequence[Batch], signals: Se
     norm, new = clip_and_quarantine(model, run, max_grad_norm=max_grad_norm)
     optimizer.step()  # a parameter with no gradient — an absent or quarantined partition — is left untouched
     metrics = StepMetrics(step=run.next_step, loss=out["loss"], weight=out["weight"], grad_norm=norm, quarantined=new,
-                          masked=out["masked"], mismatch=mismatch)
+                          masked=out["masked"], mismatch=mismatch, routing=out.get("routing", {}))
     run.next_step += 1
     return metrics
 

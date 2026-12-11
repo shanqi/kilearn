@@ -133,7 +133,7 @@ module kilearn.gguf.ternary
 module kilearn.loop
   MismatchRefused: class kilearn.loop.MismatchRefused(ValueError)(step: 'int', failures: 'Sequence[str]', mismatch: 'dict')
   Run: class kilearn.loop.Run(object)(params: 'kp.Whole', precision: 'str', packing: 'bool', next_step: 'int' = 0, quarantined: 'set' = <factory>, admission: 'Any' = None, contributions: 'list' = <factory>, reference_start: 'dict | None' = None, head_chunk: 'int | None' = None) -> None
-  StepMetrics: class kilearn.loop.StepMetrics(object)(step: 'int', loss: 'dict[str, float]', weight: 'dict[str, float]', grad_norm: 'float', quarantined: 'tuple[str, ...]' = (), masked: 'dict[str, float]' = <factory>, mismatch: 'dict[str, dict]' = <factory>) -> None
+  StepMetrics: class kilearn.loop.StepMetrics(object)(step: 'int', loss: 'dict[str, float]', weight: 'dict[str, float]', grad_norm: 'float', quarantined: 'tuple[str, ...]' = (), masked: 'dict[str, float]' = <factory>, mismatch: 'dict[str, dict]' = <factory>, routing: 'dict' = <factory>) -> None
   check_gate: def kilearn.loop.check_gate(gate, signals: 'Sequence[Signal]') -> 'None'
   check_head_chunk: def kilearn.loop.check_head_chunk(head_chunk) -> 'None'
   clip_and_quarantine: def kilearn.loop.clip_and_quarantine(model: 'nn.Module', run: 'Run', *, max_grad_norm: 'float | None' = None) -> 'tuple[float, tuple[str, ...]]'
@@ -269,6 +269,15 @@ module kilearn.rollout
   sample: def kilearn.rollout.sample(model: 'nn.Module', prompts: 'torch.Tensor', max_new_tokens: 'int', *, seed: 'int', temperature: 'float' = 1.0, precision: 'str' = 'fp32', eos_token_id: 'int | None' = None) -> 'Batch'
   student_logprobs: def kilearn.rollout.student_logprobs(batch: 'Batch') -> 'torch.Tensor'
   with_fields: def kilearn.rollout.with_fields(batch: 'Batch', **fields: 'torch.Tensor') -> 'Batch'
+
+module kilearn.routing
+  ROUTED: str = 'routed_experts'
+  ROUTERS: dict
+  capture: def kilearn.routing.capture(model: 'nn.Module', out: 'list', *, rows: 'int') -> 'Iterator[None]'
+  check: def kilearn.routing.check(model: 'nn.Module', batch) -> 'None'
+  replay: def kilearn.routing.replay(model: 'nn.Module', routed: 'torch.Tensor | None', report: 'dict | None' = None) -> 'Iterator[None]'
+  routers: def kilearn.routing.routers(model: 'nn.Module') -> 'list[nn.Module]'
+  summary: def kilearn.routing.summary(report: 'dict') -> 'dict'
 
 module kilearn.signals
   Batch: class kilearn.signals.Batch(object)(input_ids: 'torch.Tensor', labels: 'torch.Tensor', loss_mask: 'torch.Tensor', fields: 'Mapping[str, torch.Tensor]' = <factory>, teacher: 'Teacher | None' = None) -> None
@@ -924,7 +933,7 @@ module kilearn_run.stages.rollout
     .sft(self, rr: 'RoundRows', *, lr: 'float', epochs: 'int', rows_per_step: 'int' = 16, seed: 'int' = 0) -> 'dict'
     .step(self, rr: 'RoundRows', *, lr: 'float', drop_zero: 'bool' = True) -> 'dict'
   RoundRows: class kilearn_run.stages.rollout.RoundRows(object)(rows: 'list[Row]', counts: 'dict' = <factory>) -> None
-  Row: class kilearn_run.stages.rollout.Row(object)(ids: 'list[int]', sampled: 'list[bool]', sampler_logprobs: 'list[float]', group: 'str', reward: 'float', episode: 'int', advantage: 'float' = 0.0) -> None
+  Row: class kilearn_run.stages.rollout.Row(object)(ids: 'list[int]', sampled: 'list[bool]', sampler_logprobs: 'list[float]', group: 'str', reward: 'float', episode: 'int', advantage: 'float' = 0.0, routing: 'Any' = None) -> None
   SLP: str = 'sampler_logprobs'
   collate: def kilearn_run.stages.rollout.collate(rows: 'Sequence[Row]', *, seq_len: 'int | None' = None) -> 'Batch'
   load_init_adapter: def kilearn_run.stages.rollout.load_init_adapter(model, adapter_dir: 'str | Path', base_manifest: 'Mapping', params) -> 'dict'

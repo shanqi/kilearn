@@ -249,7 +249,10 @@ LoRA adapter with its optimizer across rounds. Turning a rollout system's own re
 `pg_form` picks the policy gradient's form ("masked", "ppo" with `pg_band`, "tis" with `pg_cap`), and `gate` (a
 `kilearn.signals.MismatchGate`) refuses a round whose trainer sits too far from its sampler before anything moves,
 tightened once to the first passing round's own measurement. Each round reports what it measured (`mismatch`). The
-replicated backend refuses a gate.
+replicated backend refuses a gate. A row may carry its sampler's routing (`Row.routing`, the experts a mixture-of-experts
+sampler chose at each position it ran forward); a step and the trainer's scoring replay it (`kilearn.routing`), on all
+of a step's rows or none, and the round reports how many positions it replayed and where the trainer would have chosen
+other experts (`routing`).
 
 `kilearn_run.testing` holds the helpers kilearn-run's own tests share (a valid recipe and its variants, the copy task, a
 bf16 base, an admission through gated support records); it is part of the package, as `kilearn.testing` is of kilearn's.

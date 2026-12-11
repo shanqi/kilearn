@@ -4,7 +4,9 @@ names are kept); turning a rollout system's records into rows stays there."""
 
 from __future__ import annotations
 
+import dataclasses
 import random
+from pathlib import Path
 
 import pytest
 import torch
@@ -338,3 +340,139 @@ def test_the_tis_form_needs_its_cap_and_a_gate_is_a_mismatch_gate(tmp_path, word
         rl.RLTrainer(recipe, backend_for("torch:cpu"), records_dir=tiny_records, pg_cap=2.0)
     with pytest.raises(ValueError, match="MismatchGate or None"):
         rl.RLTrainer(recipe, backend_for("torch:cpu"), records_dir=tiny_records, gate={"ratio": 0.025})
+
+
+def _routed_row(n, layers=2, k=2, seed=0, adv=0.5):
+    """A row of n tokens whose sampler recorded its experts at the n - 1 positions it ran forward."""
+    g = torch.Generator().manual_seed(seed)
+    routing = torch.stack([torch.randperm(8, generator=g)[:k] for _ in range((n - 1) * layers)]).view(n - 1, layers, k)
+    return rl.Row(list(range(1, n + 1)), [False] + [True] * (n - 1), [-0.1] * (n - 1), "t", 0.0, seed, adv,
+                  routing=routing)
+
+
+def test_collate_carries_each_rows_routing_at_the_positions_it_ran_forward():
+    from kilearn.routing import ROUTED
+
+    long, short = _routed_row(5, seed=1), _routed_row(3, seed=2)
+    b = rl.collate([long, short])
+    routed = b.fields[ROUTED]
+    assert routed.shape == (2, 4, 2, 2) and routed.dtype == torch.int32 and b.input_ids.shape == (2, 4)
+    assert torch.equal(routed[0], long.routing.to(torch.int32))
+    assert torch.equal(routed[1, :2], short.routing.to(torch.int32)) and bool((routed[1, 2:] == -1).all())
+    assert ROUTED not in rl.collate([rl.Row([1, 2, 3], [False, True, True], [-0.1, -0.1], "t", 0.0, 0, 0.5)]).fields
+
+
+def test_routing_is_replayed_on_every_row_of_a_step_or_on_none():
+    plain = rl.Row([1, 2, 3, 4], [False, True, True, True], [-0.1] * 3, "t", 0.0, 9, 0.5)
+    with pytest.raises(ValueError, match="all carry the sampler's routing or none"):
+        rl.collate([_routed_row(4), plain])
+    with pytest.raises(ValueError, match="all carry the sampler's routing or none"):  # even in separate passes
+        rl.pack([_routed_row(10), plain], positions=10)
+    unrouted_without_signal = rl.Row([1, 2, 3, 4], [False, True, True, True], [-0.1] * 3, "t", 0.0, 9, 0.0)
+    assert len(rl.pack([_routed_row(10), unrouted_without_signal], positions=10)) == 1  # dropped before the check
+
+
+@pytest.mark.parametrize("routing, match", [
+    (torch.zeros(4, 2, 2, dtype=torch.long), "over its 3 forwarded positions"),  # one per token, not per forward
+    (torch.zeros(3, 2, 2), "an integer"),
+    (torch.zeros(3, 4, dtype=torch.long), "an integer"),
+])
+def test_a_rows_routing_covers_exactly_its_forwarded_positions(routing, match):
+    row = rl.Row([1, 2, 3, 4], [False, True, True, True], [-0.1] * 3, "t", 0.0, 0, 0.5, routing=routing)
+    with pytest.raises(ValueError, match=match):
+        rl.collate([row])
+    with pytest.raises(ValueError, match="share one"):
+        rl.collate([_routed_row(4, layers=2), _routed_row(4, layers=3)])
+
+
+def test_the_trainer_reports_the_routing_its_step_replayed(trainer, monkeypatch):
+    from kilearn import loop
+
+    replayed = {"positions": 40, "differ": 0.125}
+    monkeypatch.setattr(trainer.backend, "step", lambda *a, **k: loop.StepMetrics(
+        step=0, loss={"pg": 0.0}, weight={"pg": 1.0}, grad_norm=0.0, routing=replayed))
+    assert trainer.step(rl.RoundRows(rows_for(trainer)), lr=1e-3)["routing"] == replayed
+    monkeypatch.setattr(trainer.backend, "step", lambda *a, **k: loop.StepMetrics(
+        step=0, loss={"pg": 0.0}, weight={"pg": 1.0}, grad_norm=0.0))
+    assert "routing" not in trainer.step(rl.RoundRows(rows_for(trainer)), lr=1e-3)
+
+
+@pytest.fixture
+def qwen4_trainer(tmp_path, word_tokenizer):
+    """The tiny Qwen 4 (kilearn's shrunk release: 4 layers of 8 experts, 2 chosen a position) as an fp32 base, trained
+    with activation checkpointing as a real run is."""
+    from kilearn import checkpoint as ck
+    from kilearn import model as km
+    from kilearn import onboard
+    from kilearn.cli import onboard as script
+    from kilearn.codec import Codec
+
+    (tmp_path / "release").mkdir()
+    checkpoint = script.write_shrunk("qwen4-35b-a3b", tmp_path / "release")
+    _, _, config, _, _ = onboard.resolve(checkpoint)
+    model = km.build(config)
+    tensors, _ = onboard.transform(onboard.read_hf(checkpoint), onboard.DECLARATIONS["Qwen4ExpForCausalLM"],
+                                   config.model_type)
+    state = km.stored_state(model)
+    km.load_state_strict(model, {n: t.to(state[n].dtype) for n, t in tensors.items()})
+    (tmp_path / "base").mkdir()
+    ck.save(model.float(), tmp_path / "base" / "artifact", precision="fp32", codec=Codec.load(word_tokenizer).identity)
+    recipe = adapter_recipe(tmp_path, word_tokenizer, signals=[{"kind": "pg"}], base=str(tmp_path / "base" / "artifact"),
+                            precision="fp32", base_dtype="fp32", activation_checkpointing=True,
+                            batch={"rows": 4, "micro_batches": 1, "seq_len": 64, "positions": 256})
+    # admitted by kilearn's own Qwen 4 support records (the tests' tiny records cover only their tiny model)
+    return rl.RLTrainer(recipe, backend_for("torch:cpu"), records_dir=Path(onboard.__file__).parent / "support")
+
+
+def sampled_with(trainer, shift=0, n=6, seed=0):
+    """Rows a sampler wrote that ran the trainer's own model, on its own experts (shift 0) or every recorded choice
+    moved by `shift` (mod 8): its routing and its log-probabilities under that routing."""
+    from kilearn import routing as kr
+
+    model = trainer.loaded.model
+    rng = random.Random(seed)
+    out = []
+    for i in range(n):
+        ids = [rng.randrange(4, 200) for _ in range(12)]
+        sampled = [False] * 6 + [True] * 6
+        x = torch.tensor([ids[:-1]])
+        calls = []
+        with torch.no_grad():
+            with kr.capture(model, calls, rows=1):
+                model(input_ids=x)
+            routing = (calls[0][0] + shift) % 8
+            with kr.replay(model, routing[None]):
+                lp = torch.log_softmax(model(input_ids=x).logits.float()[0], -1)
+        out.append(rl.Row(ids, sampled, [float(lp[t - 1, ids[t]]) for t in range(12) if sampled[t]], "t", 0.0, i,
+                          0.5 if i % 2 == 0 else -0.5, routing=routing))
+    return out
+
+
+def test_a_qwen4_round_on_its_own_routing_replays_every_position_and_differs_nowhere(qwen4_trainer):
+    rows = sampled_with(qwen4_trainer)
+    gap = qwen4_trainer.gap(rl.RoundRows(rows))
+    out = qwen4_trainer.step(rl.RoundRows(rows), lr=1e-3)
+    assert gap["mean_abs_row_gap"] < 1e-5
+    assert out["routing"] == {"positions": 6 * 11 * 4, "differ": 0.0}  # the policy's forward, counted once
+    assert abs(out["mismatch"]["delta_mean"]) < 1e-5
+
+
+def test_replay_closes_the_gap_to_a_sampler_that_ran_other_experts(qwen4_trainer):
+    """The sampler chose other experts everywhere. Replayed, the trainer scores its tokens as it did (to rounding);
+    left to choose its own, it is another computation and the gap opens."""
+    rows = sampled_with(qwen4_trainer, shift=3)
+    unrouted = [dataclasses.replace(r, routing=None) for r in rows]
+    replayed, own = qwen4_trainer.gap(rl.RoundRows(rows)), qwen4_trainer.gap(rl.RoundRows(unrouted))
+    # 3e-7 replayed against 3e-4 left to choose (this tiny model's small weights keep both small)
+    assert replayed["mean_abs_row_gap"] < 1e-5 and own["mean_abs_row_gap"] > 100 * max(replayed["mean_abs_row_gap"],
+                                                                                         1e-6)
+    out = qwen4_trainer.step(rl.RoundRows(rows), lr=1e-3)
+    assert out["routing"]["positions"] == 6 * 11 * 4 and out["routing"]["differ"] >= 0.25  # layer 0 at least
+    assert abs(out["mismatch"]["delta_mean"]) < 1e-5
+
+
+def test_scoring_a_round_refuses_a_recording_the_model_cannot_replay(qwen4_trainer):
+    rows = sampled_with(qwen4_trainer, n=2)
+    rows[1].routing[3, 2, 1] = rows[1].routing[3, 2, 0]  # one position names an expert twice
+    with pytest.raises(ValueError, match="an expert twice"):
+        qwen4_trainer.gap(rl.RoundRows(rows))

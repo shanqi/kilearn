@@ -16,11 +16,12 @@ import random
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
 import torch
 from kilearn import advantages as kadv
 from kilearn import signals as ks
+from kilearn.routing import ROUTED
 from kilearn.signals import Batch
 
 __all__ = ["ADV", "RLTrainer", "RoundRows", "Row", "SLP", "collate", "load_init_adapter", "pack"]
@@ -40,6 +41,9 @@ class Row:
     reward: float
     episode: int
     advantage: float = 0.0
+    # The experts a mixture-of-experts sampler chose (kilearn.routing): an integer [len(ids) - 1, layers, k], one entry
+    # per position it ran forward (all but the last), or None. A step replays it, all of its rows or none of them.
+    routing: Any = None
 
 
 @dataclass
@@ -70,13 +74,41 @@ def collate(rows: Sequence[Row], *, seq_len: int | None = None) -> Batch:
         mask[i, idx] = True
         adv[i, idx] = r.advantage
         slp[i, idx] = torch.tensor(r.sampler_logprobs, dtype=torch.float32)
-    return Batch(input_ids=ids[:, :-1], labels=ids[:, 1:], loss_mask=mask, fields={ADV: adv, SLP: slp})
+    fields = {ADV: adv, SLP: slp}
+    routed = _routing(rows, width)
+    if routed is not None:
+        fields[ROUTED] = routed
+    return Batch(input_ids=ids[:, :-1], labels=ids[:, 1:], loss_mask=mask, fields=fields)
+
+
+def _routing(rows: Sequence[Row], width: int) -> torch.Tensor | None:
+    """The rows' sampler routing as kilearn.routing's field [B, width - 1, layers, k]; -1 past a row's end."""
+    if all(r.routing is None for r in rows):
+        return None
+    if any(r.routing is None for r in rows):
+        raise ValueError("a step's rows all carry the sampler's routing or none do: it is replayed everywhere or "
+                         "nowhere")
+    tables = [torch.as_tensor(r.routing) for r in rows]
+    for r, t in zip(rows, tables):
+        if t.is_floating_point() or t.dtype == torch.bool or t.ndim != 3 or t.shape[0] != len(r.ids) - 1:
+            raise ValueError(f"a row's routing is an integer [positions, layers, k] over its {len(r.ids) - 1} "
+                             f"forwarded positions (all but its last), got {t.dtype} {list(t.shape)}")
+    shapes = sorted({tuple(t.shape[1:]) for t in tables})
+    if len(shapes) != 1:
+        raise ValueError(f"rows' routing must share one [layers, k], got {shapes}")
+    routed = torch.full((len(rows), width - 1, *tables[0].shape[1:]), -1, dtype=torch.int32)
+    for i, t in enumerate(tables):
+        routed[i, : t.shape[0]] = t.to(torch.int32)
+    return routed
 
 
 def pack(rows: Sequence[Row], *, positions: int, seq_len: int | None = None, drop_zero: bool = True) -> list[Batch]:
     """Rows -> forward passes of at most `positions` tokens (rows x width), longest first. Rows whose advantage is zero
     add no gradient and are dropped unless drop_zero is False (the null step keeps them, to measure the mask)."""
     keep = [r for r in rows if r.advantage != 0.0 or not drop_zero]
+    if len({r.routing is None for r in keep}) > 1:
+        raise ValueError("a step's rows all carry the sampler's routing or none do: it is replayed everywhere or "
+                         "nowhere")
     keep.sort(key=lambda r: -len(r.ids))
     batches, cur = [], []
     for r in keep:
@@ -228,6 +260,8 @@ class RLTrainer:
                    masked_share=masked / weight if weight else None,  # kilearn's weight counts the masked tokens too
                    mismatch=getattr(m, "mismatch", {}).get(self.signal.name), grad_norm=m.grad_norm,
                    quarantined=list(m.quarantined), seconds=time.perf_counter() - t0, memory=self.backend.memory())
+        if getattr(m, "routing", None):  # the sampler's routing replayed: its positions, and where the trainer differed
+            out["routing"] = m.routing
         return out
 
     def sft(self, rr: RoundRows, *, lr: float, epochs: int, rows_per_step: int = 16, seed: int = 0) -> dict:

@@ -32,6 +32,7 @@ from kilearn import loop, onboard
 from kilearn import manifest as mf
 from kilearn import model as km
 from kilearn import params as kp
+from kilearn import routing
 from kilearn.loop import StepMetrics
 from kilearn.signals import Batch, Signal
 from torch import nn
@@ -283,7 +284,9 @@ class TorchBackend:
             with self._around_step(model):
                 for batch in batches:
                     b = self._to_device(batch)
-                    tlp = loop.token_logprobs(model, b, params=session.params, precision=session.precision)
+                    routing.check(model, b)  # a batch's sampler routing is replayed here as in a step
+                    with routing.replay(model, b.fields.get(routing.ROUTED)):
+                        tlp = loop.token_logprobs(model, b, params=session.params, precision=session.precision)
                     mask = b.loss_mask.float()
                     per_row = -(tlp.float() * mask).sum(1) / mask.sum(1).clamp(min=1)
                     losses.extend(per_row.cpu().tolist())
