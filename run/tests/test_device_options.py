@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import json
 import os
+import sys
+import types
 
 import pytest
 import torch
@@ -18,7 +20,7 @@ from torch import nn
 
 from kilearn import model as km
 from kilearn.testing import tiny_config
-from kilearn_run.device import RunOptions, compile_modules, rotary_angles_in_fp32
+from kilearn_run.device import RunOptions, compile_modules, gated_delta_by_blocks, rotary_angles_in_fp32
 from kilearn_run.device import options as ko
 
 pytestmark = pytest.mark.t0
@@ -26,8 +28,8 @@ pytestmark = pytest.mark.t0
 ENV = (*ko.ALLOC_ENV, ko.MPS_HIGH_ENV, ko.MPS_LOW_ENV)
 FULL = RunOptions(recompute=km.Recompute(keep_every=3), sdp_backends=("math", "flash", "efficient"), tf32=True,
                   deterministic=True, allocator="expandable_segments:True", compile=("Qwen3_5RMSNorm", "Qwen3_5MLP"),
-                  mps_fp32_rotary=True, mps_high_watermark=0.93, mps_low_watermark=0.8, mps_pool_trim=True,
-                  head_chunk=128)
+                  mps_fp32_rotary=True, mps_gated_delta_blocks=True, mps_high_watermark=0.93, mps_low_watermark=0.8,
+                  mps_pool_trim=True, head_chunk=128)
 
 
 def _process():
@@ -95,7 +97,7 @@ def test_the_record_holds_what_differs_from_the_defaults_in_plain_json_and_reads
     record = FULL.record()
     assert json.loads(json.dumps(record, sort_keys=True)) == record and set(record) == {
         "recompute", "sdp_backends", "tf32", "deterministic", "allocator", "compile", "mps_fp32_rotary",
-        "mps_high_watermark", "mps_low_watermark", "mps_pool_trim", "head_chunk"}
+        "mps_gated_delta_blocks", "mps_high_watermark", "mps_low_watermark", "mps_pool_trim", "head_chunk"}
     assert RunOptions.from_record(record) == FULL and RunOptions.from_record({}) == RunOptions()
     # Names are sets: another order is the same option and the same record.
     assert RunOptions(sdp_backends=["flash", "math"]) == RunOptions(sdp_backends=("math", "flash"))
@@ -114,7 +116,8 @@ def test_the_record_holds_what_differs_from_the_defaults_in_plain_json_and_reads
     ("compile", ("A", "A"), "twice"), ("compile", ("",), "collection of names"), ("compile", "Abc", "collection of names"),
     ("mps_high_watermark", -0.1, "fraction"), ("mps_high_watermark", True, "fraction"),
     ("mps_low_watermark", float("nan"), "fraction"), ("mps_fp32_rotary", 1, "True or False"),
-    ("mps_pool_trim", None, "True or False"), ("recompute", {"every": 1}, "Recompute"),
+    ("mps_pool_trim", None, "True or False"), ("mps_gated_delta_blocks", "yes", "True or False"),
+    ("recompute", {"every": 1}, "Recompute"),
     ("head_chunk", 0, "positive number of rows"), ("head_chunk", True, "positive number of rows"),
     ("head_chunk", "128", "positive number of rows")])
 def test_malformed_options_are_refused(field, value, message):
@@ -285,4 +288,148 @@ def test_the_pool_is_trimmed_around_a_step_on_mps_only(monkeypatch):
 def test_applying_the_full_set_on_cpu_says_what_acted_and_what_belongs_to_another_device(rotary_class):
     facts = FULL.apply(_model(), "cpu")
     assert facts["applied"] == ["sdp_backends", "tf32", "deterministic", "recompute", "compile"]
-    assert facts["skipped"] == ["allocator", "mps_high_watermark", "mps_low_watermark", "mps_fp32_rotary", "mps_pool_trim"]
+    assert facts["skipped"] == ["allocator", "mps_high_watermark", "mps_low_watermark", "mps_fp32_rotary",
+                                "mps_gated_delta_blocks", "mps_pool_trim"]
+
+
+# --- the gated delta rule by blocks (mps_gated_delta_blocks) -------------------------------------------------------
+
+@pytest.fixture
+def qwen_module(monkeypatch):
+    """transformers' Qwen3.5 module, its gated delta rule put back after the test."""
+    import transformers.models.qwen3_5.modeling_qwen3_5 as mq
+
+    monkeypatch.setattr(mq, ko.GATED_DELTA, getattr(mq, ko.GATED_DELTA))
+    return mq
+
+
+def _rule_inputs(seed, length=150, decay=0.5, correlated=0.0, beta_min=0.0, heads=3, k_dim=32, v_dim=24):
+    """A gated delta rule's inputs as transformers hands them over (keys and values per value head). `correlated`
+    pulls every key of a head toward one direction; with beta near 1 and slow decay that is the hard case."""
+    g = torch.Generator().manual_seed(seed)
+    shared = 3 * torch.randn(1, 1, heads, k_dim, generator=g)
+    return dict(query=torch.randn(2, length, heads, k_dim, generator=g),
+                key=(1 - correlated) * torch.randn(2, length, heads, k_dim, generator=g) + correlated * shared,
+                value=torch.randn(2, length, heads, v_dim, generator=g),
+                g=-decay * torch.rand(2, length, heads, generator=g),
+                beta=beta_min + (1 - beta_min) * torch.rand(2, length, heads, generator=g),
+                initial_state=torch.randn(2, heads, k_dim, v_dim, generator=g))
+
+
+def _run_rule(rule, inputs, device="cpu"):
+    """The rule's output and final state, and the gradients of a fixed weighting of both for every input."""
+    given = {name: x.detach().clone().to(device).requires_grad_(True) for name, x in inputs.items()}  # own leaves
+    out, state = rule(given["query"], given["key"], given["value"], given["g"], given["beta"],
+                      initial_state=given["initial_state"], output_final_state=True, use_qk_l2norm_in_kernel=True)
+    g = torch.Generator().manual_seed(99)
+    weights = (torch.randn(out.shape, generator=g).to(device), torch.randn(state.shape, generator=g).to(device))
+    ((out.float() * weights[0]).sum() + (state * weights[1]).sum()).backward()
+    return {"out": out, "state": state, **{f"d{name}": x.grad for name, x in given.items()}}
+
+
+def _gap(a, b):
+    """The largest relative difference over every tensor of two `_run_rule` results."""
+    return max(float((a[n].detach().cpu().double() - b[n].detach().cpu().double()).norm()
+                     / b[n].detach().cpu().double().norm()) for n in b)
+
+
+@pytest.mark.parametrize("case", [
+    dict(), dict(decay=0.02), dict(decay=1e-6), dict(decay=16.0), dict(length=128), dict(length=40),
+    dict(decay=0.02, correlated=0.9, beta_min=0.9), dict(decay=1e-6, correlated=0.97, beta_min=0.95)],
+    ids=["random", "slow-decay", "no-decay", "strong-decay", "whole-chunks", "one-short-chunk",
+         "correlated-keys-slow-decay", "correlated-keys-no-decay"])
+def test_by_blocks_the_rule_computes_what_transformers_computes(qwen_module, case):
+    """Output, final state and every input's gradient, against transformers' own function in fp32 on the CPU: equal
+    to fp32 rounding, the hard cases (keys pulled together, beta near 1, no decay) included. The control: the same
+    comparison sees a 1% change in beta."""
+    inputs = _rule_inputs(0, **case)
+    reference = _run_rule(getattr(qwen_module, ko.GATED_DELTA), inputs)
+    by_blocks = _run_rule(lambda *a, **k: ko._chunk_gated_delta_by_blocks(*a, chunk_size=64, **k), inputs)
+    assert all(torch.isfinite(x).all() for x in by_blocks.values())
+    assert _gap(by_blocks, reference) < 5e-5
+    nudged = _run_rule(getattr(qwen_module, ko.GATED_DELTA), {**inputs, "beta": inputs["beta"] * 0.99})
+    assert _gap(nudged, reference) > 1e-3
+
+
+def test_the_block_inverse_is_the_inverse_where_the_doubling_product_overflows():
+    """(I + L)^-1 by blocks, against torch's inverse in fp64, at every size up to a chunk. With L all ones below the
+    diagonal (keys pulled together, beta 1, no decay) the true inverse is small (1 on the diagonal, -1 below it) but
+    the product of (I + (-L)^(2^j)) passes through L^32, entries near 10^17, and in fp32 comes out nowhere near it:
+    the reason for the blocks."""
+    g = torch.Generator().manual_seed(0)
+    for size in (1, 2, 4, 8, 16, 32, 64):
+        lower = torch.randn(3, size, size, generator=g, dtype=torch.float64).tril(-1) * 0.3
+        expected = torch.linalg.inv(torch.eye(size, dtype=torch.float64) + lower)
+        assert torch.allclose(ko._unit_lower_inverse(lower), expected, rtol=0, atol=1e-10)
+    ones = torch.ones(64, 64).tril(-1)
+    exact = torch.eye(64) - torch.ones(64, 64).tril(-1).triu(-1)  # 1 on the diagonal, -1 just below it
+    assert torch.allclose(ko._unit_lower_inverse(ones), exact, atol=1e-6)
+    eye, power, product = torch.eye(64), -ones, torch.eye(64) - ones
+    for _ in range(5):
+        power = power @ power
+        product = product @ (eye + power)
+    assert not torch.allclose(product, exact, atol=1.0)
+
+
+def test_the_gated_delta_option_acts_on_mps_only_and_replaces_a_module_rule_once(qwen_module):
+    """Off MPS the option leaves transformers alone. On MPS it replaces the rule in the module that defines the
+    layer, once; the replacement is transformers' own function for tensors off MPS (equal bit for bit), and a model
+    with no gated-delta-rule layer changes nothing."""
+    model, original = _model(), getattr(qwen_module, ko.GATED_DELTA)
+    assert RunOptions(mps_gated_delta_blocks=True).apply(model, "cpu")["skipped"] == ["mps_gated_delta_blocks"]
+    assert getattr(qwen_module, ko.GATED_DELTA) is original  # the control: off MPS the module is left alone
+    assert gated_delta_by_blocks(nn.Linear(4, 4)) == [] and getattr(qwen_module, ko.GATED_DELTA) is original
+    facts = RunOptions(mps_gated_delta_blocks=True).apply(model, "mps")
+    assert facts["mps_gated_delta_blocks"] == [qwen_module.__name__] and "mps_gated_delta_blocks" in facts["applied"]
+    wrapped = getattr(qwen_module, ko.GATED_DELTA)
+    assert wrapped is not original and wrapped.__wrapped__ is original
+    assert gated_delta_by_blocks(model) == [qwen_module.__name__] and getattr(qwen_module, ko.GATED_DELTA) is wrapped
+    inputs = _rule_inputs(1)
+    with torch.no_grad():
+        ours = wrapped(*(inputs[n] for n in ("query", "key", "value", "g", "beta")), output_final_state=True)
+        theirs = original(*(inputs[n] for n in ("query", "key", "value", "g", "beta")), output_final_state=True)
+    assert all(torch.equal(a, b) for a, b in zip(ours, theirs))
+
+
+def test_a_gated_delta_layer_whose_module_has_no_rule_is_refused(monkeypatch):
+    """If transformers stops computing the layer through the named function, the option would do nothing: refused."""
+    module = types.ModuleType("transformers_without_the_rule")
+    layer = type("SomeGatedDeltaNet", (nn.Module,), {"__module__": module.__name__})
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    with pytest.raises(ValueError, match="would do nothing"):
+        gated_delta_by_blocks(nn.Sequential(layer()))
+    module.torch_chunk_gated_delta_rule = lambda *a, **k: None  # the control: with the function there, it is taken
+    assert gated_delta_by_blocks(nn.Sequential(layer())) == [module.__name__]
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs MPS")
+def test_on_mps_the_rule_runs_by_blocks_and_trains_what_transformers_trains(qwen_module, monkeypatch):
+    """On MPS the replacement computes by blocks, not through transformers' function, except for packed sequences;
+    a training forward and backward of the model gives the same loss and gradients as transformers' rule, to the
+    GPU's fp32 rounding. The control: the same comparison sees a model built from another seed."""
+    calls = []
+    original = getattr(qwen_module, ko.GATED_DELTA)
+    monkeypatch.setattr(qwen_module, ko.GATED_DELTA, lambda *a, **k: calls.append(1) or original(*a, **k))
+
+    def train(seed=0):
+        model = km.build(tiny_config(), seed=seed).to("mps")
+        ids = torch.randint(0, 256, (2, 150), generator=torch.Generator().manual_seed(0)).to("mps")
+        loss = model(input_ids=ids, labels=ids).loss
+        loss.backward()
+        return {"loss": loss.detach().reshape(1), **{n: p.grad for n, p in model.named_parameters()
+                                                       if "linear_attn" in n and p.grad is not None}}
+
+    reference = train()
+    assert calls  # transformers' function ran
+    gated_delta_by_blocks(km.build(tiny_config(), seed=0))
+    calls.clear()
+    by_blocks = train()
+    assert not calls  # on MPS the blocks ran in its place
+    assert _gap(by_blocks, reference) < 1e-4
+    assert _gap(train(seed=1), reference) > 1e-2
+    inputs = {n: x.to("mps") for n, x in _rule_inputs(2).items()}
+    with torch.no_grad():
+        getattr(qwen_module, ko.GATED_DELTA)(*(inputs[n] for n in ("query", "key", "value", "g", "beta")),
+                                             cu_seqlens=torch.tensor([0, 70, 150], device="mps"))
+    assert calls == [1]  # packed sequences: transformers' function
+
