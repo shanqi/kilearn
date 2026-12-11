@@ -131,15 +131,16 @@ module kilearn.gguf.ternary
   placed_in_cells: def kilearn.gguf.ternary.placed_in_cells(level: 'torch.Tensor', offset: 'torch.Tensor', reference: 'torch.Tensor', per_weight: 'torch.Tensor') -> 'torch.Tensor'
 
 module kilearn.loop
-  Run: class kilearn.loop.Run(object)(params: 'kp.Whole', precision: 'str', packing: 'bool', next_step: 'int' = 0, quarantined: 'set' = <factory>, admission: 'Any' = None, contributions: 'list' = <factory>, reference_start: 'dict | None' = None) -> None
+  Run: class kilearn.loop.Run(object)(params: 'kp.Whole', precision: 'str', packing: 'bool', next_step: 'int' = 0, quarantined: 'set' = <factory>, admission: 'Any' = None, contributions: 'list' = <factory>, reference_start: 'dict | None' = None, head_chunk: 'int | None' = None) -> None
   StepMetrics: class kilearn.loop.StepMetrics(object)(step: 'int', loss: 'dict[str, float]', weight: 'dict[str, float]', grad_norm: 'float', quarantined: 'tuple[str, ...]' = (), masked: 'dict[str, float]' = <factory>) -> None
+  check_head_chunk: def kilearn.loop.check_head_chunk(head_chunk) -> 'None'
   clip_and_quarantine: def kilearn.loop.clip_and_quarantine(model: 'nn.Module', run: 'Run', *, max_grad_norm: 'float | None' = None) -> 'tuple[float, tuple[str, ...]]'
   scores: def kilearn.loop.scores(model: 'nn.Module', batch: 'Batch', *, teacher_at: 'Sequence[float]', params: 'kp.Whole' = Full(), precision: 'str' = 'fp32') -> 'tuple[torch.Tensor, dict[float, ks.Sparse]]'
-  start: def kilearn.loop.start(model: 'nn.Module', params: 'kp.Whole', precision: 'str', optimizer: 'torch.optim.Optimizer', *, start_step: 'int' = 0, quarantined: 'Iterable[str]' = (), admit: 'Callable[[nn.Module, str], Any] | None' = None, packing: 'bool | None' = None) -> 'Run'
+  start: def kilearn.loop.start(model: 'nn.Module', params: 'kp.Whole', precision: 'str', optimizer: 'torch.optim.Optimizer', *, start_step: 'int' = 0, quarantined: 'Iterable[str]' = (), admit: 'Callable[[nn.Module, str], Any] | None' = None, packing: 'bool | None' = None, head_chunk: 'int | None' = None) -> 'Run'
   step: def kilearn.loop.step(model: 'nn.Module', run: 'Run', micro_batches: 'Sequence[Batch]', signals: 'Sequence[Signal]', optimizer: 'torch.optim.Optimizer', *, max_grad_norm: 'float | None' = None, totals: 'dict | None' = None) -> 'StepMetrics'
-  step_loss: def kilearn.loop.step_loss(model: 'nn.Module', micro_batches: 'Sequence[Batch]', signals: 'Sequence[Signal]', params: 'kp.Whole' = Full(), precision: 'str' = 'fp32', packing: 'bool' = False, *, totals: 'dict | None' = None, start: 'dict | None' = None) -> 'dict'
+  step_loss: def kilearn.loop.step_loss(model: 'nn.Module', micro_batches: 'Sequence[Batch]', signals: 'Sequence[Signal]', params: 'kp.Whole' = Full(), precision: 'str' = 'fp32', packing: 'bool' = False, *, totals: 'dict | None' = None, start: 'dict | None' = None, head_chunk: 'int | None' = None) -> 'dict'
   token_logprobs: def kilearn.loop.token_logprobs(model: 'nn.Module', batch: 'Batch', *, params: 'kp.Whole' = Full(), precision: 'str' = 'fp32', temperature: 'float' = 1.0) -> 'torch.Tensor'
-  train: def kilearn.loop.train(model: 'nn.Module', params: 'kp.Whole', data: 'Iterator[Batch]', signals: 'Sequence[Signal]', precision: 'str', *, optimizer: 'torch.optim.Optimizer', steps: 'int', micro_batches: 'int' = 1, max_grad_norm: 'float | None' = None, start_step: 'int' = 0, quarantined: 'Iterable[str]' = ()) -> 'list[StepMetrics]'
+  train: def kilearn.loop.train(model: 'nn.Module', params: 'kp.Whole', data: 'Iterator[Batch]', signals: 'Sequence[Signal]', precision: 'str', *, optimizer: 'torch.optim.Optimizer', steps: 'int', micro_batches: 'int' = 1, max_grad_norm: 'float | None' = None, start_step: 'int' = 0, quarantined: 'Iterable[str]' = (), head_chunk: 'int | None' = None) -> 'list[StepMetrics]'
 
 module kilearn.manifest
   Mismatch: class kilearn.manifest.Mismatch(object)(kind: 'str', name: 'str', expected: 'Any' = None, actual: 'Any' = None) -> None
@@ -187,6 +188,7 @@ module kilearn.model
 module kilearn.onboard
   DECLARATIONS: dict
   Declaration: class kilearn.onboard.Declaration(object)(ignored: 'Mapping[str, str]' = <factory>, mirrors: 'Mapping[str, str]' = <factory>, fixed: 'Mapping[str, Any]' = <factory>, drop: 'Mapping[str, str]' = <factory>, rename: 'Mapping[str, str]' = <factory>, fp32_modules: 'Mapping[str, str]' = <factory>) -> None
+  HEADS: dict
   HOST_RESIDENT: dict
   LOWERED_IN_ISLANDS: dict
   METADATA: dict
@@ -197,11 +199,13 @@ module kilearn.onboard
   Release: class kilearn.onboard.Release(object)(trains: 'str', text_config: 'str', ignored: 'Mapping[str, str]' = <factory>, mirrors: 'Mapping[str, str]' = <factory>) -> None
   TABLES: dict
   W2_LINEARS: dict
+  certifies_head: def kilearn.onboard.certifies_head(record: 'dict') -> 'bool'
   certifies_packing: def kilearn.onboard.certifies_packing(record: 'dict') -> 'bool'
   contract_entry: def kilearn.onboard.contract_entry(precision: 'str') -> 'dict | None'
   extend: def kilearn.onboard.extend(name: 'str', *, by: 'str', ignored: 'Mapping[str, str] | None' = None, fixed: 'Mapping[str, Any] | None' = None) -> 'None'
   fp32_modules: def kilearn.onboard.fp32_modules(model: 'nn.Module', precision: 'str' = 'fp32') -> 'tuple[str, ...]'
   gate: def kilearn.onboard.gate(checkpoint: 'str | Path', precision: 'str', *, source: 'str', records: 'Path | None' = None, write: 'bool' = True) -> 'dict'
+  head_split: def kilearn.onboard.head_split(model: 'nn.Module') -> 'tuple[nn.Module, nn.Module, float | None]'
   host_resident: def kilearn.onboard.host_resident(model: 'nn.Module') -> 'tuple[str, ...]'
   install: def kilearn.onboard.install(model: 'nn.Module', precision: 'str', *, seed: 'int' = 0, offsets: 'str' = 'zero') -> 'tuple[str, ...]'
   lowered: def kilearn.onboard.lowered(model: 'nn.Module', precision: 'str' = 'fp32') -> 'dict[str, tuple[str, ...]]'
@@ -597,7 +601,7 @@ module kilearn_run.device
     .step(self, session: 'Session', micro_batches: 'Sequence[Batch]', signals: 'Sequence[Signal]', *, max_grad_norm: 'float | None', lr: 'float') -> 'StepMetrics'
     .synchronize(self) -> 'None'
   Loaded: class kilearn_run.device.base.Loaded(object)(model: 'Any', manifest: 'dict', artifact_dir: 'Path', base_dtype: 'str', seconds: 'dict' = <factory>) -> None
-  RunOptions: class kilearn_run.device.options.RunOptions(object)(recompute: 'km.Recompute | None' = None, sdp_backends: 'tuple[str, ...] | None' = None, tf32: 'bool | None' = None, deterministic: 'bool | None' = None, allocator: 'str | None' = None, compile: 'tuple[str, ...]' = (), mps_fp32_rotary: 'bool' = False, mps_high_watermark: 'float | None' = None, mps_low_watermark: 'float | None' = None, mps_pool_trim: 'bool' = False) -> None
+  RunOptions: class kilearn_run.device.options.RunOptions(object)(recompute: 'km.Recompute | None' = None, sdp_backends: 'tuple[str, ...] | None' = None, tf32: 'bool | None' = None, deterministic: 'bool | None' = None, allocator: 'str | None' = None, compile: 'tuple[str, ...]' = (), mps_fp32_rotary: 'bool' = False, mps_high_watermark: 'float | None' = None, mps_low_watermark: 'float | None' = None, mps_pool_trim: 'bool' = False, head_chunk: 'int | None' = None) -> None
     .apply(self, model: 'nn.Module', device: 'str | torch.device') -> 'dict'
     .apply_process(self, device: 'str | torch.device') -> 'dict'
     .around_step(self, model: 'nn.Module', device: 'str | torch.device') -> 'Iterator[dict]'
@@ -631,7 +635,7 @@ module kilearn_run.device.defaults
   run_options: def kilearn_run.device.defaults.run_options(device_type: 'str', record: 'Mapping | None' = None, *, activation_checkpointing: 'bool' = False, deterministic: 'bool' = False, tf32: 'bool' = False)
 
 module kilearn_run.device.options
-  RunOptions: class kilearn_run.device.options.RunOptions(object)(recompute: 'km.Recompute | None' = None, sdp_backends: 'tuple[str, ...] | None' = None, tf32: 'bool | None' = None, deterministic: 'bool | None' = None, allocator: 'str | None' = None, compile: 'tuple[str, ...]' = (), mps_fp32_rotary: 'bool' = False, mps_high_watermark: 'float | None' = None, mps_low_watermark: 'float | None' = None, mps_pool_trim: 'bool' = False) -> None
+  RunOptions: class kilearn_run.device.options.RunOptions(object)(recompute: 'km.Recompute | None' = None, sdp_backends: 'tuple[str, ...] | None' = None, tf32: 'bool | None' = None, deterministic: 'bool | None' = None, allocator: 'str | None' = None, compile: 'tuple[str, ...]' = (), mps_fp32_rotary: 'bool' = False, mps_high_watermark: 'float | None' = None, mps_low_watermark: 'float | None' = None, mps_pool_trim: 'bool' = False, head_chunk: 'int | None' = None) -> None
     .apply(self, model: 'nn.Module', device: 'str | torch.device') -> 'dict'
     .apply_process(self, device: 'str | torch.device') -> 'dict'
     .around_step(self, model: 'nn.Module', device: 'str | torch.device') -> 'Iterator[dict]'

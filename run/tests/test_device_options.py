@@ -26,7 +26,8 @@ pytestmark = pytest.mark.t0
 ENV = (*ko.ALLOC_ENV, ko.MPS_HIGH_ENV, ko.MPS_LOW_ENV)
 FULL = RunOptions(recompute=km.Recompute(keep_every=3), sdp_backends=("math", "flash", "efficient"), tf32=True,
                   deterministic=True, allocator="expandable_segments:True", compile=("Qwen3_5RMSNorm", "Qwen3_5MLP"),
-                  mps_fp32_rotary=True, mps_high_watermark=0.93, mps_low_watermark=0.8, mps_pool_trim=True)
+                  mps_fp32_rotary=True, mps_high_watermark=0.93, mps_low_watermark=0.8, mps_pool_trim=True,
+                  head_chunk=128)
 
 
 def _process():
@@ -94,7 +95,7 @@ def test_the_record_holds_what_differs_from_the_defaults_in_plain_json_and_reads
     record = FULL.record()
     assert json.loads(json.dumps(record, sort_keys=True)) == record and set(record) == {
         "recompute", "sdp_backends", "tf32", "deterministic", "allocator", "compile", "mps_fp32_rotary",
-        "mps_high_watermark", "mps_low_watermark", "mps_pool_trim"}
+        "mps_high_watermark", "mps_low_watermark", "mps_pool_trim", "head_chunk"}
     assert RunOptions.from_record(record) == FULL and RunOptions.from_record({}) == RunOptions()
     # Names are sets: another order is the same option and the same record.
     assert RunOptions(sdp_backends=["flash", "math"]) == RunOptions(sdp_backends=("math", "flash"))
@@ -113,7 +114,9 @@ def test_the_record_holds_what_differs_from_the_defaults_in_plain_json_and_reads
     ("compile", ("A", "A"), "twice"), ("compile", ("",), "collection of names"), ("compile", "Abc", "collection of names"),
     ("mps_high_watermark", -0.1, "fraction"), ("mps_high_watermark", True, "fraction"),
     ("mps_low_watermark", float("nan"), "fraction"), ("mps_fp32_rotary", 1, "True or False"),
-    ("mps_pool_trim", None, "True or False"), ("recompute", {"every": 1}, "Recompute")])
+    ("mps_pool_trim", None, "True or False"), ("recompute", {"every": 1}, "Recompute"),
+    ("head_chunk", 0, "positive number of rows"), ("head_chunk", True, "positive number of rows"),
+    ("head_chunk", "128", "positive number of rows")])
 def test_malformed_options_are_refused(field, value, message):
     with pytest.raises(ValueError, match=message):
         RunOptions(**{field: value})

@@ -185,7 +185,8 @@ MUTATIONS = [
     ("torch backend: a base in another dtype than declared is accepted", TORCH,
      "            assert_base_dtype(model, base_dtype, islands)\n", "            pass\n"),
     ("torch backend: the caller's admission is not what kilearn's loop starts with", TORCH,
-     "                         admit=admit, packing=False)", "                         admit=None, packing=False)"),
+     "                         admit=admit, packing=False, head_chunk",
+     "                         admit=None, packing=False, head_chunk"),
     ("torch backend: the project's options are not read when it starts", TORCH,
      "        self.device_options = RunOptions(**dd.for_device(kind))", "        self.device_options = RunOptions()"),
     ("torch backend: a recipe's run options are not applied to the model", TORCH,
@@ -564,6 +565,11 @@ MUTATIONS = [
      "        if False:\n            self.hold_reference_here()"),
     ("rl trainer: a start reference is held for a KL against the base", ROLLOUT,
      '        if self.kl is None or self.kl.against != "start":', "        if self.kl is None:"),
+    ("head chunk: the run option is never given to kilearn's start", TORCH,
+     "                         admit=admit, packing=False, head_chunk=options.head_chunk)",
+     "                         admit=admit, packing=False)"),
+    ("head chunk: a malformed run option is accepted", OPTIONS,
+     "        loop.check_head_chunk(self.head_chunk)\n", ""),
 ]
 
 _CONFTEST = '''import pathlib

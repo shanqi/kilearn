@@ -415,6 +415,7 @@ canonical form.
 | `mps_fp32_rotary` | `False` | the model, MPS only | rotary embeddings computed with MPS autocast off, as on CUDA |
 | `mps_high_watermark`, `mps_low_watermark` | `None` | the process, MPS only | the MPS allocator's watermarks, as fractions of `torch.mps.recommended_max_memory()` |
 | `mps_pool_trim` | `False` | each step, MPS only | the pool's unused buffers handed back around a step (`around_step`) |
+| `head_chunk` | `None` (every position, the model's own forward) | each step | the chunked head: a step scores only the positions its signals weigh, the output layer applied this many rows at a time and made again in the backward pass, so it holds one chunk's logits, not the batch's `[B, T, V]`; taken by `kilearn.loop.start` only where the run's support record certifies the architecture's output-layer split (G9) |
 
 ```python
 from kilearn.model import Recompute

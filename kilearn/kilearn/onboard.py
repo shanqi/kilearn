@@ -2,8 +2,9 @@
 
 "This architecture is supported" is a test result, not a statement. `gate()` runs the tests on an HF checkpoint and
 writes a CPU architecture/configuration baseline record; `train()` calls `require()` before running. These records
-do not certify accelerator behavior. The CPU gates are G0, G1 and G8 (required) and G7 (segment isolation: required
-only to pack several sequences in one row); accelerator qualification is a separate measured receipt.
+do not certify accelerator behavior. The CPU gates are G0, G1 and G8 (required), G7 (segment isolation: required
+only to pack several sequences in one row) and G9 (the output-layer split: required only for the chunked head);
+accelerator qualification is a separate measured receipt.
 """
 
 from __future__ import annotations
@@ -11,6 +12,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import math
 import platform
 import re
 import subprocess
@@ -30,11 +32,11 @@ from kilearn import params as kp
 from kilearn import signals as ks
 from kilearn import w2
 
-__all__ = ["DECLARATIONS", "Declaration", "HOST_RESIDENT", "LOWERED_IN_ISLANDS", "METADATA", "NO_GRADIENT",
-           "NotOnboarded", "RECORDS", "RELEASES", "Release", "TABLES", "W2_LINEARS", "certifies_packing",
-           "contract_entry", "extend", "fp32_modules", "gate", "host_resident", "install", "lowered", "measured_on",
-           "no_gradient", "read_hf", "record_dirs", "register", "registered", "reproduces", "require", "resolve",
-           "transform", "w2_linears"]
+__all__ = ["DECLARATIONS", "Declaration", "HEADS", "HOST_RESIDENT", "LOWERED_IN_ISLANDS", "METADATA", "NO_GRADIENT",
+           "NotOnboarded", "RECORDS", "RELEASES", "Release", "TABLES", "W2_LINEARS", "certifies_head",
+           "certifies_packing", "contract_entry", "extend", "fp32_modules", "gate", "head_split", "host_resident",
+           "install", "lowered", "measured_on", "no_gradient", "read_hf", "record_dirs", "register", "registered",
+           "reproduces", "require", "resolve", "transform", "w2_linears"]
 
 
 RECORDS = Path(__file__).parent / "support"  # records are checked in and reviewed like code
@@ -52,7 +54,25 @@ RESOLUTION = {
     ("G8", "first_loss"): ("relative", 0.01),  # another CPU moves a forward loss in its fourth decimal; another
     #                                             model or configuration moves it by tenths
     ("G8", "final_loss"): ("relative", G8_BAND),  # what G8 itself accepts as the same learning against its reference
+    # G9 compares the chunked head with the model's own forward; under a contract that computes in bf16 it allows
+    # twice the contract's own rounding of each gradient, measured against its fp32 twin. Each number moves by bf16's
+    # rounding on another machine, about 2^-8 of a value and a few of them where a sum cancels; the margin (the worst
+    # gradient's share of what it is allowed) with them. The verdict is what must reproduce.
+    ("G9", "loss"): ("absolute", 1e-4),  # relative to the loss, as G9 measures it
+    ("G9", "gradient"): ("absolute", 1e-2),
+    ("G9", "margin"): ("absolute", 1.0),
 }
+G9_LOSS = 1e-5  # the chunked head's loss against the model's own forward, relative, where the contract computes in fp32
+# The probe's output layer gives logits this many times its own, in both computations (a forward hook): on random
+# weights they are near 0, where a final cap (tanh(x / cap) · cap, Gemma's at 30) is x and a split that misses it would
+# pass. A power of two, so the scaling is exact in every float format.
+G9_SCALE = 64.0
+# Each gradient's largest difference, as a fraction of that gradient's largest value. Not fp32's own 1e-7: the output
+# layer's backward rounds each chunk's rows in its own product, and a recurrent layer's small gradients (a 4-value
+# dt_bias) carry that to a few 1e-5 on the tiny model. A split that misses the logit cap or takes another module
+# moves the loss itself by more than 1e-3.
+G9_GRADIENT = 1e-3
+G9_ROUNDING = 2.0  # under a bf16 contract, each gradient may move this many times what the contract itself moves it
 
 
 def _cpu_scope(value) -> bool:
@@ -902,6 +922,121 @@ def certifies_packing(record: dict) -> bool:
                     for e in evidence.values()))
 
 
+# --- G9: the output layer split from its network (the chunked head) --------------------------------------------
+
+
+# For a step that scores only the positions it trains (loop.step_loss, head_chunk): `backbone` names the module that
+# gives the last hidden states (its output's `last_hidden_state`), `head` the output layer that makes them logits, and
+# `softcap` the configuration value of a final logit cap the model's own forward applies after it, tanh(x / cap) · cap,
+# or None for none. What each architecture's forward does, read from transformers' modeling code on these pins; G9
+# measures it on every record.
+HEADS: dict[str, dict[str, str | None]] = {
+    "Qwen3_5ForCausalLM": {"backbone": "model", "head": "lm_head", "softcap": None},
+    "Qwen4ExpForCausalLM": {"backbone": "model", "head": "lm_head", "softcap": None},
+    "Gemma4UnifiedForCausalLM": {"backbone": "model", "head": "lm_head", "softcap": "final_logit_softcapping"},
+}
+
+
+def head_split(model: nn.Module) -> tuple[nn.Module, nn.Module, float | None]:
+    """(backbone, output layer, final logit cap or None) of this model, as its architecture declares them (HEADS). An
+    architecture without a declaration is refused: the chunked head has nothing it may split."""
+    architecture = km.architecture(model)
+    entry = HEADS.get(architecture)
+    if entry is None:
+        raise NotOnboarded(f"{architecture} declares no output-layer split (onboard.HEADS): the chunked head cannot "
+                           "score it; train with head_chunk=None")
+    cap = None if entry["softcap"] is None else getattr(model.config, entry["softcap"], None)
+    if cap is not None and (isinstance(cap, bool) or not isinstance(cap, (int, float)) or not math.isfinite(cap)
+                            or cap <= 0):
+        raise ValueError(f"{architecture}'s {entry['softcap']} must be a finite positive number or None, got {cap!r}")
+    return model.get_submodule(entry["backbone"]), model.get_submodule(entry["head"]), cap
+
+
+def _fp32_twin(precision: str) -> str | None:
+    """The contract that computes the same graph as `precision` in fp32 — `fp32` itself, or a two-bit contract's fp32
+    sibling — or None when `precision` already computes in fp32."""
+    spec = kp.contract(precision)
+    if spec.compute is None:
+        return None
+    if spec.w2 is not None:
+        return kp.sibling(precision, "fp32")
+    if spec.tables is not None or spec.master != kp.contract("fp32").master:
+        raise ValueError(f"contract {precision!r} has no fp32 twin to measure its own rounding against")
+    return "fp32"
+
+
+def g9(model: nn.Module, precision: str = "fp32") -> dict:
+    """The chunked head computes what the model's own forward does: one step's loss and every gradient, the output
+    layer applied to the loss positions in chunks of five (four and a remainder of two), against the whole vocabulary
+    at every position. The probe has positions the step does not weigh, as a prompt has, and logits scaled into the
+    range a final cap bends (G9_SCALE).
+
+    Under a contract that computes in fp32 the two agree within G9_LOSS and G9_GRADIENT. Under one that computes in
+    bf16 the output layer's weight gradient is summed chunk by chunk, each partial rounded to bf16, and may differ by
+    that rounding: each gradient, and the loss, may then move G9_ROUNDING times as far as the contract itself moves it
+    — the same step against its fp32 twin's on the same weights — or the fp32 bounds where those are larger. `margin`
+    is the worst gradient's share of what it is allowed. Imported here to keep the loop free of onboarding."""
+    from kilearn import loop
+
+    entry = HEADS.get(km.architecture(model))
+    if entry is None:
+        return {"passed": False, "skipped": "no output-layer split declared (HEADS)"}
+    try:
+        twin = _fp32_twin(precision)
+    except ValueError as error:
+        # A contract a package defines may have no fp32 sibling (params.sibling). Its own rounding cannot be measured,
+        # so no bound for the chunked head's can be set: G9 is not passed, and the gate goes on (G9 is not required).
+        return {"passed": False, "skipped": f"no fp32 twin to measure the contract's own rounding against: {error}",
+                "split": dict(entry)}
+    g = torch.Generator().manual_seed(0)
+    ids = torch.randint(0, model.config.vocab_size, (2, 17), generator=g)
+    mask = torch.ones(2, 16, dtype=torch.bool)
+    mask[:, :5] = False  # a prompt: 22 loss positions of 32
+    batch = ks.Batch(ids[:, :-1], ids[:, 1:], mask)
+    model.train()
+    for p in model.parameters():
+        p.requires_grad_(True)
+    scaled = model.get_submodule(entry["head"]).register_forward_hook(lambda module, args, out: out * G9_SCALE)
+
+    def measured(contract, head_chunk):
+        model.zero_grad(set_to_none=True)
+        loss = loop.step_loss(model, [batch], [ks.CrossEntropy()], precision=contract, head_chunk=head_chunk)
+        return loss["loss"]["ce"], {n: p.grad.detach().float().clone() for n, p in model.named_parameters()
+                                    if p.grad is not None}
+
+    def apart(a, b) -> tuple[float, dict[str, float]]:  # the losses' and each gradient's relative distance
+        (la, ga), (lb, gb) = a, b
+        return abs(la - lb) / max(abs(la), 1.0), {n: float((ga[n] - gb[n]).abs().max()
+                                                         / ga[n].abs().max().clamp_min(1e-30)) for n in ga if n in gb}
+
+    try:
+        whole, chunked = measured(precision, None), measured(precision, 5)
+        own = apart(whole, measured(twin, None)) if twin is not None else (0.0, {})
+    finally:
+        scaled.remove()
+        model.zero_grad(set_to_none=True)
+    same = whole[1].keys() == chunked[1].keys()
+    loss, gradients = apart(whole, chunked)
+    allowed = {n: max(G9_GRADIENT, G9_ROUNDING * own[1].get(n, 0.0)) for n in gradients}
+    margin = max((gradients[n] / allowed[n] for n in gradients), default=0.0)
+    return {"passed": same and loss <= max(G9_LOSS, G9_ROUNDING * own[0]) and margin <= 1.0, "loss": loss,
+            "gradient": max(gradients.values(), default=0.0), "margin": margin, "same_parameters": same,
+            **({"twin": twin} if twin is not None else {}),
+            "probe": {"rows": 2, "positions": 16, "scored": 22, "chunk": 5, "scale": G9_SCALE}, "split": dict(entry)}
+
+
+def certifies_head(record: dict) -> bool:
+    """The chunked head is allowed only if every piece of evidence shows the architecture's output-layer split, as it
+    is declared now (HEADS), computing what the model's own forward does (G9)."""
+    entry = HEADS.get(record.get("architecture")) if isinstance(record, dict) else None
+    evidence = record.get("evidence") if isinstance(record, dict) else None
+    return (entry is not None and isinstance(evidence, dict) and bool(evidence)
+            and all(isinstance(e, dict) and isinstance(e.get("gates"), dict)
+                    and isinstance(e["gates"].get("G9"), dict) and e["gates"]["G9"].get("passed") is True
+                    and e["gates"]["G9"].get("split") == entry
+                    for e in evidence.values()))
+
+
 # --- the gate and the record -----------------------------------------------------------------------------------
 
 
@@ -960,6 +1095,11 @@ def gate(checkpoint: str | Path, precision: str, *, source: str, records: Path |
             if kp.contract(precision).tables is not None:
                 w2.install_tables(model, *tables(model, precision), kp.contract(precision).tables)
         gates["G7"] = g7(model) if gates["G1"]["passed"] else {"passed": False, "skipped": "G1 failed"}
+        # G9 before G8: it changes no weight, and it compares the two heads on the weights as loaded. After G8 has fit
+        # the probe, the output layer's gradient is a sum that nearly cancels, and fp32's rounding of it is no longer
+        # small against what is left.
+        gates["G9"] = (g9(model, precision=precision) if gates["G1"]["passed"]
+                       else {"passed": False, "skipped": "G1 failed"})
         gates["G8"] = g8(model, reference, precision=precision) if gates["G1"]["passed"] else {"passed": False, "skipped": "G1 failed"}
     evidence[source] = {
         "config_sha256": hashlib.sha256((checkpoint / "config.json").read_bytes()).hexdigest(), "pins": pins(),

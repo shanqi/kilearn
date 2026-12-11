@@ -113,6 +113,26 @@
      "no_gradient": [],
      "passed": true,
      "reference": 2.6114
+    },
+    "G9": {
+     "gradient": 0.0017328559188172221,
+     "loss": 0.0,
+     "margin": 0.1862750365449231,
+     "passed": true,
+     "probe": {
+      "chunk": 5,
+      "positions": 16,
+      "rows": 2,
+      "scale": 64.0,
+      "scored": 22
+     },
+     "same_parameters": true,
+     "split": {
+      "backbone": "model",
+      "head": "lm_head",
+      "softcap": null
+     },
+     "twin": "w2-h32-v4-fp32"
     }
    },
    "measured_on": {
@@ -202,6 +222,26 @@
      "no_gradient": [],
      "passed": true,
      "reference": 2.512
+    },
+    "G9": {
+     "gradient": 0.006599632557481527,
+     "loss": 0.0,
+     "margin": 0.16138483293076142,
+     "passed": true,
+     "probe": {
+      "chunk": 5,
+      "positions": 16,
+      "rows": 2,
+      "scale": 64.0,
+      "scored": 22
+     },
+     "same_parameters": true,
+     "split": {
+      "backbone": "model",
+      "head": "lm_head",
+      "softcap": null
+     },
+     "twin": "w2-h32-v4-fp32"
     }
    },
    "measured_on": {

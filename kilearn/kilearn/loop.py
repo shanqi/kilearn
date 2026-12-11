@@ -13,6 +13,7 @@ from typing import Any, Callable, Iterable, Iterator, Sequence
 import torch
 from torch import nn
 from torch.nn import functional as F
+from torch.utils.checkpoint import checkpoint as _checkpoint
 
 from kilearn import contributions
 from kilearn import onboard
@@ -20,8 +21,8 @@ from kilearn import params as kp
 from kilearn import signals as ks
 from kilearn.signals import Batch, Signal, check_batch, check_fields, check_finite
 
-__all__ = ["Run", "StepMetrics", "clip_and_quarantine", "scores", "start", "step", "step_loss", "token_logprobs",
-           "train"]
+__all__ = ["Run", "StepMetrics", "check_head_chunk", "clip_and_quarantine", "scores", "start", "step", "step_loss",
+           "token_logprobs", "train"]
 
 
 @dataclass(frozen=True)
@@ -86,8 +87,9 @@ def segment_masks(config, segment_ids: torch.Tensor) -> tuple[torch.Tensor | dic
     return masks, positions
 
 
-def _logits(model: nn.Module, batch: Batch) -> torch.Tensor:
-    """The shared forward: [B, T, vocabulary] logits, with the packed row's masks and positions where it has them."""
+def _forward_inputs(model: nn.Module, batch: Batch) -> dict:
+    """What every forward of the batch is given beside its input IDs: the packed row's masks and positions where it
+    has them. The labels are checked here, before any forward."""
     if batch.input_ids.ndim != 2 or batch.labels.shape != batch.input_ids.shape:
         raise ValueError("labels must match the input_ids shape [B, T]")
     if batch.labels.dtype != torch.long:
@@ -98,6 +100,12 @@ def _logits(model: nn.Module, batch: Batch) -> torch.Tensor:
             raise ValueError("segment_ids must match input_ids [B, T]")
         kwargs["attention_mask"], kwargs["position_ids"] = segment_masks(getattr(model, "config", None),
                                                                          batch.fields["segment_ids"])
+    return kwargs
+
+
+def _logits(model: nn.Module, batch: Batch) -> torch.Tensor:
+    """The shared forward: [B, T, vocabulary] logits, with the packed row's masks and positions where it has them."""
+    kwargs = _forward_inputs(model, batch)
     logits = model(input_ids=batch.input_ids, **kwargs).logits
     if logits.ndim != 3 or logits.shape[:2] != batch.labels.shape:
         raise ValueError("logits must match the labels shape [B, T] with a vocabulary axis")
@@ -200,6 +208,181 @@ def _scores_with_reference(model: nn.Module, batch: Batch, *, teacher_at: Sequen
         return selected, sparse, ks.Reference(selected, reference.to(selected.device), exact)
 
 
+# --- the chunked head: scores at the positions a step trains, a few rows at a time -------------------------------
+#
+# The scorers above make the logits of every position of every row, [B, T, V], and keep their float32 log-softmax
+# until the backward pass: at a vocabulary of 250,000 that is a gigabyte per thousand positions, twice, most of it at
+# positions no signal weighs (a prompt, padding). With `head_chunk` a step runs the network that feeds the output layer
+# (onboard.HEADS) on the whole batch, picks the hidden states of the positions some signal weighs, and applies the
+# model's own output layer to them `head_chunk` rows at a time. Each chunk's logits and log-softmax are made again in
+# the backward pass (activation checkpointing), so a step holds one chunk's, [head_chunk, V], not the batch's. A
+# position no signal weighs is not scored: it holds 0, and its per-token loss is 0 whatever a signal makes of that.
+# The split is certified per architecture and contract by the gate (G9): the step's loss and every gradient as the
+# model's own forward gives them.
+
+
+def check_head_chunk(head_chunk) -> None:
+    """None scores the whole vocabulary at every position (the model's own forward); a positive integer is the rows
+    of the chunked head."""
+    if head_chunk is not None and (isinstance(head_chunk, bool) or not isinstance(head_chunk, int) or head_chunk < 1):
+        raise ValueError(f"head_chunk is None (every position scored by the model's own forward) or a positive number "
+                         f"of rows, got {head_chunk!r}")
+
+
+def _split(model: nn.Module, *, exact_reference: bool):
+    """The network that feeds the output layer, the output layer, and the final logit cap, as the architecture
+    declares them (onboard.head_split). Refused where the chunked head would not score what the model does."""
+    from kilearn import adapters  # adapters imports params and model, never the loop; kept local all the same
+
+    backbone, head, softcap = onboard.head_split(model)
+    if isinstance(head, adapters.BankLinear):
+        raise ValueError("the output layer carries an adapter bank, which routes by [B, T] position; the chunked head "
+                         "gives it loss positions only: train without head_chunk")
+    if exact_reference and isinstance(head, adapters.LoRALinear):
+        raise ValueError("the exact reference KL with head_chunk scores the reference's output layer chunk by chunk "
+                         "inside the policy's backward, and this output layer carries an adapter the reference sets "
+                         "otherwise: use the k3 form, or train without head_chunk")
+    return backbone, head, softcap
+
+
+def _capped(logits: torch.Tensor, softcap: float | None) -> torch.Tensor:
+    """The final logit cap as the model's own forward applies it, in the output layer's dtype: tanh(x / cap) · cap."""
+    if softcap is None:
+        return logits
+    return torch.tanh(logits / softcap) * softcap
+
+
+def _hidden(model: nn.Module, backbone: nn.Module, batch: Batch) -> torch.Tensor:
+    """The last hidden states [B, T, H], from the same inputs the model's own forward is given."""
+    kwargs = _forward_inputs(model, batch)
+    hidden = backbone(input_ids=batch.input_ids, **kwargs).last_hidden_state
+    if hidden.ndim != 3 or hidden.shape[:2] != batch.labels.shape:
+        raise ValueError("the hidden states must match the labels shape [B, T] with a feature axis")
+    return hidden
+
+
+def _vocabulary(head: nn.Module, hidden: torch.Tensor, device: torch.device) -> int:
+    """The output layer's width, read from the layer itself on no rows."""
+    with torch.no_grad():
+        return head(hidden.new_zeros((0, hidden.shape[-1])).to(device)).shape[-1]
+
+
+def _head_device(head: nn.Module, fallback: torch.device) -> torch.device:
+    """Where the output layer is: a model split over devices may keep it apart from its last layer."""
+    weight = next(head.parameters(), None)
+    return fallback if weight is None else weight.device
+
+
+def _head_scores(head: nn.Module, softcap: float | None, rows: torch.Tensor, labels: torch.Tensor,
+                 reference_rows: torch.Tensor | None, teacher: tuple, teacher_at: tuple):
+    """One chunk of scored positions: the model's own output layer on their hidden states [n, H], and from its logits
+    what the scorers give at those positions — log p(label) [n], the exact KL to the reference [n] when its hidden
+    states are given, and the student's (log-probabilities [n, K], tail [n]) of the teacher's IDs at each temperature
+    of `teacher_at`. The same operations, in the same order, as the scorers above."""
+    logits = _capped(head(rows), softcap)
+    logprobs = torch.log_softmax(logits.float(), dim=-1)
+    selected = -F.nll_loss(logprobs, labels, reduction="none")
+    exact = None
+    if reference_rows is not None:
+        with torch.no_grad():
+            reference = torch.log_softmax(_capped(head(reference_rows), softcap).float(), dim=-1)
+        # Detached as in _scores_with_reference: exactly zero gradient where the policy is the reference.
+        exact = (logprobs.exp() * (logprobs - reference).detach()).sum(-1)
+    sparse = []
+    for t in teacher_at:
+        ids, teacher_logprobs, tail, temperature = teacher
+        part = ks.student_at(logits, ks.Teacher(ids, teacher_logprobs, tail, temperature), t,
+                             logprobs if t == 1.0 else None)
+        sparse.append((part.logprobs, part.tail))
+    return selected, exact, sparse
+
+
+def _chunks(total: int, head_chunk: int) -> list[slice]:
+    """The chunks of `total` scored positions; one empty chunk when there are none, so that a micro-batch no signal
+    weighs still runs the output layer and gives every parameter it reaches a gradient (zero), as the model's own
+    forward does."""
+    return [slice(start, start + head_chunk) for start in range(0, max(total, 1), head_chunk)]
+
+
+def _placed(scored: torch.Tensor, values: torch.Tensor) -> torch.Tensor:
+    """`values` of the scored positions, in their row-major order, at those positions of a zero tensor [B, T, ...]."""
+    shape = (*scored.shape, *values.shape[1:])
+    where = scored.reshape(*scored.shape, *(1,) * (values.dim() - 1)).expand(shape)
+    return values.new_zeros(shape).masked_scatter(where, values)
+
+
+def _reference_chunked(model: nn.Module, batch: Batch, scored: torch.Tensor, *, params: kp.Whole, precision: str,
+                       full: bool, start: dict | None, head_chunk: int):
+    """`_reference_scores` with the chunked head: the reference's log-probability of each scored label [B, T] (0
+    elsewhere), and with `full` its hidden states at the scored positions [N, H] — what the exact KL recomputes the
+    reference's distribution from, chunk by chunk, instead of the reference's [N, V] log-softmax held to the
+    backward pass."""
+    from kilearn import adapters
+
+    reference = adapters.disabled(model) if start is None else adapters.at(model, start)
+    with torch.no_grad(), reference, params.bind(model, batch), kp.compute(
+            precision, model, onboard.fp32_modules(model, precision), onboard.lowered(model, precision)):
+        backbone, head, softcap = _split(model, exact_reference=full)
+        hidden = _hidden(model, backbone, batch)
+        device = _head_device(head, hidden.device)
+        rows = hidden[scored.to(hidden.device)].to(device)
+        labels = batch.labels[scored.to(batch.labels.device)].to(device)
+        selected = torch.cat([_head_scores(head, softcap, rows[part], labels[part], None, (), ())[0]
+                              for part in _chunks(rows.shape[0], head_chunk)])
+        home = batch.labels.device
+        return _placed(scored.to(home), selected.to(home)), (rows if full else None)
+
+
+def _chunked_scores(model: nn.Module, batch: Batch, scored: torch.Tensor, *, teacher_at: Sequence[float],
+                    params: kp.Whole, precision: str, head_chunk: int, reference_rows: torch.Tensor | None = None):
+    """The policy's scores of one micro-batch with the chunked head, at the `scored` positions [B, T] and 0 elsewhere:
+    log p(label) [B, T], the student's `Sparse` at each temperature of `teacher_at`, and with `reference_rows` (from
+    `_reference_chunked`) the exact KL to the reference [B, T]. The checks of `scores`, on the whole batch: a
+    teacher's IDs and every label are in the vocabulary at every position, masked ones included."""
+    for t in teacher_at:
+        ks.check_teacher(batch, t)
+    if "segment_ids" in batch.fields and not onboard.certifies_packing(onboard.require(model, precision)):
+        raise ValueError("this architecture's support record does not certify segment isolation (G7)")
+    with params.bind(model, batch), kp.compute(precision, model, onboard.fp32_modules(model, precision),
+                                                onboard.lowered(model, precision)):
+        backbone, head, softcap = _split(model, exact_reference=reference_rows is not None)
+        hidden = _hidden(model, backbone, batch)
+        device = _head_device(head, hidden.device)
+        vocabulary = _vocabulary(head, hidden, device)
+        if bool(((batch.labels < 0) | (batch.labels >= vocabulary)).any()):
+            raise ValueError("labels must contain token IDs in the vocabulary, including masked positions")
+        teacher = ()
+        if teacher_at:
+            whole = batch.teacher
+            if bool((whole.ids >= vocabulary).any()):
+                raise ValueError(f"teacher ids must be token IDs in the student's vocabulary of {vocabulary}")
+            if whole.ids.shape[-1] == vocabulary and bool((whole.tail > 0).any()):
+                raise ValueError("the teacher lists every id of the vocabulary and still has a tail")
+            at = scored.to(whole.ids.device)
+            teacher = (whole.ids[at].to(device), whole.logprobs[at].to(device), whole.tail[at].to(device),
+                       whole.temperature)
+        rows = hidden[scored.to(hidden.device)].to(device)
+        labels = batch.labels[scored.to(batch.labels.device)].to(device)
+        pieces = []
+        for part in _chunks(rows.shape[0], head_chunk):
+            chunk_teacher = tuple(x[part] for x in teacher[:3]) + teacher[3:] if teacher else ()
+            pieces.append(_checkpoint(
+                _head_scores, head, softcap, rows[part], labels[part],
+                None if reference_rows is None else reference_rows[part], chunk_teacher, tuple(teacher_at),
+                use_reentrant=False))
+        # Back on the batch's device, where the step's weights are: an output layer on another device than its
+        # network (a model split over two) scores there, and the loss is assembled here.
+        home = batch.labels.device
+        place = scored.to(home)
+        joined = lambda values: torch.cat(values).to(home)
+        selected = _placed(place, joined([p[0] for p in pieces]))
+        exact = None if reference_rows is None else _placed(place, joined([p[1] for p in pieces]))
+        sparse = {t: ks.Sparse(_placed(place, joined([p[2][i][0] for p in pieces])),
+                               _placed(place, joined([p[2][i][1] for p in pieces])))
+                  for i, t in enumerate(teacher_at)}
+        return selected, sparse, exact
+
+
 def _normaliser(signal: Signal, weights: Sequence[dict], groups: Sequence[torch.Tensor], n: int) -> torch.Tensor:
     """The denominator for one signal in each of `n` groups over the whole step — from the batch alone, before any
     forward pass."""
@@ -216,7 +399,7 @@ def _normaliser(signal: Signal, weights: Sequence[dict], groups: Sequence[torch.
 
 def step_loss(model: nn.Module, micro_batches: Sequence[Batch], signals: Sequence[Signal],
               params: kp.Whole = kp.Full(), precision: str = "fp32", packing: bool = False, *,
-              totals: dict | None = None, start: dict | None = None) -> dict:
+              totals: dict | None = None, start: dict | None = None, head_chunk: int | None = None) -> dict:
     """Run forward and backward over one optimizer step. The one visible place loss is aggregated.
 
     Each signal is normalised by its own total weight over the whole step, counted before the first forward pass,
@@ -231,7 +414,12 @@ def step_loss(model: nn.Module, micro_batches: Sequence[Batch], signals: Sequenc
 
     `start` is where the run began (`adapters.snapshot`, carried as `Run.reference_start`): a reference KL against
     "start" is scored with the adapter set to it. Such a signal without it is refused before any forward pass.
+
+    `head_chunk` (None: every position, the model's own forward) scores only the positions some signal weighs, the
+    output layer applied `head_chunk` rows at a time (the chunked head, above): the same loss and gradients, without
+    the batch's [B, T, V] log-softmax held to the backward pass. A run takes it from what admitted it (G9, `start`).
     """
+    check_head_chunk(head_chunk)
     if not micro_batches:
         raise ValueError("a step needs at least one micro-batch")
     names = [s.name for s in signals]
@@ -309,7 +497,26 @@ def step_loss(model: nn.Module, micro_batches: Sequence[Batch], signals: Sequenc
     forms = {s.reference for s in signals if getattr(s, "reference", None) is not None and totals[s.name].any()}
     for batch, w, g in zip(micro_batches, weights, groups):
         ref = None
-        if forms:
+        scored = None
+        if head_chunk is not None:
+            # The positions some signal weighs: the loss is Σ per-token loss × weight, so nothing else enters it.
+            scored = torch.zeros(batch.labels.shape, dtype=torch.bool, device=batch.labels.device)
+            for value in w.values():
+                scored |= value.detach().to(scored.device) > 0
+        if forms and scored is not None:
+            reference, reference_rows = _reference_chunked(model, batch, scored, params=params, precision=precision,
+                                                           full="exact" in forms,
+                                                           start=start if "start" in against else None,
+                                                           head_chunk=head_chunk)
+            tlp, sparse, exact = _chunked_scores(model, batch, scored, teacher_at=teacher_at, params=params,
+                                                 precision=precision, head_chunk=head_chunk,
+                                                 reference_rows=reference_rows)
+            ref = ks.Reference(tlp, reference.to(tlp.device), exact)
+            del reference_rows
+        elif scored is not None:
+            tlp, sparse, _ = _chunked_scores(model, batch, scored, teacher_at=teacher_at, params=params,
+                                             precision=precision, head_chunk=head_chunk)
+        elif forms:
             reference, reference_full = _reference_scores(model, batch, params=params, precision=precision,
                                                           full="exact" in forms,
                                                           start=start if "start" in against else None)
@@ -334,6 +541,10 @@ def step_loss(model: nn.Module, micro_batches: Sequence[Batch], signals: Sequenc
                 if per_token.shape != batch.labels.shape:  # a [B, 1] loss would broadcast over every weighted token
                     raise ValueError(f"signal {s.name!r} loss must be per token, [B, T] like the labels "
                                      f"{list(batch.labels.shape)}, got {list(per_token.shape)}")
+                if scored is not None:
+                    # An unscored position holds 0 for its scores, and a signal may make anything of that (exp of a
+                    # large ratio): its loss is 0 there, as its weight is, so no inf × 0 reaches the step's sums.
+                    per_token = torch.where(scored.to(per_token.device), per_token, 0.0)
                 excluded = s.excluded(tlp, batch)
                 if excluded.shape != batch.labels.shape or excluded.dtype != torch.bool:
                     raise ValueError(f"signal {s.name!r} excluded() must be a bool [B, T] tensor like the labels")
@@ -420,11 +631,15 @@ class Run:
     # adapters.snapshot of the adapter as the run began, for a reference KL against "start". A resumed run is given
     # the original start again (a snapshot of the adapter it began from), not the adapter it resumes.
     reference_start: dict | None = None
+    # The chunked head's rows (step_loss), or None for the model's own forward: set by start() where what admitted the
+    # run certifies it (G9).
+    head_chunk: int | None = None
 
 
 def start(model: nn.Module, params: kp.Whole, precision: str, optimizer: torch.optim.Optimizer, *,
           start_step: int = 0, quarantined: Iterable[str] = (),
-          admit: Callable[[nn.Module, str], Any] | None = None, packing: bool | None = None) -> Run:
+          admit: Callable[[nn.Module, str], Any] | None = None, packing: bool | None = None,
+          head_chunk: int | None = None) -> Run:
     """Every check a run needs before its first step: the precision contract, admission, the trainable parameters,
     and an optimizer that holds all of them.
 
@@ -442,9 +657,15 @@ def start(model: nn.Module, params: kp.Whole, precision: str, optimizer: torch.o
     `onboard.certifies_packing`), so an injected policy that returns anything else admits unpacked rows only. None
     packs exactly when the record certifies it; False refuses packed rows whatever the record says; True requires the
     certification and refuses to start without it. A caller can narrow packing, never widen it.
+
+    `head_chunk` scores each step at the positions its signals weigh only, the output layer applied that many rows at
+    a time (step_loss); None scores every position with the model's own forward. Like packing, only what admitted the
+    run can allow it: the returned record must certify the architecture's output-layer split (G9,
+    `onboard.certifies_head`), or the run is refused before anything changes.
     """
     if packing is not None and type(packing) is not bool:
         raise ValueError(f"packing is None, True or False, got {packing!r}")
+    check_head_chunk(head_chunk)
     kp.assert_realized(model, precision)
     if admit is None:
         # an architecture is supported only while its gate passes on these pins
@@ -455,6 +676,10 @@ def start(model: nn.Module, params: kp.Whole, precision: str, optimizer: torch.o
     if packing and not certified:
         raise ValueError("packing=True, and what admitted this run does not certify segment isolation (G7): "
                          "train unpacked rows, or admit the run with a record whose every gate run passed G7")
+    if head_chunk is not None and not onboard.certifies_head(record):
+        raise ValueError("head_chunk is set, and what admitted this run does not certify the architecture's "
+                         "output-layer split (G9): train with head_chunk=None, or admit the run with a record whose "
+                         "every gate run passed G9 under the split declared now (onboard.HEADS)")
     trainable = params.apply(model)
     if not trainable:
         raise ValueError("no parameters to train")
@@ -484,7 +709,7 @@ def start(model: nn.Module, params: kp.Whole, precision: str, optimizer: torch.o
                          "build the optimizer after params.apply(model)")
     model.train()
     return Run(params, precision, certified if packing is None else packing, start_step, quarantined,
-               admission=record, contributions=contributions.load())
+               admission=record, contributions=contributions.load(), head_chunk=head_chunk)
 
 
 def step(model: nn.Module, run: Run, micro_batches: Sequence[Batch], signals: Sequence[Signal],
@@ -495,7 +720,7 @@ def step(model: nn.Module, run: Run, micro_batches: Sequence[Batch], signals: Se
     check_max_grad_norm(max_grad_norm)
     optimizer.zero_grad(set_to_none=True)
     out = step_loss(model, micro_batches, signals, run.params, run.precision, run.packing, totals=totals,
-                    start=run.reference_start)
+                    start=run.reference_start, head_chunk=run.head_chunk)
     norm, new = clip_and_quarantine(model, run, max_grad_norm=max_grad_norm)
     optimizer.step()  # a parameter with no gradient — an absent or quarantined partition — is left untouched
     metrics = StepMetrics(step=run.next_step, loss=out["loss"], weight=out["weight"], grad_norm=norm, quarantined=new,
@@ -517,8 +742,10 @@ def train(
     max_grad_norm: float | None = None,
     start_step: int = 0,
     quarantined: Iterable[str] = (),
+    head_chunk: int | None = None,
 ) -> list[StepMetrics]:
     check_max_grad_norm(max_grad_norm)  # before start() changes which parameters train
-    run = start(model, params, precision, optimizer, start_step=start_step, quarantined=quarantined)
+    run = start(model, params, precision, optimizer, start_step=start_step, quarantined=quarantined,
+                head_chunk=head_chunk)
     return [step(model, run, [next(data) for _ in range(micro_batches)], signals, optimizer, max_grad_norm=max_grad_norm)
             for _ in range(steps)]

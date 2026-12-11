@@ -249,9 +249,10 @@ class TorchBackend:
         assert_base_dtype(model, loaded.base_dtype, islands)  # before start(): it freezes quarantined partitions
         # kilearn's loop.start: the precision contract (a base held in bf16 by kilearn's held rule), admission through the
         # caller's policy and support records, quarantine, and an optimizer holding every trainable parameter.
-        # Rows are never packed here (packing=False), whatever the record certifies.
+        # Rows are never packed here (packing=False), whatever the record certifies. The chunked head is the recipe's
+        # run option, and start() takes it only where the record certifies it (G9).
         run = loop.start(model, choice, precision, opt, start_step=start_step, quarantined=quarantined,
-                         admit=admit, packing=False)
+                         admit=admit, packing=False, head_chunk=options.head_chunk)
         assert_config_identity(model, loaded.manifest)  # nothing above may edit the config (use_cache once did)
         return Session(loaded=loaded, params=choice, precision=precision, optimizer=opt, run=run,
                        trainable=sorted(trainable), admission=run.admission)

@@ -109,7 +109,7 @@
       "second": 1032,
       "sliding_window": 1024
      },
-     "vs_alone": 2.384185791015625e-06
+     "vs_alone": 2.86102294921875e-06
     },
     "G8": {
      "final_loss": 0.0586,
@@ -117,18 +117,37 @@
      "no_gradient": [],
      "passed": true,
      "reference": 0.0586
+    },
+    "G9": {
+     "gradient": 2.9643683063795834e-08,
+     "loss": 0.0,
+     "margin": 2.9643683063795834e-05,
+     "passed": true,
+     "probe": {
+      "chunk": 5,
+      "positions": 16,
+      "rows": 2,
+      "scale": 64.0,
+      "scored": 22
+     },
+     "same_parameters": true,
+     "split": {
+      "backbone": "model",
+      "head": "lm_head",
+      "softcap": "final_logit_softcapping"
+     }
     }
    },
    "measured_on": {
-    "cpu": "Apple M5",
+    "cpu": "Apple M5 Max",
     "machine": "arm64",
     "system": "Darwin",
-    "threads": 4
+    "threads": 6
    },
    "passed": true,
    "pins": {
     "safetensors": "0.8.0",
-    "torch": "2.14.0+default",
+    "torch": "2.14.0",
     "transformers": "5.17.0"
    },
    "scope": {

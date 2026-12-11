@@ -83,7 +83,7 @@ def accumulate(backend: TorchBackend, session: Session, batches: Sequence[Batch]
         return {"weight": 0.0, "loss": 0.0, "masked": 0.0}
     run = session.run
     out = loop.step_loss(session.loaded.model, [backend._to_device(b) for b in batches], signals, run.params,
-                         run.precision, run.packing)
+                         run.precision, run.packing, head_chunk=run.head_chunk)
     return {"weight": float(out["weight"][name]), "loss": float(out["loss"][name]),
             "masked": float(out["masked"][name])}
 

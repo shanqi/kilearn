@@ -29,7 +29,7 @@ Around them:
 | `kilearn.adapters` | LoRA and the adapter bank (K adapters in one loop) as `params` choices; PEFT-layout export; attach pinned to its base; `disabled(model)`, every adapter off inside a block (the reference policy of `ReferenceKL`) |
 | `kilearn.manifest` | every artifact's identity, lineage and reference; the differ |
 | `kilearn.fingerprint` | training-side logprobs every runtime must reproduce |
-| `kilearn.onboard` | the onboarding gate (G0, G1, G7, G8), release wrappers, and the support record `train()` requires |
+| `kilearn.onboard` | the onboarding gate (G0, G1, G7, G8, G9), release wrappers, and the support record `train()` requires |
 | `kilearn.contributions` | contracts and support records an installed package contributes through the `kilearn.contracts` entry point: registered under the package's name, its records searched after kilearn's own; a package that fails to load stops kilearn |
 | `kilearn.spec` | the interface as data: params, signals and batches round-trip through JSON (D2: keeps a training API possible) |
 | `kilearn.codec` | the codec (F5): one tokenizer and one chat template pinned by hash; turns → tokens with loss spans, located by position, verified by re-tokenising |
@@ -212,6 +212,15 @@ this repository, and CONTRIBUTING lists what each covers. Runnable examples are 
   linear-attention recurrence runs across the boundary (7.3 nats on the 0.8B-Base weights), so `train()` refuses
   packed rows there, and on Qwen 4 for the same reason. Batches of whole rows up to a positions budget are not
   packing in this sense and run on every architecture.
+- The chunked head (`head_chunk`, a run option). A step scores only the positions its signals weigh: the network
+  that feeds the output layer runs on the whole batch, and the output layer (with Gemma 4's logit cap) is applied to
+  the weighed positions a few rows at a time, each chunk made again in the backward pass. A step then holds one
+  chunk's logits, not two float32 `[B, T, V]` tensors; for the exact reference KL the reference is kept as its hidden
+  states. The split each architecture declares (`onboard.HEADS`) is measured on every record (G9): the loss and every
+  gradient of one step against the model's own forward, with logits scaled into the range the cap bends. In fp32 they
+  agree within 1e-5 (loss) and 1e-3 (gradients); under bf16 the output layer's weight gradient is rounded chunk by
+  chunk, and each gradient may move twice what the contract itself moves it against fp32. Not with an adapter bank on
+  the output layer, nor with the exact reference KL when the output layer carries a LoRA (both refused).
 - The adapter bank. K adapters train in one loop with no special case in it. Adapter A in a bank of 1, 8 or 32 is
   bit-for-bit A trained alone on the same batches; a slot absent from a step does not move; a diverging slot is
   quarantined while the others train on, unaffected; an exported slot attaches as an ordinary adapter. The negative

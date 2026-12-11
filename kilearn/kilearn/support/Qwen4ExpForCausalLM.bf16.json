@@ -142,6 +142,26 @@
      "no_gradient_declared": 3,
      "passed": true,
      "reference": 0.0079
+    },
+    "G9": {
+     "gradient": 0.00307558779604733,
+     "loss": 0.0,
+     "margin": 0.21738811815047707,
+     "passed": true,
+     "probe": {
+      "chunk": 5,
+      "positions": 16,
+      "rows": 2,
+      "scale": 64.0,
+      "scored": 22
+     },
+     "same_parameters": true,
+     "split": {
+      "backbone": "model",
+      "head": "lm_head",
+      "softcap": null
+     },
+     "twin": "fp32"
     }
    },
    "measured_on": {

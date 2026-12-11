@@ -445,3 +445,30 @@ def test_prepare_admits_through_the_callers_admit_and_its_refusal_stops_the_run(
     with pytest.raises(onboard.NotOnboarded, match="refused by the caller"):
         backend.prepare(backend.load(tiny_base, base_dtype="fp32"), params=FULL, precision="fp32", optimizer=OPT,
                         admit=refuse)
+
+
+def test_the_head_chunk_run_option_reaches_the_run_and_trains_as_the_models_own_forward(tiny_base, admit):
+    """`run_options.head_chunk` is taken by kilearn's start() through the run's record (gated with G9 in the session):
+    the output layer then sees chunks of at most that many rows, and three steps train as the model's own forward
+    trains them."""
+    backend = backend_for("torch:cpu")
+    batch = collate([([3, 4, 5, 6, 7, 8], [False, False, True, True, True, True])] * 2)
+
+    def trained(run_options):
+        session = backend.prepare(backend.load(tiny_base, base_dtype="fp32"), params=LORA, precision="fp32",
+                                  optimizer=OPT, admit=admit, run_options=run_options)
+        rows = []
+        hook = session.loaded.model.lm_head.register_forward_hook(
+            lambda m, args, out: rows.append(args[0].shape[0] if args[0].dim() == 2 else None))
+        try:
+            losses = [backend.step(session, [batch], [ks.CrossEntropy()], max_grad_norm=1.0, lr=1e-2).loss["ce"]
+                      for _ in range(3)]
+        finally:
+            hook.remove()
+        return session, losses, rows
+
+    chunked, chunked_losses, rows = trained({"head_chunk": 3})
+    whole, whole_losses, whole_rows = trained(None)
+    assert chunked.run.head_chunk == 3 and whole.run.head_chunk is None
+    assert rows and None not in rows and max(rows) == 3 and set(whole_rows) == {None}
+    assert chunked_losses == pytest.approx(whole_losses, rel=1e-5) and chunked_losses[-1] < chunked_losses[0]

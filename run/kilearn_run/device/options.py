@@ -35,6 +35,7 @@ from typing import Iterable, Iterator, Mapping, Sequence
 import torch
 from torch import nn
 
+from kilearn import loop
 from kilearn import model as km
 
 __all__ = ["RunOptions", "SDP_BACKENDS", "compile_modules", "rotary_angles_in_fp32"]
@@ -91,6 +92,10 @@ class RunOptions:
     mps_low_watermark: float | None = None
     # Hand the MPS pool's unused buffers back around a step (`around_step`); MPS only.
     mps_pool_trim: bool = False
+    # The chunked head (kilearn.loop.step_loss): each step scores only the positions its signals weigh, the output
+    # layer applied this many rows at a time; None: the model's own forward at every position. kilearn's loop.start
+    # takes it only where the run's support record certifies the architecture's output-layer split (G9).
+    head_chunk: int | None = None
 
     def __post_init__(self):
         if self.recompute is not None and not isinstance(self.recompute, km.Recompute):
@@ -109,6 +114,7 @@ class RunOptions:
         if self.allocator is not None and (not isinstance(self.allocator, str) or not self.allocator.strip()):
             raise ValueError(f"allocator is the allocator's settings as a string, got {self.allocator!r}")
         object.__setattr__(self, "compile", _names(self.compile, "compile"))
+        loop.check_head_chunk(self.head_chunk)
         high = _ratio(self.mps_high_watermark, "mps_high_watermark")
         low = _ratio(self.mps_low_watermark, "mps_low_watermark")
         if high is not None and low is not None and high and low > high:
