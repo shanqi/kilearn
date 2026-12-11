@@ -17,11 +17,11 @@ import importlib
 
 _LAZY = {
     "RunOptions": "options", "SDP_BACKENDS": "options", "compile_modules": "options",
-    "rotary_angles_in_fp32": "options", "Backend": "base", "Loaded": "base", "Session": "base",
+    "gated_delta_by_blocks": "options", "rotary_angles_in_fp32": "options", "Backend": "base", "Loaded": "base", "Session": "base",
 }
 
 __all__ = ["Backend", "Loaded", "RunOptions", "SDP_BACKENDS", "Session", "backend_for", "compile_modules",
-           "first_device", "rotary_angles_in_fp32"]
+           "first_device", "gated_delta_by_blocks", "rotary_angles_in_fp32"]
 
 
 def __getattr__(name: str):

@@ -420,6 +420,7 @@ canonical form.
 | `allocator` | `None` | the process, CUDA only | the CUDA caching allocator's settings (`"expandable_segments:True"`), set as `PYTORCH_ALLOC_CONF` |
 | `compile` | `()` | the model | the module classes whose forward `torch.compile` fuses, one compiled function a class |
 | `mps_fp32_rotary` | `False` | the model, MPS only | rotary embeddings computed with MPS autocast off, as on CUDA |
+| `mps_gated_delta_blocks` | `False` | the model, MPS only | the gated delta rule of linear-attention layers (Qwen 3.5, Qwen 4) solves each chunk by a block inverse instead of `torch.linalg.solve_triangular`, which is slow on MPS (`gated_delta_by_blocks`) |
 | `mps_high_watermark`, `mps_low_watermark` | `None` | the process, MPS only | the MPS allocator's watermarks, as fractions of `torch.mps.recommended_max_memory()` |
 | `mps_pool_trim` | `False` | each step, MPS only | the pool's unused buffers handed back around a step (`around_step`) |
 | `head_chunk` | `None` (every position, the model's own forward) | each step | the chunked head: a step scores only the positions its signals weigh, the output layer applied this many rows at a time and made again in the backward pass, so it holds one chunk's logits, not the batch's `[B, T, V]`; taken by `kilearn.loop.start` only where the run's support record certifies the architecture's output-layer split (G9) |
@@ -455,7 +456,7 @@ digest_part = options.record()             # {"recompute": {"keep_every": 3}, "s
   another value, it is refused rather than silently overridden. A CUDA allocator setting is refused once CUDA has
   started without it.
 - **Model options are applied once per model, in a fixed order:** the recompute pattern, then the MPS rotary wrapper,
-  then compilation. Compiling a class whose instances already have their own forward is refused, and so is a
+  then the MPS gated-delta rule, then compilation. Compiling a class whose instances already have their own forward is refused, and so is a
   class the model does not have.
 
 ### In place of environment variables
@@ -469,6 +470,19 @@ digest_part = options.record()             # {"recompute": {"keep_every": 3}, "s
 | `PYTORCH_CUDA_ALLOC_CONF` in a job's environment | `allocator=` |
 | MPS watermarks set by the backend at start | `mps_high_watermark=`, `mps_low_watermark=` |
 | a rotary wrapper and a pool trim always on, on MPS | `mps_fp32_rotary=True`, `mps_pool_trim=True` |
+
+### The gated delta rule on MPS (`mps_gated_delta_blocks`)
+
+Without flash-linear-attention (as on a Mac), a gated-delta-rule layer runs transformers' `torch_chunk_gated_delta_rule`,
+which solves each 64-token chunk's unit lower-triangular system with `torch.linalg.solve_triangular`. On MPS that call
+is most of the layer: for one Qwen 3.8 27B layer at 2,560 tokens on an M5 Max, 233 ms of a 234 ms forward, and 568 ms
+forward and backward. With the option, each chunk's inverse is formed by recursive 2 x 2 blocks and applied with
+matrix products, and the rest is transformers' algorithm: 177 ms forward and backward, and a 64-layer Qwen 3.8 27B LoRA
+step about 1.9 times as fast (about 94 tokens a second against 49 at 2,560 a pass; 2026-12-10). Output, final state and
+every input's gradient agree with transformers' function to fp32 rounding, including keys pulled together with beta
+near 1 and no decay, where a cheaper product form of the inverse overflows fp32 (tested). The function is replaced, once,
+in the transformers module that defines the layer, for every model of that module in the process; the replacement calls
+transformers' own function for tensors off MPS and for packed sequences (`cu_seqlens`), so nothing changes there.
 
 ### What runs where
 

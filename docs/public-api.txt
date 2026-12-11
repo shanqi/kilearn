@@ -619,7 +619,7 @@ module kilearn_run.device
     .step(self, session: 'Session', micro_batches: 'Sequence[Batch]', signals: 'Sequence[Signal]', *, max_grad_norm: 'float | None', lr: 'float', gate=None) -> 'StepMetrics'
     .synchronize(self) -> 'None'
   Loaded: class kilearn_run.device.base.Loaded(object)(model: 'Any', manifest: 'dict', artifact_dir: 'Path', base_dtype: 'str', seconds: 'dict' = <factory>) -> None
-  RunOptions: class kilearn_run.device.options.RunOptions(object)(recompute: 'km.Recompute | None' = None, sdp_backends: 'tuple[str, ...] | None' = None, tf32: 'bool | None' = None, deterministic: 'bool | None' = None, allocator: 'str | None' = None, compile: 'tuple[str, ...]' = (), mps_fp32_rotary: 'bool' = False, mps_high_watermark: 'float | None' = None, mps_low_watermark: 'float | None' = None, mps_pool_trim: 'bool' = False, head_chunk: 'int | None' = None) -> None
+  RunOptions: class kilearn_run.device.options.RunOptions(object)(recompute: 'km.Recompute | None' = None, sdp_backends: 'tuple[str, ...] | None' = None, tf32: 'bool | None' = None, deterministic: 'bool | None' = None, allocator: 'str | None' = None, compile: 'tuple[str, ...]' = (), mps_fp32_rotary: 'bool' = False, mps_gated_delta_blocks: 'bool' = False, mps_high_watermark: 'float | None' = None, mps_low_watermark: 'float | None' = None, mps_pool_trim: 'bool' = False, head_chunk: 'int | None' = None) -> None
     .apply(self, model: 'nn.Module', device: 'str | torch.device') -> 'dict'
     .apply_process(self, device: 'str | torch.device') -> 'dict'
     .around_step(self, model: 'nn.Module', device: 'str | torch.device') -> 'Iterator[dict]'
@@ -630,6 +630,7 @@ module kilearn_run.device
   backend_for: def kilearn_run.device.backend_for(name: 'str', *, run_options=None)
   compile_modules: def kilearn_run.device.options.compile_modules(model: 'nn.Module', classes: 'Sequence[str]') -> 'dict[str, int]'
   first_device: def kilearn_run.device.first_device(name: 'str') -> 'str'
+  gated_delta_by_blocks: def kilearn_run.device.options.gated_delta_by_blocks(model: 'nn.Module') -> 'list[str]'
   rotary_angles_in_fp32: def kilearn_run.device.options.rotary_angles_in_fp32(model: 'nn.Module') -> 'list[str]'
 
 module kilearn_run.device.base
@@ -653,7 +654,7 @@ module kilearn_run.device.defaults
   run_options: def kilearn_run.device.defaults.run_options(device_type: 'str', record: 'Mapping | None' = None, *, activation_checkpointing: 'bool' = False, deterministic: 'bool' = False, tf32: 'bool' = False)
 
 module kilearn_run.device.options
-  RunOptions: class kilearn_run.device.options.RunOptions(object)(recompute: 'km.Recompute | None' = None, sdp_backends: 'tuple[str, ...] | None' = None, tf32: 'bool | None' = None, deterministic: 'bool | None' = None, allocator: 'str | None' = None, compile: 'tuple[str, ...]' = (), mps_fp32_rotary: 'bool' = False, mps_high_watermark: 'float | None' = None, mps_low_watermark: 'float | None' = None, mps_pool_trim: 'bool' = False, head_chunk: 'int | None' = None) -> None
+  RunOptions: class kilearn_run.device.options.RunOptions(object)(recompute: 'km.Recompute | None' = None, sdp_backends: 'tuple[str, ...] | None' = None, tf32: 'bool | None' = None, deterministic: 'bool | None' = None, allocator: 'str | None' = None, compile: 'tuple[str, ...]' = (), mps_fp32_rotary: 'bool' = False, mps_gated_delta_blocks: 'bool' = False, mps_high_watermark: 'float | None' = None, mps_low_watermark: 'float | None' = None, mps_pool_trim: 'bool' = False, head_chunk: 'int | None' = None) -> None
     .apply(self, model: 'nn.Module', device: 'str | torch.device') -> 'dict'
     .apply_process(self, device: 'str | torch.device') -> 'dict'
     .around_step(self, model: 'nn.Module', device: 'str | torch.device') -> 'Iterator[dict]'
@@ -661,6 +662,7 @@ module kilearn_run.device.options
     .record(self) -> 'dict'
   SDP_BACKENDS: dict
   compile_modules: def kilearn_run.device.options.compile_modules(model: 'nn.Module', classes: 'Sequence[str]') -> 'dict[str, int]'
+  gated_delta_by_blocks: def kilearn_run.device.options.gated_delta_by_blocks(model: 'nn.Module') -> 'list[str]'
   rotary_angles_in_fp32: def kilearn_run.device.options.rotary_angles_in_fp32(model: 'nn.Module') -> 'list[str]'
 
 module kilearn_run.device.passes
