@@ -23,7 +23,7 @@ Around them:
 
 | Module | What it is |
 |---|---|
-| `kilearn.signals` | `Batch`, `Signal`; `CrossEntropy` (SFT, CPT) and `PolicyGradient` (OPD, RL); `ForwardKL`, `MixedKL`, `Weighted` and `distillation()` for distillation; `ReferenceKL`, a KL penalty to the base with the adapter off (exact over the vocabulary, or k3). `CrossEntropy`, `PolicyGradient` and `ReferenceKL` average by token (the default) or by sequence (`aggregation="sequence"`: each sequence's token mean, then the mean over sequences) |
+| `kilearn.signals` | `Batch`, `Signal`; `CrossEntropy` (SFT, CPT) and `PolicyGradient` (OPD, RL: the masked ratio band, the "ppo" clip, or "tis", truncated importance sampling); `MismatchGate`, bounds on the trainer against the sampler that `loop.step(gate=)` holds a step to before its update; `ForwardKL`, `MixedKL`, `Weighted` and `distillation()` for distillation; `ReferenceKL`, a KL penalty to the base with the adapter off (exact over the vocabulary, or k3). `CrossEntropy`, `PolicyGradient` and `ReferenceKL` average by token (the default) or by sequence (`aggregation="sequence"`: each sequence's token mean, then the mean over sequences) |
 | `kilearn.advantages` | where OPD and RL differ: `opd` (per token, a teacher) and `grpo` (per sequence, rewards; Dr.GRPO by default, `scale="std"` divides by each group's population standard deviation) |
 | `kilearn.params` | `Full`, `Subset`, and the four questions every `params` choice answers; precision contracts (fp32 masters, bf16 matmuls, fp32 islands) |
 | `kilearn.adapters` | LoRA and the adapter bank (K adapters in one loop) as `params` choices; PEFT-layout export; attach pinned to its base; `disabled(model)`, every adapter off inside a block (the reference policy of `ReferenceKL`) |
@@ -168,7 +168,11 @@ this repository, and CONTRIBUTING lists what each covers. Runnable examples are 
   lowers the reverse KL toward a teacher by more than 30% in 25 steps, and RL raises a verifiable reward by more than
   0.2 while shuffled rewards raise it by less than half as much (`tests/test_rl.py`). A token the ratio mask excludes
   contributes exactly zero even when its ratio overflows float32, and a sampler at a temperature other than 1 records
-  the logprobs of the distribution it drew from.
+  the logprobs of the distribution it drew from. The "tis" form (the ratio against the step's own forward, the
+  trainer-against-sampler gap corrected by a detached weight min(exp(trainer − sampler), cap)) matches a published
+  hand-computed check token for token, and the gate's tightening after the first passing step matches the same
+  trainer's numbers (`tests/test_pg_tis.py`). A step outside the gate leaves the parameters, the optimizer state and
+  the step count as they were.
 - Data. Records compile to token shards through the model's own tokenizer, with the Qwen3.8 and Gemma 4 tokenizers as
   fixtures (spec F5). The codec pins tokenizer and template by hash, locates every turn by
   position and refuses a boundary it cannot place; the compiler decodes the masked tokens of every example and fails on

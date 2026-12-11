@@ -280,3 +280,61 @@ def test_the_ppo_form_needs_its_band_and_an_unknown_form_is_refused(tmp_path, wo
         rl.RLTrainer(recipe, backend_for("torch:cpu"), records_dir=tiny_records, pg_form="ppo")
     with pytest.raises(ValueError, match="form must be one of"):
         rl.RLTrainer(recipe, backend_for("torch:cpu"), records_dir=tiny_records, pg_form="clip", pg_band=(0.8, 1.2))
+
+
+def test_the_tis_form_trains_a_skewed_round_at_the_cap_where_the_masked_form_drops_it(tmp_path, word_tokenizer,
+                                                                                     tiny_base, tiny_records):
+    """Records 1 nat low make every weight e, past the cap 2: the tis form trains every token at the cap, and the
+    whole step's tokens are reported as truncated. The masked form drops them all (above)."""
+    recipe = pg_recipe(tmp_path, word_tokenizer, tiny_base)
+    trainer = rl.RLTrainer(recipe, backend_for("torch:cpu"), records_dir=tiny_records, pg_form="tis", pg_cap=2.0)
+    rows = rows_for(trainer, n=2, adv=0.5)
+    for r in rows:
+        r.sampler_logprobs = [lp - 1.0 for lp in r.sampler_logprobs]
+    before = lora_state(trainer)
+    out = trainer.step(rl.RoundRows(rows, {}), lr=1e-2)
+    assert any(not torch.equal(before[n], p) for n, p in lora_state(trainer).items())
+    assert out["masked_share"] == 0.0 and out["mismatch"]["truncated_share"] == 1.0
+    assert out["mismatch"]["delta_mean"] == pytest.approx(1.0, abs=1e-4) and "gate" not in out
+
+
+def test_a_gated_round_on_policy_passes_and_tightens_the_gate_to_its_own_measure(trainer):
+    """On-policy rows (the trainer's own log-probabilities) measure d = 0: the round passes, and the gate's bounds
+    drop to 3 x their floors, once; the next round is held to them."""
+    trainer.gate = rl.ks.MismatchGate()
+    out = trainer.step(rl.RoundRows(rows_for(trainer), {}), lr=1e-3)
+    assert out["mismatch"]["tokens"] == 36 and out["gate"]["ratio"] == 0.025  # 6 rows of 6 sampled tokens
+    assert out["gate_calibrated"] == {"ratio": pytest.approx(0.015), "kl": pytest.approx(0.015),
+                                      "std": pytest.approx(0.24), "truncated": 0.05, "multiple": None,
+                                      "floors": (0.005, 0.005, 0.08)}
+    assert trainer.gate.multiple is None
+    out = trainer.step(rl.RoundRows(rows_for(trainer, seed=1), {}), lr=1e-3)
+    assert "gate_calibrated" not in out and out["gate"]["ratio"] == pytest.approx(0.015)
+
+
+def test_a_gated_round_off_policy_is_refused_and_nothing_moves(trainer):
+    """Records 0.1 nat low (a sampler serving other weights): mean ratio e^0.1, past 0.025. The round raises before
+    its update: the adapter, the optimizer state and the step count are as they were, and the gate is not tightened."""
+    from kilearn import loop
+
+    trainer.gate = rl.ks.MismatchGate()
+    rows = rows_for(trainer)
+    for r in rows:
+        r.sampler_logprobs = [lp - 0.1 for lp in r.sampler_logprobs]
+    before = lora_state(trainer)
+    with pytest.raises(loop.MismatchRefused, match="refused before its update") as refused:
+        trainer.step(rl.RoundRows(rows, {}), lr=1e-2)
+    assert refused.value.mismatch["pg"]["delta_mean"] == pytest.approx(0.1, abs=1e-4)
+    assert all(torch.equal(before[n], p) for n, p in lora_state(trainer).items())
+    assert trainer.steps == 0 and trainer.session.run.next_step == 0 and not trainer.session.optimizer.state
+    assert trainer.gate == rl.ks.MismatchGate()
+
+
+def test_the_tis_form_needs_its_cap_and_a_gate_is_a_mismatch_gate(tmp_path, word_tokenizer, tiny_base, tiny_records):
+    recipe = pg_recipe(tmp_path, word_tokenizer, tiny_base)
+    with pytest.raises(ValueError, match="needs pg_cap"):
+        rl.RLTrainer(recipe, backend_for("torch:cpu"), records_dir=tiny_records, pg_form="tis")
+    with pytest.raises(ValueError, match="the masked form has none"):
+        rl.RLTrainer(recipe, backend_for("torch:cpu"), records_dir=tiny_records, pg_cap=2.0)
+    with pytest.raises(ValueError, match="MismatchGate or None"):
+        rl.RLTrainer(recipe, backend_for("torch:cpu"), records_dir=tiny_records, gate={"ratio": 0.025})

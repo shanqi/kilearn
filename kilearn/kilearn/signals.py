@@ -8,8 +8,9 @@ from typing import ClassVar, Mapping, NamedTuple, Protocol
 
 import torch
 
-__all__ = ["Batch", "CrossEntropy", "ForwardKL", "MixedKL", "PolicyGradient", "Reference", "ReferenceKL", "Signal",
-           "Sparse", "Weighted", "check_batch", "check_finite", "check_teacher", "distillation"]
+__all__ = ["Batch", "CrossEntropy", "ForwardKL", "MismatchGate", "MixedKL", "PolicyGradient", "Reference",
+           "ReferenceKL", "Signal", "Sparse", "Weighted", "check_batch", "check_finite", "check_teacher", "distillation",
+           "mismatch_summary"]
 
 
 AGGREGATIONS = ("token", "constant", "sequence")
@@ -372,6 +373,8 @@ class Weighted:
     temperature = property(lambda self: getattr(self.signal, "temperature", None))
     reference = property(lambda self: getattr(self.signal, "reference", None))
     against = property(lambda self: getattr(self.signal, "against", None))
+    mismatch = property(lambda self: getattr(self.signal, "mismatch", None))
+    cap = property(lambda self: getattr(self.signal, "cap", None))
 
     def weight(self, batch: Batch) -> torch.Tensor:
         return self.signal.weight(batch)
@@ -429,7 +432,18 @@ class PolicyGradient:
       an asymmetric "clip-higher" range). A token has no gradient only past the bound its advantage favours: A > 0 and
       r > high, or A < 0 and r < low; on the other side the unclipped term is the smaller and trains. The log-ratio
       is clamped to ±20 before exp(), as in the usual implementations, so an overflowing finite ratio is clipped,
-      not masked. The aggregation (token, sequence, constant) is the same in both forms.
+      not masked. The aggregation (token, sequence, constant) is the same in every form.
+    - "tis": truncated importance sampling. The ratio is taken against the trainer's own log-probabilities as the step
+      began (the step's forward, detached), and the trainer-against-sampler mismatch is corrected apart, by a detached
+      weight w = min(exp(trainer − sampler), cap) per token: the loss is −w·A·r, r = 1 in value and ∇ log p in
+      gradient. That is the clipped surrogate −w·min(r·A, clip(r, low, high)·A) of trainers that keep the two apart,
+      at one optimizer step per batch (the clip cannot bind at r = 1), which is how a step uses its batch. A token
+      whose weight the cap bounds still trains, at the cap: none is excluded. `cap` is required here and refused in
+      the other forms, and the form takes no band (one would never bind). The difference trainer − sampler is clamped
+      to ±20 before exp(), as the ratio is in "ppo".
+
+    `mismatch` measures, at the tokens the signal weighs, how far the trainer sits from the sampler as the step
+    begins (`MismatchGate` bounds it; `loop.step(gate=)` refuses a step outside the bounds before its update).
     """
 
     name: ClassVar[str] = "pg"
@@ -438,8 +452,9 @@ class PolicyGradient:
     high: float = 2.0
     aggregation: str = "token"
     form: str = "masked"
+    cap: float | None = None
 
-    FORMS: ClassVar[tuple[str, ...]] = ("masked", "ppo")
+    FORMS: ClassVar[tuple[str, ...]] = ("masked", "ppo", "tis")
     LOG_RATIO_CLAMP: ClassVar[float] = 20.0
 
     def __post_init__(self):
@@ -456,6 +471,16 @@ class PolicyGradient:
             # At r = 1 (the first step on fresh samples) a range that leaves out 1 clips every token on one side.
             raise ValueError("the ppo ratio band must hold 1 (low <= 1 <= high, low < high): the policy starts at "
                              "ratio 1, and a band without it clips from the first step")
+        if self.form == "tis":
+            cap = self.cap  # None is not a number: refused with the rest
+            if isinstance(cap, bool) or not isinstance(cap, (int, float)) or not math.isfinite(cap) or cap <= 0:
+                raise ValueError(f"the tis form needs cap, a finite positive bound on its weight (e.g. 2.0), got "
+                                 f"{self.cap!r}")
+            if (self.low, self.high) != (0.5, 2.0):
+                raise ValueError("the tis form takes no ratio band: its ratio is against the step's own forward, 1 "
+                                 "at every token, so a band would never bind. Its bound is cap")
+        elif self.cap is not None:
+            raise ValueError(f"cap bounds the tis form's weight; the {self.form} form has none")
 
     def weight(self, batch: Batch) -> torch.Tensor:
         # A log-probability is never positive. A record in another convention — the NLL, sign flipped, or plain
@@ -480,12 +505,16 @@ class PolicyGradient:
             return ((advantages > 0) & (ratio > self.high)) | ((advantages < 0) & (ratio < self.low))
 
     def excluded(self, token_logprobs: torch.Tensor, batch: Batch) -> torch.Tensor:
+        if self.form == "tis":  # a truncated weight still trains, at the cap
+            return torch.zeros_like(batch.loss_mask)
         log_ratio = token_logprobs.detach() - batch.fields["sampler_logprobs"]
         if self.form == "ppo":
             return self._clipped(log_ratio, batch.fields["advantages"])
         return ~self._keep(log_ratio)
 
     def loss(self, token_logprobs: torch.Tensor, batch: Batch) -> torch.Tensor:
+        if self.form == "tis":
+            return self._tis_loss(token_logprobs, batch)
         log_ratio = token_logprobs - batch.fields["sampler_logprobs"]
         if self.form == "ppo":
             return self._ppo_loss(log_ratio, batch.fields["advantages"])
@@ -507,6 +536,131 @@ class PolicyGradient:
                               torch.full_like(log_ratio, float("nan")))
         ratio = torch.exp(bounded)
         return -torch.minimum(ratio * advantages, ratio.clamp(self.low, self.high) * advantages)
+
+    def _tis_loss(self, token_logprobs: torch.Tensor, batch: Batch) -> torch.Tensor:
+        # 1, with the gradient of log p. A non-finite log-probability comes from the model (fields are checked finite),
+        # and here it is NaN however it came, inf − inf, so the loop's quarantine sees it: the weight's clamp below
+        # would make +inf a quiet cap, but the ratio carries the NaN into the loss.
+        ratio = torch.exp(token_logprobs - token_logprobs.detach())
+        with torch.no_grad():
+            difference = (token_logprobs - batch.fields["sampler_logprobs"]).clamp(-self.LOG_RATIO_CLAMP,
+                                                                                   self.LOG_RATIO_CLAMP)
+            weight = torch.exp(difference).clamp(max=self.cap)
+        return -weight * batch.fields["advantages"] * ratio
+
+    def mismatch(self, token_logprobs: torch.Tensor, batch: Batch, weight: torch.Tensor) -> torch.Tensor:
+        """Sums over the positions this signal weighs (weight > 0) of d = trainer − sampler, the trainer's being the
+        step's own forward (the policy as the step began): [tokens, Σd, Σd², Σexp(d), Σ(exp(d) − 1 − d), truncated],
+        float64 on the CPU, so micro-batches add. d is clamped to ±20 inside exp, as the loss clamps it; `truncated`
+        counts the tokens whose tis weight exp(d) the cap bounds, and is 0 in the forms without a cap."""
+        with torch.no_grad():
+            at = weight.detach() > 0
+            trainer = token_logprobs.detach()[at].cpu().double()
+            d = trainer - batch.fields["sampler_logprobs"].detach()[at].cpu().double()
+            clamped = d.clamp(-self.LOG_RATIO_CLAMP, self.LOG_RATIO_CLAMP)
+            ratio = torch.exp(clamped)
+            truncated = (ratio > self.cap).sum() if self.cap is not None else torch.zeros((), dtype=torch.int64)
+            return torch.stack([torch.tensor(float(d.numel()), dtype=torch.float64), d.sum(), (d * d).sum(),
+                                ratio.sum(), (ratio - 1.0 - clamped).sum(), truncated.double()])
+
+
+def mismatch_summary(sums: torch.Tensor, *, truncation: bool) -> dict:
+    """`PolicyGradient.mismatch`'s sums over a step as what they measure: the tokens, the mean ratio exp(d), the mean
+    and the spread (population standard deviation) of d, Schulman's k3 estimate mean(exp(d) − 1 − d), and, where the
+    signal truncates (`truncation`, the tis form), the share of tokens whose weight the cap bounded (else None)."""
+    tokens, total, squares, ratios, k3, truncated = (float(v) for v in sums)
+    if tokens == 0:
+        return {"tokens": 0, "mean_ratio": None, "delta_mean": None, "delta_std": None, "k3": None,
+                "truncated_share": None}
+    mean = total / tokens
+    return {"tokens": int(tokens), "mean_ratio": ratios / tokens, "delta_mean": mean,
+            "delta_std": math.sqrt(max(0.0, squares / tokens - mean * mean)), "k3": k3 / tokens,
+            "truncated_share": truncated / tokens if truncation else None}
+
+
+@dataclass(frozen=True)
+class MismatchGate:
+    """How far a step's trainer may sit from its sampler, at the tokens a policy gradient trains on, before the step's
+    update (`loop.step(gate=)`). With d = trainer − sampler per token (`PolicyGradient.mismatch`), a step passes when
+    it measured at least one token and
+
+    - `ratio` ≥ |mean exp(d) − 1|,
+    - `kl` ≥ max(|mean d|, |mean(exp(d) − 1 − d)|),
+    - `std` ≥ the spread of d,
+    - `truncated` ≥ the share of tokens whose tis weight the cap bounded (the tis form; other forms truncate nothing).
+
+    A step outside them is refused before anything moves, so a sampler serving other weights, another temperature, a
+    truncated distribution or a stale prompt cache stops the run at its first step rather than training on it. A NaN
+    passes no bound. The defaults are the bounds of the online GRPO trainer whose numbers kilearn's RL is checked
+    against: 0.025, 0.025, 0.35 and 5%.
+
+    `multiple`: after the first step that passes, `calibrated` tightens each of the first three bounds to `multiple`
+    times what that step measured, never below `floors` (ratio, kl, std; positive) times `multiple`, and never above
+    the bound itself; None keeps the bounds as given. The tightened gate has no multiple, so it is calibrated once."""
+
+    ratio: float = 0.025
+    kl: float = 0.025
+    std: float = 0.35
+    truncated: float = 0.05
+    multiple: float | None = 3.0
+    floors: tuple[float, float, float] = (0.005, 0.005, 0.08)
+
+    def __post_init__(self):
+        bounds = (self.ratio, self.kl, self.std, self.truncated)
+        if any(isinstance(b, bool) or not isinstance(b, (int, float)) or not math.isfinite(b) or b <= 0
+               for b in bounds):
+            raise ValueError(f"a mismatch gate's bounds are finite positive numbers, got {bounds}")
+        if self.multiple is not None and (isinstance(self.multiple, bool) or not isinstance(self.multiple, (int, float))
+                                          or not math.isfinite(self.multiple) or self.multiple < 1):
+            raise ValueError(f"a mismatch gate's multiple is None or a finite number >= 1, got {self.multiple!r}")
+        floors = tuple(self.floors)
+        if (len(floors) != 3 or any(isinstance(f, bool) or not isinstance(f, (int, float)) or not math.isfinite(f)
+                                    or f <= 0 for f in floors)):
+            # a zero floor would let a step that measured no mismatch at all tighten a bound to 0, which nothing passes
+            raise ValueError(f"a mismatch gate's floors are three finite positive numbers (ratio, kl, std), got "
+                             f"{self.floors!r}")
+
+    @staticmethod
+    def _measured(summary: Mapping) -> tuple[float, float, float, float | None]:
+        ratio = abs(summary["mean_ratio"] - 1.0)
+        kl = max(abs(summary["delta_mean"]), abs(summary["k3"]))
+        return ratio, kl, abs(summary["delta_std"]), summary["truncated_share"]
+
+    def failures(self, mismatch: Mapping[str, Mapping]) -> list[str]:
+        """What keeps a step's measurement (`StepMetrics.mismatch`: each policy-gradient signal's summary) from passing,
+        one line each; empty when it passes."""
+        if not mismatch or not any(m["tokens"] for m in mismatch.values()):
+            return ["no policy-gradient token was measured this step"]
+        out = []
+        for name, summary in mismatch.items():
+            if not summary["tokens"]:
+                out.append(f"{name}: no token measured")
+                continue
+            ratio, kl, std, truncated = self._measured(summary)
+            for what, value, bound in (("|mean ratio - 1|", ratio, self.ratio), ("kl", kl, self.kl),
+                                       ("delta std", std, self.std)):
+                if not value <= bound:  # NaN passes no bound
+                    out.append(f"{name}: {what} {value:.5g} > {bound:.5g}")
+            if truncated is not None and not truncated <= self.truncated:
+                out.append(f"{name}: truncated share {truncated:.5g} > {self.truncated:.5g}")
+        return out
+
+    def calibrated(self, mismatch: Mapping[str, Mapping]) -> "MismatchGate":
+        """The gate after a step that passed it: each bound min(itself, multiple × max(measured, floor)), the
+        measured value the largest over the step's signals; then no multiple. Refused for a step that did not pass,
+        and for a gate with no multiple."""
+        if self.multiple is None:
+            raise ValueError("this gate has no multiple: it is not calibrated")
+        failures = self.failures(mismatch)
+        if failures:
+            raise ValueError(f"a gate is calibrated on a step that passed it; this one did not: {failures}")
+        measured = [self._measured(s) for s in mismatch.values() if s["tokens"]]
+        ratio, kl, std = (max(m[i] for m in measured) for i in range(3))
+        floor_ratio, floor_kl, floor_std = self.floors
+        return MismatchGate(ratio=min(self.ratio, self.multiple * max(ratio, floor_ratio)),
+                            kl=min(self.kl, self.multiple * max(kl, floor_kl)),
+                            std=min(self.std, self.multiple * max(std, floor_std)),
+                            truncated=self.truncated, multiple=None, floors=self.floors)
 
 
 class Reference(NamedTuple):

@@ -264,13 +264,14 @@ class TorchBackend:
                      {k: v.to(self.device) if isinstance(v, torch.Tensor) else v for k, v in batch.fields.items()})
 
     def step(self, session: Session, micro_batches: Sequence[Batch], signals: Sequence[Signal], *,
-             max_grad_norm: float | None, lr: float) -> StepMetrics:
+             max_grad_norm: float | None, lr: float, gate=None) -> StepMetrics:
+        loop.check_gate(gate, signals)  # before the rate is set: a refused argument changes nothing
         for group in session.optimizer.param_groups:
             group["lr"] = lr
         batches = [self._to_device(b) for b in micro_batches]
         with self._around_step(session.loaded.model):
             return loop.step(session.loaded.model, session.run, batches, signals, session.optimizer,
-                             max_grad_norm=max_grad_norm)
+                             max_grad_norm=max_grad_norm, gate=gate)
 
     @torch.no_grad()
     def evaluate(self, session: Session, batches: Sequence[Batch]) -> list[float]:

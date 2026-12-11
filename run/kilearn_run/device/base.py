@@ -63,7 +63,10 @@ class Backend(Protocol):
         ...
 
     def step(self, session: Session, micro_batches: Sequence[Batch], signals: Sequence[Signal], *,
-             max_grad_norm: float | None, lr: float) -> StepMetrics: ...
+             max_grad_norm: float | None, lr: float, gate=None) -> StepMetrics:
+        """One optimizer step at `lr`. `gate` (a kilearn.signals.MismatchGate, or None) refuses a step whose trainer
+        sits too far from its sampler before anything moves: kilearn's `loop.step(gate=)`, MismatchRefused."""
+        ...
 
     def evaluate(self, session: Session, batches: Sequence[Batch]) -> list[float]:
         """Per-example mean loss over target tokens, no gradient, same order as the batches' rows."""

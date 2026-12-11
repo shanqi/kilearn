@@ -21,8 +21,8 @@ from kilearn import params as kp
 from kilearn import signals as ks
 from kilearn.signals import Batch, Signal, check_batch, check_fields, check_finite
 
-__all__ = ["Run", "StepMetrics", "check_head_chunk", "clip_and_quarantine", "scores", "start", "step", "step_loss",
-           "token_logprobs", "train"]
+__all__ = ["MismatchRefused", "Run", "StepMetrics", "check_gate", "check_head_chunk", "clip_and_quarantine", "scores",
+           "start", "step", "step_loss", "token_logprobs", "train"]
 
 
 @dataclass(frozen=True)
@@ -33,6 +33,30 @@ class StepMetrics:
     grad_norm: float  # over the partitions that were not quarantined
     quarantined: tuple[str, ...] = ()  # partitions whose gradient went non-finite this step
     masked: dict[str, float] = field(default_factory=dict)  # per signal, the weight the signal itself excluded
+    # per policy-gradient signal, how far the trainer sat from the sampler as the step began (signals.mismatch_summary)
+    mismatch: dict[str, dict] = field(default_factory=dict)
+
+
+class MismatchRefused(ValueError):
+    """A step the gate refused (`step(gate=)`): nothing moved, the parameters, the optimizer's state and the step count
+    are as they were. `failures` says which bounds, `mismatch` what the step measured."""
+
+    def __init__(self, step: int, failures: Sequence[str], mismatch: dict):
+        super().__init__(f"step {step} refused before its update, the trainer too far from the sampler: "
+                         + "; ".join(failures))
+        self.step, self.failures, self.mismatch = step, list(failures), mismatch
+
+
+def check_gate(gate, signals: Sequence[Signal]) -> None:
+    """None gates nothing; a gate is a `signals.MismatchGate`, and some signal of the step must measure a mismatch
+    (a policy gradient), or no step could pass it."""
+    if gate is None:
+        return
+    if not isinstance(gate, ks.MismatchGate):
+        raise ValueError(f"a step's gate is a signals.MismatchGate or None, got {type(gate).__name__}")
+    if not any(callable(getattr(s, "mismatch", None)) for s in signals):
+        raise ValueError("a mismatch gate bounds a policy gradient's trainer against its sampler, and no signal of "
+                         "this step measures one")
 
 
 def check_max_grad_norm(max_grad_norm) -> None:
@@ -491,6 +515,9 @@ def step_loss(model: nn.Module, micro_batches: Sequence[Batch], signals: Sequenc
 
     sums = {s.name: torch.zeros(n, dtype=torch.float64, device="cpu") for s in signals}
     masked = {s.name: 0.0 for s in signals}
+    # A policy gradient's trainer against its sampler at the tokens it weighs, from the forward the step trains on.
+    measured = {s.name: torch.zeros(6, dtype=torch.float64) for s in signals
+                if callable(getattr(s, "mismatch", None)) and totals[s.name].any()}
     teacher_at = sorted({s.temperature for s in signals if getattr(s, "temperature", None) is not None})
     # A signal that declares `reference` (ReferenceKL) is given the policy's and the reference's scores. The reference
     # is scored only when one is present and has weight this step, so a step without one is the step it always was.
@@ -549,6 +576,8 @@ def step_loss(model: nn.Module, micro_batches: Sequence[Batch], signals: Sequenc
                 if excluded.shape != batch.labels.shape or excluded.dtype != torch.bool:
                     raise ValueError(f"signal {s.name!r} excluded() must be a bool [B, T] tensor like the labels")
                 masked[s.name] += float((w[s.name].detach().cpu().double() * excluded.cpu()).sum())
+                if s.name in measured:
+                    measured[s.name] += s.mismatch(tlp, batch, w[s.name])
                 weighted = per_token * w[s.name]
                 denominator = totals[s.name][g].to(device=weighted.device, dtype=weighted.dtype)
                 sums[s.name].index_add_(0, g.flatten(), weighted.detach().cpu().flatten().double())
@@ -568,7 +597,12 @@ def step_loss(model: nn.Module, micro_batches: Sequence[Batch], signals: Sequenc
         active = total > 0
         losses[name] = float((sums[name][active] / total[active]).mean()) if active.any() else 0.0
     # `weight` is what the signal was given; `masked` is the part of it the signal itself left out.
-    return {"loss": losses, "weight": {name: float(t.sum()) for name, t in totals.items()}, "masked": masked}
+    out = {"loss": losses, "weight": {name: float(t.sum()) for name, t in totals.items()}, "masked": masked}
+    if measured:  # a step with no policy gradient returns what it always did
+        caps = {s.name: getattr(s, "cap", None) for s in signals}
+        out["mismatch"] = {name: ks.mismatch_summary(m, truncation=caps[name] is not None)
+                           for name, m in measured.items()}
+    return out
 
 
 def _clip_and_quarantine(params: kp.Whole, model: nn.Module, max_grad_norm: float | None,
@@ -714,17 +748,28 @@ def start(model: nn.Module, params: kp.Whole, precision: str, optimizer: torch.o
 
 def step(model: nn.Module, run: Run, micro_batches: Sequence[Batch], signals: Sequence[Signal],
          optimizer: torch.optim.Optimizer, *, max_grad_norm: float | None = None,
-         totals: dict | None = None) -> StepMetrics:
+         totals: dict | None = None, gate: ks.MismatchGate | None = None) -> StepMetrics:
     """One optimizer step. The unit a caller drives — train() is a loop of these, and so would a service be.
-    `totals`: see `step_loss`; a mesh's step gives them when its ranks' weights differ."""
+    `totals`: see `step_loss`; a mesh's step gives them when its ranks' weights differ.
+
+    `gate` (None: none) bounds how far the trainer sits from the sampler at the policy gradient's tokens, measured in
+    the forward the step trains on: a step outside it raises `MismatchRefused` after the backward pass and before
+    anything moves (its gradients are dropped; no clipping, quarantine, update or step count)."""
     check_max_grad_norm(max_grad_norm)
+    check_gate(gate, signals)
     optimizer.zero_grad(set_to_none=True)
     out = step_loss(model, micro_batches, signals, run.params, run.precision, run.packing, totals=totals,
                     start=run.reference_start, head_chunk=run.head_chunk)
+    mismatch = out.get("mismatch", {})
+    if gate is not None:
+        failures = gate.failures(mismatch)
+        if failures:
+            optimizer.zero_grad(set_to_none=True)
+            raise MismatchRefused(run.next_step, failures, mismatch)
     norm, new = clip_and_quarantine(model, run, max_grad_norm=max_grad_norm)
     optimizer.step()  # a parameter with no gradient — an absent or quarantined partition — is left untouched
     metrics = StepMetrics(step=run.next_step, loss=out["loss"], weight=out["weight"], grad_norm=norm, quarantined=new,
-                          masked=out["masked"])
+                          masked=out["masked"], mismatch=mismatch)
     run.next_step += 1
     return metrics
 

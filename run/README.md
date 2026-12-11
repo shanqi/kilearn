@@ -245,7 +245,11 @@ the backend is built. The manifest of a run they train (a control, for `conclude
 
 `stages.rollout` is one policy step on rollouts: `Row` (ids, the sampled positions, the sampler's log-probabilities,
 a reward and an advantage), `collate` and `pack` into kilearn batches, and `RLTrainer`, which keeps the base loaded and one
-LoRA adapter with its optimizer across rounds. Turning a rollout system's own records into rows is the caller's.
+LoRA adapter with its optimizer across rounds. Turning a rollout system's own records into rows is the caller's. Its
+`pg_form` picks the policy gradient's form ("masked", "ppo" with `pg_band`, "tis" with `pg_cap`), and `gate` (a
+`kilearn.signals.MismatchGate`) refuses a round whose trainer sits too far from its sampler before anything moves,
+tightened once to the first passing round's own measurement. Each round reports what it measured (`mismatch`). The
+replicated backend refuses a gate.
 
 `kilearn_run.testing` holds the helpers kilearn-run's own tests share (a valid recipe and its variants, the copy task, a
 bf16 base, an admission through gated support records); it is part of the package, as `kilearn.testing` is of kilearn's.

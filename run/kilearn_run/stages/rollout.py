@@ -10,6 +10,7 @@ starts from `Row`s.
 
 from __future__ import annotations
 
+import dataclasses
 import math
 import random
 import time
@@ -129,7 +130,8 @@ class RLTrainer:
     def __init__(self, recipe, backend=None, *, records_dir=None, init_adapter: str | Path | None = None,
                  kl_beta: float = 0.0, kl_form: str = "exact", kl_clip: float | None = None,
                  aggregation: str = "token", pg_form: str = "masked",
-                 pg_band: tuple[float, float] | None = None, kl_against: str = "base"):
+                 pg_band: tuple[float, float] | None = None, kl_against: str = "base",
+                 pg_cap: float | None = None, gate: ks.MismatchGate | None = None):
         """`kl_beta` > 0 adds a KL penalty to the reference policy at every loss token, at that coefficient, in
         `kl_form` "exact" or "k3" (kilearn.signals.ReferenceKL). 0, the default, is the update it always was. The
         reference is `kl_against`: "base" (the default), the base with the adapter off; or "start", the adapter
@@ -138,7 +140,12 @@ class RLTrainer:
         default), or "sequence", each sequence's token mean averaged over sequences. `pg_form` is the policy
         gradient's (kilearn.signals.PolicyGradient): "masked" (the default) with `pg_band` as its ratio band
         (None: [0.5, 2]), or "ppo", the clipped surrogate, whose clip range `pg_band` must then give, e.g.
-        (0.8, 1.28)."""
+        (0.8, 1.28), or "tis", truncated importance sampling, whose weight bound `pg_cap` must then give, e.g. 2.0.
+
+        `gate` (kilearn.signals.MismatchGate; None, the default, gates nothing) refuses a round whose trainer sits too
+        far from the sampler at the policy gradient's tokens, before anything moves: `step` raises
+        kilearn.loop.MismatchRefused. After the first round that passes, a gate with a multiple is tightened to that
+        round's own measurement (`MismatchGate.calibrated`), once."""
         from kilearn_run import site
         from kilearn_run.device import backend_for
 
@@ -158,8 +165,15 @@ class RLTrainer:
         if pg_form == "ppo" and pg_band is None:
             raise ValueError("pg_form 'ppo' needs pg_band, its clip range (low, high), e.g. (0.8, 1.28): the masked "
                              "form's default band [0.5, 2] is not a ppo range")
+        if pg_form == "tis" and pg_cap is None:
+            raise ValueError("pg_form 'tis' needs pg_cap, the bound on its weight min(exp(trainer - sampler), cap), "
+                             "e.g. 2.0")
         band = {} if pg_band is None else {"low": float(pg_band[0]), "high": float(pg_band[1])}
-        self.signal = ks.PolicyGradient(aggregation=aggregation, form=pg_form, **band)
+        cap = {} if pg_cap is None else {"cap": float(pg_cap)}
+        self.signal = ks.PolicyGradient(aggregation=aggregation, form=pg_form, **band, **cap)
+        if gate is not None and not isinstance(gate, ks.MismatchGate):
+            raise ValueError(f"gate is a kilearn.signals.MismatchGate or None, got {type(gate).__name__}")
+        self.gate = gate
         self.aggregation = aggregation
         if (isinstance(kl_beta, bool) or not isinstance(kl_beta, (int, float)) or not math.isfinite(kl_beta)
                 or kl_beta < 0):
@@ -194,9 +208,17 @@ class RLTrainer:
         self.backend.synchronize()
         t0 = time.perf_counter()
         signals = [self.signal] + ([self.kl] if self.kl is not None else [])
-        m = self.backend.step(self.session, batches, signals, max_grad_norm=self.recipe.max_grad_norm, lr=lr)
+        # Without a gate the call is the one it always was, so a backend that predates the gate still steps.
+        gated = {"gate": self.gate} if self.gate is not None else {}
+        if self.gate is not None:
+            out["gate"] = dataclasses.asdict(self.gate)
+        m = self.backend.step(self.session, batches, signals, max_grad_norm=self.recipe.max_grad_norm, lr=lr,
+                              **gated)
         self.backend.synchronize()
         self.steps += 1
+        if self.gate is not None and self.gate.multiple is not None:
+            self.gate = self.gate.calibrated(m.mismatch)  # the first round that passed: bounds at its own measure
+            out["gate_calibrated"] = dataclasses.asdict(self.gate)
         if self.kl is not None:  # the weighted term's mean is beta × KL; the KL itself is reported
             kl = m.loss.get(self.kl.name)
             out["kl"] = kl / self.kl.coefficient if kl is not None else None
@@ -204,7 +226,7 @@ class RLTrainer:
         masked = m.masked.get(self.signal.name, 0.0)
         out.update(loss=m.loss.get(self.signal.name), weight=weight, masked=masked,
                    masked_share=masked / weight if weight else None,  # kilearn's weight counts the masked tokens too
-                   grad_norm=m.grad_norm,
+                   mismatch=getattr(m, "mismatch", {}).get(self.signal.name), grad_norm=m.grad_norm,
                    quarantined=list(m.quarantined), seconds=time.perf_counter() - t0, memory=self.backend.memory())
         return out
 

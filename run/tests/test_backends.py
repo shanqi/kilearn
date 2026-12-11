@@ -472,3 +472,13 @@ def test_the_head_chunk_run_option_reaches_the_run_and_trains_as_the_models_own_
     assert chunked.run.head_chunk == 3 and whole.run.head_chunk is None
     assert rows and None not in rows and max(rows) == 3 and set(whole_rows) == {None}
     assert chunked_losses == pytest.approx(whole_losses, rel=1e-5) and chunked_losses[-1] < chunked_losses[0]
+
+
+def test_the_replicated_backend_refuses_a_mismatch_gate_before_anything_runs():
+    """A gated step would need every replica to refuse together on the summed measurement; until that is built the
+    gate is refused, not ignored."""
+    from kilearn import signals as ks
+    from kilearn_run.device.replicated import ReplicatedBackend
+
+    with pytest.raises(ValueError, match="no mismatch gate"):
+        ReplicatedBackend.step(object(), None, [], [], max_grad_norm=None, lr=0.1, gate=ks.MismatchGate())

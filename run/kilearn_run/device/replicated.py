@@ -410,7 +410,10 @@ class ReplicatedBackend(TorchBackend):
             raise ValueError("this session is not the one the replicas were prepared with")
 
     def step(self, session: Session, micro_batches: Sequence[Batch], signals: Sequence[Signal], *,
-             max_grad_norm: float | None, lr: float) -> StepMetrics:
+             max_grad_norm: float | None, lr: float, gate=None) -> StepMetrics:
+        if gate is not None:
+            # every replica would have to refuse together, on the mismatch summed over all of them; not built
+            raise ValueError("the replicated backend has no mismatch gate: run a gated step on one process")
         self._held(session)
         signals = list(signals)
         parts = [[micro_batches[i] for i in indices] for indices in shares(micro_batches, len(self.devices))]
