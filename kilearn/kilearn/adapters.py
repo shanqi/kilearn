@@ -27,7 +27,7 @@ from kilearn import w2
 
 __all__ = ["Bank", "BankLinear", "LoRA", "LoRALinear", "Override", "PEFT_PREFIX", "Slot", "adapted_modules",
            "adapter_state", "at", "attach", "disabled", "export", "load_bank", "load_train_state", "save", "save_bank",
-           "snapshot", "verify"]
+           "snapshot", "soup", "verify"]
 
 
 WEIGHTS_FILE = "adapter_model.safetensors"
@@ -335,6 +335,14 @@ def save(model: nn.Module, out_dir: str | Path, *, base_manifest: Mapping, preci
     them: a resume continues from the masters, not from their rounding. An A or B that is not training (frozen, or
     quarantined) has no master saved, and resumes as it serves.
     """
+    return _save(model, out_dir, base_manifest=base_manifest, precision=precision, step=step, data_sha256=data_sha256,
+                 parent=parent, codec=codec, train_state=train_state)
+
+
+def _save(model: nn.Module, out_dir: str | Path, *, base_manifest: Mapping, precision: str, step: int,
+          data_sha256: str | None, parent: str | None, codec: Mapping[str, str] | None, train_state: Mapping | None,
+          soup: list[dict] | None = None) -> dict:
+    """save(); for soup(), also the record of the adapters the soup holds (lineage "soup")."""
     if parent is not None and not isinstance(parent, str):
         raise ValueError("an adapter's parent is the digest of the adapter it continued from, or None")
     codec = ck._codec_identity(codec)
@@ -372,6 +380,7 @@ def save(model: nn.Module, out_dir: str | Path, *, base_manifest: Mapping, preci
             config=json.loads((tmp / CONFIG_FILE).read_text(encoding="utf-8")), precision=precision,
             lineage={"parent": parent, "base": base_manifest["digest"], "code_sha256": mf.code_sha256(),
                      "data_sha256": data_sha256, "step": step, "trainable": sorted(adapter_state(model)),
+                     **({"soup": soup} if soup is not None else {}),
                      **({"trained": trained} if resumes_held else {})},
             adapter={"rank": rank, "alpha": alpha, "targets": targets, "moe_layout": "none",
                      "base_compat_key": base_manifest["digest"], **_overrides_info(overrides)},
@@ -875,5 +884,112 @@ def export(model: nn.Module, slot: int, out_dir: str | Path, *, base_manifest: M
                 _set_module(model, name, module)
             return save(model, out_dir, base_manifest=base_manifest, precision=precision, step=step,
                         data_sha256=data_sha256, parent=parent, codec=codec)
+        finally:
+            _restore_registrations(registrations)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# The soup: one adapter whose update is the weighted mean of several adapters' updates, exactly.
+
+SOUP_WEIGHT_SUM = 1e-6  # how far from 1 the weights may sum
+
+
+def _soup_source(adapter_dir: Path, base_manifest: Mapping) -> tuple[dict, dict[str, torch.Tensor], tuple]:
+    """A soup's source verified in full and checked against the base as attach() checks it, with its tensors and
+    its specification (targets, rank, alpha, overrides)."""
+    manifest, stored = verify(adapter_dir)
+    if manifest["kind"] != "adapter":
+        raise ValueError(f"{adapter_dir} is a {manifest['kind']}, not an adapter: export the bank's slot to soup it")
+    info = manifest["adapter"]
+    if info["base_compat_key"] != base_manifest["digest"] or manifest["lineage"]["base"] != info["base_compat_key"]:
+        raise ValueError(f"{adapter_dir} was trained on base {info['base_compat_key'][:12]}, "
+                         f"not {base_manifest['digest'][:12]}")
+    for name in ("architecture", "runtime_config_sha256"):
+        if manifest["model"].get(name) != base_manifest["model"][name]:
+            raise ValueError(f"{adapter_dir}: model.{name} disagrees with the base")
+    overrides = tuple(Override(o["pattern"], o["rank"], o["alpha"]) for o in info.get("overrides", ()))
+    config = json.loads((adapter_dir / CONFIG_FILE).read_text(encoding="utf-8"))
+    if info["moe_layout"] != "none" or config != _peft_config(info["targets"], info["rank"], info["alpha"], overrides):
+        raise ValueError(f"{adapter_dir}: adapter_config.json contains unsupported settings or disagrees with the "
+                         "adapter specification")
+    return manifest, stored, (tuple(info["targets"]), info["rank"], info["alpha"], overrides)
+
+
+def soup(model: nn.Module, sources, weights, out_dir: str | Path, *, base_manifest: Mapping, precision: str,
+         codec: Mapping[str, str] | None = None) -> dict:
+    """Write one adapter whose update is the weighted mean of the sources' updates, exactly: sum_i w_i B_i A_i.
+
+    The sources are adapter artifacts on this base, all of one specification (targets, rank, alpha, overrides), each
+    read as it serves (its adapter file, not a resume state's masters). At a module of rank r the soup holds them side
+    by side: its A is the sources' A stacked (k r rows), its B the sources' B each times its weight, side by side
+    (k r columns), and its alpha k times theirs, so the scale alpha / rank is theirs. Then B A = sum_i w_i B_i A_i, for
+    any sources: checkpoints of one run or separate runs. The price is the rank, k times the sources'. Averaging A and
+    B each on its own keeps the rank but adds the cross terms w_i w_j B_i A_j, so it is the mean of the updates only
+    for checkpoints close together on one run.
+
+    `weights`, one per source, are finite and positive and sum to 1. Each source is verified in full and must be on
+    this base; no adapter may appear twice. The model must be exactly that base (save checks it), with no adapter bank
+    and no LoRA outside the sources' targets; an adapter it carries on them is back in place once the soup is written.
+    The soup is written as save() writes an adapter (step 0, no parent), its lineage naming each source's digest, step
+    and weight ("soup"), and attaches like any adapter. On a base held in its stored dtype it is written in that dtype,
+    as every adapter on it is: each weighted B is rounded once. Returns its manifest.
+    """
+    sources, weights = [Path(s) for s in sources], list(weights)
+    if any(isinstance(w, bool) or not isinstance(w, (int, float)) for w in weights):
+        raise ValueError("soup weights are numbers")
+    weights = [float(w) for w in weights]
+    if len(sources) < 2:
+        raise ValueError("a soup is of two adapters or more")
+    if len(weights) != len(sources):
+        raise ValueError(f"{len(sources)} adapters and {len(weights)} weights: one weight per adapter")
+    if any(not math.isfinite(w) or w <= 0 for w in weights) or abs(math.fsum(weights) - 1.0) > SOUP_WEIGHT_SUM:
+        raise ValueError(f"soup weights are finite and positive and sum to 1, not {weights}")
+    read = [_soup_source(s, base_manifest) for s in sources]
+    digests = [m["digest"] for m, _, _ in read]
+    if len(set(digests)) != len(digests):
+        raise ValueError("an adapter appears twice in the soup: give it one weight")
+    spec = read[0][2]
+    for s, (_, _, other) in zip(sources[1:], read[1:]):
+        if other != spec:
+            raise ValueError(f"{s} is not of {sources[0]}'s specification (targets, rank, alpha, overrides): a soup is "
+                             "of adapters of one specification")
+    targets, rank, alpha, overrides = spec
+    if bank_modules(model):
+        raise ValueError("standalone LoRA and adapter banks cannot be mixed")
+    selected = _targets(model, targets, "LoRA")
+    outside = sorted(set(adapted_modules(model)) - set(selected))
+    if outside:
+        raise ValueError(f"the model carries LoRA outside the soup's targets, e.g. {outside[:3]}: the soup's "
+                         "fingerprint would run it")
+    ranks = _ranks(selected, rank, alpha, overrides)
+    _named_in_full(overrides, selected)
+    k = len(sources)
+    with _rng_guard(model, always=True):  # each new module draws its initial A, overwritten here
+        prepared = {}
+        for name, module in selected.items():
+            r, a = ranks[name]
+            parts = {}
+            for ab, shape in (("lora_A", (r, module.in_features)), ("lora_B", (module.out_features, r))):
+                key = f"{PEFT_PREFIX}{name}.{ab}.weight"
+                for s, (_, stored, _) in zip(sources, read):
+                    if key not in stored or tuple(stored[key].shape) != shape:
+                        raise ValueError(f"{s}: {key} is not a {shape} tensor")
+                parts[ab] = [stored[key] for _, stored, _ in read]
+            lora = LoRALinear(module, k * r, k * a)
+            lora.train(module.training)
+            with torch.no_grad():
+                lora.lora_A.weight.copy_(torch.cat([t.float() for t in parts["lora_A"]], dim=0))
+                lora.lora_B.weight.copy_(torch.cat([w * t.float() for w, t in zip(weights, parts["lora_B"])], dim=1))
+            for ab in ("lora_A", "lora_B"):
+                getattr(lora, ab).weight.requires_grad_(False)  # nothing trains a soup; written as it serves
+            prepared[name] = lora
+        registrations = _module_registrations(model, prepared)
+        record = [{"digest": m["digest"], "step": m["lineage"]["step"], "weight": w}
+                  for (m, _, _), w in zip(read, weights)]
+        try:
+            for name, module in prepared.items():
+                _set_module(model, name, module)
+            return _save(model, out_dir, base_manifest=base_manifest, precision=precision, step=0, data_sha256=None,
+                         parent=None, codec=codec, train_state=None, soup=record)
         finally:
             _restore_registrations(registrations)

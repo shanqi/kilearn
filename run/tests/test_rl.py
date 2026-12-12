@@ -180,6 +180,47 @@ def test_a_start_adapter_of_another_shape_is_refused(tmp_path, word_tokenizer, t
         rl.RLTrainer(other, backend_for("torch:cpu"), records_dir=tiny_records, init_adapter=tmp_path / "start")
 
 
+def test_the_trainer_soups_its_rounds_and_trains_on_as_it_was(trainer, tmp_path):
+    """The weighted mean of three rounds' updates, written from the model the trainer holds; then the trainer's own
+    adapter, its parameters and its optimizer go on as they were."""
+    from kilearn import adapters as ka
+    from kilearn import checkpoint as ck
+
+    rounds = []
+    for r in range(3):
+        trainer.step(rl.RoundRows(rows_for(trainer, seed=r), {}), lr=5e-3)
+        trainer.save(tmp_path / f"r{r}")
+        rounds.append(tmp_path / f"r{r}")
+    model = trainer.loaded.model
+    before, params = lora_state(trainer), dict(model.named_parameters())
+    weights = (0.15, 0.35, 0.50)
+    written = trainer.soup(rounds, weights, tmp_path / "soup")
+    assert written["adapter"]["rank"] == 3 * trainer.recipe.params.rank
+    assert [(s["step"], s["weight"]) for s in written["lineage"]["soup"]] == [(1, 0.15), (2, 0.35), (3, 0.50)]
+    assert dict(model.named_parameters()).keys() == params.keys()
+    assert all(p is params[n] for n, p in model.named_parameters())
+    assert all(torch.equal(before[n], p) for n, p in lora_state(trainer).items())
+
+    # Attached to the base, the soup is the base plus the weighted sum of the rounds' updates.
+    souped, base = ck.load(trainer.recipe.base)
+    ka.attach(souped, tmp_path / "soup", base_manifest=base)
+    merged, _ = ck.load(trainer.recipe.base)
+    scale = trainer.recipe.params.alpha / trainer.recipe.params.rank
+    for path, w in zip(rounds, weights):
+        _, stored = ka.verify(path)
+        with torch.no_grad():
+            for name, module in merged.named_modules():
+                a = stored.get(f"{ka.PEFT_PREFIX}{name}.lora_A.weight")
+                if a is not None:
+                    module.weight += w * scale * (stored[f"{ka.PEFT_PREFIX}{name}.lora_B.weight"] @ a)
+    ids = torch.tensor([rows_for(trainer, n=1, seed=9)[0].ids])
+    with torch.no_grad():
+        torch.testing.assert_close(souped.eval()(input_ids=ids).logits, merged.eval()(input_ids=ids).logits,
+                                   rtol=0, atol=2e-5)
+    out = trainer.step(rl.RoundRows(rows_for(trainer, seed=3), {}), lr=5e-3)
+    assert out["grad_norm"] > 0 and any(not torch.equal(before[n], p) for n, p in lora_state(trainer).items())
+
+
 def test_the_warm_step_lowers_the_loss_on_its_rows(trainer):
     rows = rows_for(trainer, n=8, adv=0.0)
     before = [sum(own_logprobs(trainer, r.ids, r.sampled)) for r in rows]

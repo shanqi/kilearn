@@ -27,7 +27,7 @@ Around them:
 | `kilearn.routing` | routing replay for mixture-of-experts models: a batch's `routed_experts` field (the experts a sampler chose, [B, T, layers, k]) is replayed in the step's forward and backward, the weights recomputed from the trainer's own router so it keeps its gradient; -1 leaves a position to the model; `check` refuses a recording the model or batch cannot take before any forward pass; registered routers only (`ROUTERS`: Qwen 4's) |
 | `kilearn.advantages` | where OPD and RL differ: `opd` (per token, a teacher) and `grpo` (per sequence, rewards; Dr.GRPO by default, `scale="std"` divides by each group's population standard deviation) |
 | `kilearn.params` | `Full`, `Subset`, and the four questions every `params` choice answers; precision contracts (fp32 masters, bf16 matmuls, fp32 islands) |
-| `kilearn.adapters` | LoRA and the adapter bank (K adapters in one loop) as `params` choices; PEFT-layout export; attach pinned to its base; `disabled(model)`, every adapter off inside a block (the reference policy of `ReferenceKL`) |
+| `kilearn.adapters` | LoRA and the adapter bank (K adapters in one loop) as `params` choices; PEFT-layout export; attach pinned to its base; `disabled(model)`, every adapter off inside a block (the reference policy of `ReferenceKL`); `soup`, one adapter whose update is the weighted mean of several adapters' updates, exactly (their A and B side by side, so k sources make k times the rank) |
 | `kilearn.manifest` | every artifact's identity, lineage and reference; the differ |
 | `kilearn.fingerprint` | training-side logprobs every runtime must reproduce |
 | `kilearn.onboard` | the onboarding gate (G0, G1, G7, G8, G9), release wrappers, and the support record `train()` requires |

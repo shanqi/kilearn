@@ -31,6 +31,7 @@ module kilearn.adapters
   save: def kilearn.adapters.save(model: 'nn.Module', out_dir: 'str | Path', *, base_manifest: 'Mapping', precision: 'str', step: 'int' = 0, data_sha256: 'str | None' = None, parent: 'str | None' = None, codec: 'Mapping[str, str] | None' = None, train_state: 'Mapping | None' = None) -> 'dict'
   save_bank: def kilearn.adapters.save_bank(model: 'nn.Module', out_dir: 'str | Path', *, base_manifest: 'Mapping', precision: 'str', step: 'int' = 0, data_sha256: 'str | None' = None, parent: 'str | None' = None, codec: 'Mapping[str, str] | None' = None, train_state: 'Mapping | None' = None) -> 'dict'
   snapshot: def kilearn.adapters.snapshot(model: 'nn.Module') -> 'dict[str, torch.Tensor]'
+  soup: def kilearn.adapters.soup(model: 'nn.Module', sources, weights, out_dir: 'str | Path', *, base_manifest: 'Mapping', precision: 'str', codec: 'Mapping[str, str] | None' = None) -> 'dict'
   verify: def kilearn.adapters.verify(artifact_dir: 'str | Path') -> 'tuple[dict, dict[str, torch.Tensor]]'
 
 module kilearn.advantages
@@ -934,6 +935,7 @@ module kilearn_run.stages.rollout
     .hold_reference_here(self) -> 'None'
     .save(self, out_dir: 'str | Path', *, codec: 'Mapping | None' = None) -> 'dict'
     .sft(self, rr: 'RoundRows', *, lr: 'float', epochs: 'int', rows_per_step: 'int' = 16, seed: 'int' = 0) -> 'dict'
+    .soup(self, sources: 'Sequence[str | Path]', weights: 'Sequence[float]', out_dir: 'str | Path', *, codec: 'Mapping | None' = None) -> 'dict'
     .step(self, rr: 'RoundRows', *, lr: 'float', drop_zero: 'bool' = True) -> 'dict'
   RoundRows: class kilearn_run.stages.rollout.RoundRows(object)(rows: 'list[Row]', counts: 'dict' = <factory>) -> None
   Row: class kilearn_run.stages.rollout.Row(object)(ids: 'list[int]', sampled: 'list[bool]', sampler_logprobs: 'list[float]', group: 'str', reward: 'float', episode: 'int', advantage: 'float' = 0.0, routing: 'Any' = None) -> None

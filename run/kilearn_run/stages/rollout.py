@@ -305,3 +305,13 @@ class RLTrainer:
         return self.backend.save(self.session, out_dir, step=self.steps, data_sha256=None, train_state=None,
                                  codec=codec)
 
+    def soup(self, sources: Sequence[str | Path], weights: Sequence[float], out_dir: str | Path, *,
+             codec: Mapping | None = None) -> dict:
+        """One adapter whose update is the weighted mean of the `sources`' updates, exactly (kilearn.adapters.soup):
+        adapters on this trainer's base of its adapter's specification, such as its own rounds. Written from the
+        model this trainer holds, whose adapter, optimizer and what trains go on as they were. Returns its manifest."""
+        from kilearn import adapters as ka
+
+        return ka.soup(self.loaded.model, sources, weights, out_dir, base_manifest=self.loaded.manifest,
+                       precision=self.session.precision, codec=codec)
+
