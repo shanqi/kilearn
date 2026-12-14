@@ -71,6 +71,9 @@ th { color: var(--ink-2); font-weight: 600; } td.num { font-variant-numeric: tab
 .marker { stroke: var(--surface); stroke-width: 2; }
 .endlabel { fill: var(--ink-2); font-size: 11px; }
 .crosshair { stroke: var(--muted); stroke-width: 1; stroke-dasharray: none; }
+.notes { margin: 0 0 24px; font-size: 13px; }
+.notes table { font-size: 13px; } .notes td, .notes th { padding: 4px 14px 4px 0; border-bottom: 1px solid var(--hairline); }
+.notes ul, .notes ol { padding-left: 20px; }
 </style>
 </head>
 <body>
@@ -79,10 +82,22 @@ th { color: var(--ink-2); font-weight: 600; } td.num { font-variant-numeric: tab
     <div><h1>Training runs</h1><p class="meta" id="meta">loading…</p></div>
     <p class="meta" id="roots"></p>
   </header>
+  <section class="notes" id="notes" hidden></section>
   <div id="groups"></div>
 </div>
 <div class="tip" id="tip"></div>
 <script>
+// The project's own notes (an HTML fragment it passed in), above the runs: replaced only when they change, so an
+// open <details> in them stays open across refreshes. A notes file that cannot be read says so.
+function showNotes(notes) {
+  const el = document.getElementById("notes");
+  const key = JSON.stringify(notes || null);
+  if (el.dataset.key === key) return;
+  el.dataset.key = key; el.innerHTML = "";
+  if (notes && notes.html != null) el.innerHTML = notes.html;
+  else if (notes) { const p = document.createElement("p"); p.className = "meta"; p.textContent = `notes ${notes.path}: ${notes.error}`; el.appendChild(p); }
+  el.hidden = !notes;
+}
 const SERIES = ["--s1","--s2","--s3","--s4","--s5","--s6","--s7","--s8"];
 const fmt = {
   n(v, d) { if (v == null || Number.isNaN(v)) return "—"; const a = Math.abs(v); if (d != null) return v.toFixed(d);
@@ -205,6 +220,7 @@ async function refresh() {
     const data = await (await fetch("/data.json", {cache: "no-store"})).json();
     document.getElementById("meta").textContent = `${data.runs.length} run${data.runs.length === 1 ? "" : "s"} · read ${fmt.time(data.generated)} · refreshes every ${data.refresh_seconds} s`;
     document.getElementById("roots").textContent = data.roots.join(" · ");
+    showNotes(data.notes);
     const container = document.getElementById("groups"); container.innerHTML = "";
     if (!data.groups.length) { container.innerHTML = `<p class="empty">No run folders yet under ${data.roots.join(", ")}.</p>`; }
     data.groups.forEach(g => renderGroup(container, g));

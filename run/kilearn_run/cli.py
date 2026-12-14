@@ -54,6 +54,8 @@ class Settings:
     - `environment`: the keys of a run's environment record that the dashboard's page shows, in that order (`status`
       prints without them); None: every `*_commit` key a record holds (`kilearn_run.run.dashboard`).
     - `port`: the dashboard's default port; None makes `dashboard --port` required.
+    - `notes`: the dashboard's notes, an HTML file of the project's own shown above the runs and read again with every
+      refresh (`dashboard --notes` gives another); None: no notes.
     """
 
     prog: str = "kilearn-run"
@@ -61,6 +63,7 @@ class Settings:
     declarations: Callable[[], Mapping] | None = None
     environment: Sequence[str] | None = None
     port: int | None = None
+    notes: Path | str | None = None
 
     def __post_init__(self):
         if not isinstance(self.prog, str) or not self.prog:
@@ -74,6 +77,8 @@ class Settings:
         if self.port is not None and (isinstance(self.port, bool) or not isinstance(self.port, int)
                                       or not 0 <= self.port <= 65535):
             raise ValueError(f"Settings.port is a port number (0 to 65535) or None, got {self.port!r}")
+        if self.notes is not None and (not isinstance(self.notes, (str, Path)) or not str(self.notes)):
+            raise ValueError(f"Settings.notes is the path of an HTML file or None, got {self.notes!r}")
 
 
 DEFAULT = Settings()  # the \`kilearn-run\` program's
@@ -621,7 +626,8 @@ def cmd_status(args, settings: Settings) -> int:
 def cmd_dashboard(args, settings: Settings) -> int:
     from kilearn_run.run.dashboard import serve
 
-    serve([Path(r) for r in args.runs], args.port, environment=settings.environment)
+    serve([Path(r) for r in args.runs], args.port, environment=settings.environment,
+          notes=Path(args.notes) if args.notes is not None else None)
     return 0
 
 
@@ -814,6 +820,8 @@ def add_commands(sub, settings: Settings = DEFAULT) -> None:
     p = sub.add_parser("dashboard", help="the runs on a page at 127.0.0.1")
     p.add_argument("--runs", action="append", required=True)
     p.add_argument("--port", type=_whole(0, 65535), default=settings.port, required=settings.port is None)
+    p.add_argument("--notes", default=settings.notes,
+                   help="an HTML file shown above the runs, read again with every refresh")
     _runs(p, cmd_dashboard, settings)
 
 

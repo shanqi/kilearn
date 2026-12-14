@@ -9,9 +9,11 @@ back from another machine reads the same way, so one page can follow runs on sev
 A run with status `running` whose heartbeat is older than STALE_S is shown as making no progress: it may be paused,
 stopped without writing its status, or on a machine whose folder has not been synced; the page cannot tell which.
 
-What a project chooses is passed in: the port the page is served on, and `environment`, the keys of a run's
-environment record (`kilearn_run.run.environment`) the view shows. By default those are every key that names a commit
-(`*_commit`): kilearn's, and the project's own under the name it gave.
+What a project chooses is passed in: the port the page is served on, `environment`, the keys of a run's
+environment record (`kilearn_run.run.environment`) the view shows, and `notes`, a file of its own shown above the runs.
+By default the keys are every key that names a commit (`*_commit`): kilearn's, and the project's own under the name it
+gave. The notes are an HTML fragment (a summary table, say), read again with every refresh, so an edit shows without a
+restart; they are the project's own file, shown as written, and nothing in them comes from a run folder.
 """
 
 from __future__ import annotations
@@ -27,7 +29,7 @@ from typing import Any
 
 from kilearn_run.run.folder import RunFolder, find_runs
 
-__all__ = ["HOST", "MAX_POINTS", "PAGE", "REFRESH_S", "STALE_S", "collect", "make_server", "render_table",
+__all__ = ["HOST", "MAX_POINTS", "PAGE", "REFRESH_S", "STALE_S", "collect", "make_server", "read_notes", "render_table",
            "render_text", "serve"]
 
 
@@ -179,7 +181,19 @@ def _gb(value) -> float | None:
     return round(value / 1e9, 1) if isinstance(value, (int, float)) else None
 
 
-def collect(runs_dirs: list[Path], now: float | None = None, *, environment: Sequence[str] | None = None) -> dict:
+def read_notes(path: Path | str | None) -> dict | None:
+    """The project's notes for the page: {"path", "html"} with the file's text, or {"path", "error"} when it cannot be
+    read (missing, not UTF-8), so the page says so instead of quietly dropping them. None without a notes file."""
+    if path is None:
+        return None
+    try:
+        return {"path": str(path), "html": Path(path).read_text(encoding="utf-8")}
+    except (OSError, UnicodeDecodeError) as e:
+        return {"path": str(path), "error": f"{type(e).__name__}: {e}"}
+
+
+def collect(runs_dirs: list[Path], now: float | None = None, *, environment: Sequence[str] | None = None,
+            notes: Path | str | None = None) -> dict:
     now = now or time.time()
     views = [run_view(f, now, environment=environment) for f in find_runs(runs_dirs)]
     views.sort(key=lambda v: v.get("started") or "", reverse=True)
@@ -195,7 +209,7 @@ def collect(runs_dirs: list[Path], now: float | None = None, *, environment: Seq
         controls = [c for c in views if main_of(c) == v["name"]]
         groups.append({"main": v, "controls": controls})
     return {"generated": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), "refresh_seconds": REFRESH_S,
-            "roots": [str(r) for r in runs_dirs], "runs": views, "groups": groups}
+            "roots": [str(r) for r in runs_dirs], "runs": views, "groups": groups, "notes": read_notes(notes)}
 
 
 def render_text(view: dict) -> str:
@@ -243,7 +257,8 @@ def render_table(view: dict, *, match: str = "") -> str:
     return "\n".join("  ".join(c.ljust(w) for c, w in zip(r, widths)).rstrip() for r in rows)
 
 
-def make_server(runs_dirs: list[Path], port: int, *, environment: Sequence[str] | None = None) -> ThreadingHTTPServer:
+def make_server(runs_dirs: list[Path], port: int, *, environment: Sequence[str] | None = None,
+                notes: Path | str | None = None) -> ThreadingHTTPServer:
     """The page and its data on 127.0.0.1 at `port` (0: a free one, read back from `server_address`)."""
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):  # noqa: N802 (the name http.server calls)
@@ -254,7 +269,7 @@ def make_server(runs_dirs: list[Path], port: int, *, environment: Sequence[str] 
                 self.end_headers()
                 return
             if self.path.startswith("/data.json"):
-                body = json.dumps(collect(runs_dirs, environment=environment)).encode("utf-8")
+                body = json.dumps(collect(runs_dirs, environment=environment, notes=notes)).encode("utf-8")
                 kind = "application/json; charset=utf-8"
             elif self.path in ("/", "/index.html"):
                 body = PAGE.read_bytes()
@@ -276,8 +291,9 @@ def make_server(runs_dirs: list[Path], port: int, *, environment: Sequence[str] 
     return ThreadingHTTPServer((HOST, port), Handler)
 
 
-def serve(runs_dirs: list[Path], port: int, *, environment: Sequence[str] | None = None) -> None:
-    server = make_server(runs_dirs, port, environment=environment)
+def serve(runs_dirs: list[Path], port: int, *, environment: Sequence[str] | None = None,
+          notes: Path | str | None = None) -> None:
+    server = make_server(runs_dirs, port, environment=environment, notes=notes)
     port = server.server_address[1]  # the port it is listening on: the one asked for, or the free one 0 took
     print(f"training runs on http://{HOST}:{port}/ — reading {', '.join(map(str, runs_dirs))} every {REFRESH_S} s; "
           "Ctrl-C stops")

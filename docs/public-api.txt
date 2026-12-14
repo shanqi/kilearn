@@ -544,12 +544,12 @@ module kilearn_run
 
 module kilearn_run.cli
   DEFAULT: Settings
-  Settings: class kilearn_run.cli.Settings(object)(prog: 'str' = 'kilearn-run', records: 'Path | None' = None, declarations: 'Callable[[], Mapping] | None' = None, environment: 'Sequence[str] | None' = None, port: 'int | None' = None) -> None
-  add_commands: def kilearn_run.cli.add_commands(sub, settings: 'Settings' = Settings(prog='kilearn-run', records=None, declarations=None, environment=None, port=None)) -> 'None'
+  Settings: class kilearn_run.cli.Settings(object)(prog: 'str' = 'kilearn-run', records: 'Path | None' = None, declarations: 'Callable[[], Mapping] | None' = None, environment: 'Sequence[str] | None' = None, port: 'int | None' = None, notes: 'Path | str | None' = None) -> None
+  add_commands: def kilearn_run.cli.add_commands(sub, settings: 'Settings' = Settings(prog='kilearn-run', records=None, declarations=None, environment=None, port=None, notes=None)) -> 'None'
   entry: def kilearn_run.cli.entry() -> 'int'
   key_values: def kilearn_run.cli.key_values(items: 'list[str] | None') -> 'dict'
   load_teacher: def kilearn_run.cli.load_teacher(backend, artifact, adapter, *, base_dtype)
-  main: def kilearn_run.cli.main(argv: 'list[str] | None' = None, settings: 'Settings' = Settings(prog='kilearn-run', records=None, declarations=None, environment=None, port=None)) -> 'int'
+  main: def kilearn_run.cli.main(argv: 'list[str] | None' = None, settings: 'Settings' = Settings(prog='kilearn-run', records=None, declarations=None, environment=None, port=None, notes=None)) -> 'int'
   program: def kilearn_run.cli.program(main: 'Callable[[list[str] | None], int]', prog: 'str', argv: 'list[str] | None' = None) -> 'int'
 
 module kilearn_run.data
@@ -822,11 +822,12 @@ module kilearn_run.run.dashboard
   PAGE: PosixPath
   REFRESH_S: int = 10
   STALE_S: int = 180
-  collect: def kilearn_run.run.dashboard.collect(runs_dirs: 'list[Path]', now: 'float | None' = None, *, environment: 'Sequence[str] | None' = None) -> 'dict'
-  make_server: def kilearn_run.run.dashboard.make_server(runs_dirs: 'list[Path]', port: 'int', *, environment: 'Sequence[str] | None' = None) -> 'ThreadingHTTPServer'
+  collect: def kilearn_run.run.dashboard.collect(runs_dirs: 'list[Path]', now: 'float | None' = None, *, environment: 'Sequence[str] | None' = None, notes: 'Path | str | None' = None) -> 'dict'
+  make_server: def kilearn_run.run.dashboard.make_server(runs_dirs: 'list[Path]', port: 'int', *, environment: 'Sequence[str] | None' = None, notes: 'Path | str | None' = None) -> 'ThreadingHTTPServer'
+  read_notes: def kilearn_run.run.dashboard.read_notes(path: 'Path | str | None') -> 'dict | None'
   render_table: def kilearn_run.run.dashboard.render_table(view: 'dict', *, match: 'str' = '') -> 'str'
   render_text: def kilearn_run.run.dashboard.render_text(view: 'dict') -> 'str'
-  serve: def kilearn_run.run.dashboard.serve(runs_dirs: 'list[Path]', port: 'int', *, environment: 'Sequence[str] | None' = None) -> 'None'
+  serve: def kilearn_run.run.dashboard.serve(runs_dirs: 'list[Path]', port: 'int', *, environment: 'Sequence[str] | None' = None, notes: 'Path | str | None' = None) -> 'None'
 
 module kilearn_run.run.environment
   environment: def kilearn_run.run.environment.environment(*, project: 'str | None', root: 'Path | None' = None, marker: 'str | None' = None, source: 'Sequence[str]' = (), packages: 'Sequence[str]' = ('kilearn', 'kilearn-run', 'torch', 'transformers', 'safetensors', 'peft', 'huggingface-hub', 'numpy'), distribution: 'str | None' = None) -> 'dict[str, Any]'

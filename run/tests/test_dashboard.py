@@ -97,6 +97,43 @@ def test_the_page_serves_its_html_and_json(tmp_path):
         server.server_close()
 
 
+def test_the_projects_notes_are_in_the_view_read_again_each_time_and_say_when_they_cannot_be_read(tmp_path):
+    make_run(tmp_path, "noted")
+    notes = tmp_path / "notes.html"
+    notes.write_text("<table><tr><td>Mac</td><td>94</td></tr></table>", encoding="utf-8")
+    assert dashboard.collect([tmp_path])["notes"] is None  # no notes file, no notes
+    assert dashboard.collect([tmp_path], notes=notes)["notes"] == {
+        "path": str(notes), "html": "<table><tr><td>Mac</td><td>94</td></tr></table>"}
+    notes.write_text("<p>edited</p>", encoding="utf-8")  # an edit shows at the next read, without a restart
+    assert dashboard.collect([tmp_path], notes=notes)["notes"]["html"] == "<p>edited</p>"
+    missing = dashboard.collect([tmp_path], notes=tmp_path / "gone.html")["notes"]
+    assert set(missing) == {"path", "error"} and missing["error"].startswith("FileNotFoundError")
+    notes.write_bytes(b"\xff\xfe not text")
+    assert dashboard.collect([tmp_path], notes=notes)["notes"]["error"].startswith("UnicodeDecodeError")
+    assert dashboard.collect([tmp_path], notes=notes)["runs"][0]["name"] == "noted"  # the runs show either way
+
+
+def test_the_page_shows_the_notes_it_is_served_above_the_runs(tmp_path):
+    import threading
+    import urllib.request
+
+    make_run(tmp_path, "served")
+    notes = tmp_path / "notes.html"
+    notes.write_text("<p>summary</p>", encoding="utf-8")
+    server = dashboard.make_server([tmp_path], port=0, notes=notes)
+    port = server.server_address[1]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        data = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/data.json").read().decode("utf-8"))
+        assert data["notes"] == {"path": str(notes), "html": "<p>summary</p>"}
+    finally:
+        server.shutdown()
+        server.server_close()
+    page = dashboard.PAGE.read_text(encoding="utf-8")
+    assert page.index('id="notes"') < page.index('id="groups"')  # above the runs
+    assert "showNotes(data.notes);" in page and "el.innerHTML = notes.html" in page and "notes.error" in page
+
+
 def test_the_page_answers_only_requests_for_this_machines_own_names(tmp_path):
     import http.client
     import threading

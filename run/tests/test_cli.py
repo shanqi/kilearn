@@ -171,17 +171,22 @@ def test_the_views_of_runs_show_the_projects_environment_keys_on_its_port(capsys
     from kilearn_run.run import dashboard
 
     calls = []
-    monkeypatch.setattr(dashboard, "serve", lambda roots, port, environment=None: calls.append((roots, port,
-                                                                                               environment)))
-    settings = cli.Settings(environment=("project_commit", "kilearn_commit"), port=8123)
+    monkeypatch.setattr(dashboard, "serve", lambda roots, port, environment=None, notes=None: calls.append(
+        (roots, port, environment, notes)))
+    settings = cli.Settings(environment=("project_commit", "kilearn_commit"), port=8123, notes=tmp_path / "n.html")
     assert run(capsys, "dashboard", "--runs", tmp_path, settings=settings)[0] == 0
     assert run(capsys, "dashboard", "--runs", tmp_path, "--port", 0, settings=settings)[0] == 0
-    assert calls == [([tmp_path], 8123, ("project_commit", "kilearn_commit")),
-                     ([tmp_path], 0, ("project_commit", "kilearn_commit"))]
+    assert run(capsys, "dashboard", "--runs", tmp_path, "--notes", tmp_path / "other.html", settings=settings)[0] == 0
+    assert calls == [([tmp_path], 8123, ("project_commit", "kilearn_commit"), tmp_path / "n.html"),
+                     ([tmp_path], 0, ("project_commit", "kilearn_commit"), tmp_path / "n.html"),
+                     ([tmp_path], 8123, ("project_commit", "kilearn_commit"), tmp_path / "other.html")]
+    del calls[:]
     code, _, err = run(capsys, "dashboard", "--runs", tmp_path)
     assert code == 2 and "the following arguments are required: --port" in err  # kilearn-run alone: name the port
     code, _, err = run(capsys, "dashboard", "--runs", tmp_path, "--port", 65536)
-    assert code == 2 and "argument --port: must be at most 65535, got 65536" in err and calls[-1][1] == 0
+    assert code == 2 and "argument --port: must be at most 65535, got 65536" in err and not calls
+    assert run(capsys, "dashboard", "--runs", tmp_path, "--port", 0)[0] == 0
+    assert calls == [([tmp_path], 0, None, None)]  # kilearn-run alone: no notes
     seen = []
     real = dashboard.collect
     monkeypatch.setattr(dashboard, "collect", lambda roots, now=None, environment=None: seen.append(environment)
@@ -534,6 +539,8 @@ def test_a_probe_builds_its_backend_with_the_runs_options(capsys, tmp_path, word
     ({"port": True}, "port is a port number"),
     ({"prog": ""}, "prog is the program's name"),
     ({"declarations": {"version": "x"}}, "declarations is a callable or None"),
+    ({"notes": 3}, "notes is the path of an HTML file"),
+    ({"notes": ""}, "notes is the path of an HTML file"),
 ])
 def test_settings_a_project_gives_wrongly_are_refused_when_made(given, why):
     """A project's settings are checked when it makes them, not when a command first reads one: a string given as the
