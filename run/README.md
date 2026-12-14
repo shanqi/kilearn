@@ -49,11 +49,12 @@ if __name__ == "__main__":
 - `records` is the support records folder `gate` writes into; without one, `gate --records DIR` is required.
 - `declarations` registers the project's onboarding declarations with kilearn before a gate reads a release, and is
   handed to `import-release`, which records what it returned.
-- `environment` and `port` are the dashboard's: the environment keys a run's row on its page shows, and the default
-  port; without a port, `dashboard --port` is required. `status` prints without them.
+- `environment`, `port` and `notes` are the dashboard's: the environment keys a run's row on its page shows, the
+  default port, and an HTML file of the project's own shown above the runs (`dashboard --notes` gives another);
+  without a port, `dashboard --port` is required. `status` prints without them.
 - `Settings` checks its fields when it is made: `prog` a nonempty name, `declarations` a callable or None,
   `environment` a sequence of key names (one string is refused, since it would read as its letters), `port` a whole
-  number from 0 to 65535 or None.
+  number from 0 to 65535 or None, `notes` a path or None.
 - Admission for `train`, `conclude` and `profile`, the tasks `fetch`, `compile`, `answers`, `probe` and `score` know,
   and the schema names `plan` reads are what the project registered with kilearn-run (its site, its tasks, its aliases),
   in place once the project is imported.
@@ -333,6 +334,7 @@ view = dashboard.collect([Path("runs")])        # one JSON-able view: each run, 
 print(dashboard.render_text(view))              # the same in the terminal
 print(dashboard.render_table(view, match="lr")) # main runs side by side, oldest first: how a sweep is read
 dashboard.serve([Path("runs")], 8790)           # a page at 127.0.0.1:8790 that reads the view every 10 s
+dashboard.serve([Path("runs")], 8790, notes=Path("docs/notes.html"))  # with the project's notes above the runs
 ```
 
 - A main run and the controls that name it (`control_of`) form one group. A control names its main run by the path
@@ -346,6 +348,11 @@ dashboard.serve([Path("runs")], 8790)           # a page at 127.0.0.1:8790 that 
   (`kilearn_run.run.environment`) the view shows, in that order. A key the record lacks shows as None, and a value
   that is not text as its JSON. Left out, it is every `*_commit` key the record holds, sorted. A run's file that is
   not JSON (damaged, or not UTF-8) shows as missing, and the other runs show as before.
+- `notes` is an HTML fragment of the project's own (a summary table, say), shown above the runs. It is read again
+  with every refresh, so an edit shows within 10 s without a restart, and replaced on the page only when it changes,
+  so an open `<details>` in it stays open. It is shown as written: it is the project's file, and nothing in it comes
+  from a run folder. A notes file that cannot be read (missing, not UTF-8) shows as one line saying why, and the runs
+  show as before. The view holds it as `notes`: `{"path", "html"}`, `{"path", "error"}`, or None without one.
 - The page answers only a request that names this machine as its host (`127.0.0.1`, `localhost`, `[::1]`), and
   refuses any other with 403: a web page whose own name is pointed at 127.0.0.1 (DNS rebinding) reads nothing.
 
