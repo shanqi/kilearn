@@ -5,7 +5,9 @@ The HF checkpoint is the model: the training definition is the HF `transformers`
 
 from __future__ import annotations
 
+import collections
 import functools
+import math
 import sys
 from dataclasses import dataclass
 from typing import Callable, Mapping, Sequence
@@ -93,28 +95,149 @@ def _guard_linear_attention(model: nn.Module) -> nn.Module:
     return model
 
 
-def _selector_within_budget(forward):
-    """Qwen4ExpTextQSAIndexer's forward, taking its own result directly where it is known without its loop. The
-    selector keeps, for each query, the top `token_budget` of the tokens it sees: the keys pooled in blocks of
-    `compress_ratio`, the best `token_budget // compress_ratio` blocks, then the last incomplete block. A query that sees
-    no more than `token_budget` tokens has no more blocks than that and keeps every one: the selector's mask is then
-    the visible mask itself (head 0 of it, as the loop reads it), boolean or additive as the loop returns it. When the
-    keys fit the budget (attention_mask's last dimension) that holds for every query. transformers computes it with a
-    Python loop over every query of every row (a torch.nonzero that waits on the device each time), which dominated a
-    training step; the shortcut skips that loop, and the selector's weights receive no gradient either way
-    (onboard.NO_GRADIENT). With a cache (transformers makes one on every forward unless use_cache is off) it appends
-    the selector's token keys as the loop does, so a later step past the budget, which the loop computes, reads the
-    keys it would have written. Keys past the budget: the loop."""
+# The selector past its budget: elements a step holds at once (queries x keys, or queries x heads x blocks), and how
+# many queries it chose for all at once, by the loop's own steps (exact ties), and in forwards the loop ran whole.
+_SELECTOR_CHUNK = 2 ** 26
+_SELECTOR_COUNTS: collections.Counter = collections.Counter()
+
+
+def _contiguous_rows(visible: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """For a (batch, queries, keys) visible mask: each row's first visible key and each query's count of visible keys,
+    where every query sees one contiguous range of keys and every query of a row that sees any starts at the row's
+    first (a causal mask; right padding without a mask; left padding with one). None where some query does not. The
+    check reads the mask a chunk of queries at a time."""
+    batch, length, width = visible.shape
+    positions = torch.arange(width, device=visible.device)
+    first = torch.empty(batch, length, dtype=torch.long, device=visible.device)
+    count = torch.empty_like(first)
+    for queries in torch.arange(length, device=visible.device).split(max(1, _SELECTOR_CHUNK // max(1, batch * width))):
+        seen = visible[:, queries]
+        n = seen.sum(-1)
+        start = seen.to(torch.uint8).argmax(-1)
+        expected = (positions >= start[..., None]) & (positions < (start + n)[..., None])
+        if not torch.equal(expected, seen):
+            return None
+        first[:, queries], count[:, queries] = start, n
+    starts = torch.where(count > 0, first, width).amin(-1)
+    if bool(((count > 0) & (first != starts[:, None])).any()):
+        return None
+    return torch.where(starts < width, starts, 0), count
+
+
+def _selector(forward):
+    """Qwen4ExpTextQSAIndexer's forward without its Python loop. The selector keeps, for each query, the top
+    `token_budget` of the tokens it sees: the keys pooled in blocks of `compress_ratio`, the best
+    `token_budget // compress_ratio` blocks, then the last incomplete block. transformers computes it with a Python loop
+    over every query of every row (a torch.nonzero that waits on the device each time), which dominated a training
+    step: ~49 of 56 s a step on 1,024-token rows, and it grows with every token of a row. The selector's weights receive
+    no gradient either way (onboard.NO_GRADIENT).
+
+    Keys within the budget (attention_mask's last dimension): a query has no more blocks than the budget keeps and
+    keeps every one, so the selector's mask is the visible mask itself (head 0 of it, as the loop reads it), boolean
+    or additive as the loop returns it, the loop's result to the bit; the selector's projection runs only to fill a
+    cache.
+
+    Keys past it, where every query sees one contiguous range of keys starting at its row's first (the causal mask of
+    training and scoring, right padding without a mask, left padding with one): a row's blocks are then the same for
+    every query, so each row's block keys are pooled once (as the loop pools them, block by block), every query's
+    scores come from one product, and a query that sees more blocks than the budget keeps takes its best by topk. A
+    query whose last block kept and first left out score exactly alike takes the loop's own steps, since which of them
+    the loop keeps is its topk's order among equals (blocks scoring 0 just past the budget, where fewer blocks score
+    above 0 than the budget keeps). The result is the loop's where the product of all queries at once rounds as the
+    loop's product of one does: on CPU, to the bit. Where a device rounds them apart (the Mac's GPU, by a unit in the
+    last place), a query whose two blocks at the edge sit within that rounding may keep the other one: a choice float32
+    rounding decides either way (1 query of 45,144 on 4,096- to 24,576-token rows on the Mac). Masks of any other
+    shape: the loop.
+
+    With a cache (transformers makes one on every forward unless use_cache is off) both paths append the selector's
+    token keys as the loop does, so a later step reads the keys the loop would have written."""
+    rope = sys.modules[forward.__module__].apply_rotary_pos_emb
+
+    def pooled(self, keys, tokens, cos, sin):
+        """The loop's block keys: one row's keys at tokens (blocks, compress_ratio) averaged, normed, and rotated at
+        each block's first token."""
+        groups = keys.index_select(0, tokens.flatten()).view(*tokens.shape, self.index_head_dim)
+        mean = self.k_layernorm(groups.float().mean(dim=1).to(keys.dtype))
+        firsts = tokens[:, 0]
+        return rope(mean.unsqueeze(1), cos=cos.index_select(0, firsts), sin=sin.index_select(0, firsts)).squeeze(1)
+
+    def scores(self, q, blocks):
+        """The loop's score of each block for queries q (..., heads, dim): each head's product, ReLU, summed."""
+        products = torch.matmul(q.float(), blocks.float().transpose(-1, -2)).transpose(-1, -2)
+        return torch.relu(products).sum(dim=-1) / math.sqrt(self.index_head_dim)
+
+    def loop_steps(self, q, keys, cos, sin, visible):
+        """The loop's own steps for one query: the tokens it keeps."""
+        local = torch.nonzero(visible, as_tuple=False).flatten()
+        n = local.shape[-1] // self.compress_ratio
+        tokens = local[: n * self.compress_ratio].view(n, self.compress_ratio)
+        best = scores(self, q, pooled(self, keys, tokens, cos, sin)).topk(min(self.block_topk, n), dim=0).indices
+        return torch.cat([tokens.index_select(0, best).flatten(), local[n * self.compress_ratio:]])
+
+    def choose(self, q, keys, cos, sin, visible, starts, count):
+        """The selected tokens, (batch, queries, keys), for a mask _contiguous_rows accepts."""
+        ratio, keep, width = self.compress_ratio, self.block_topk, visible.shape[-1]
+        selected = visible.clone()
+        blocks = torch.div(count, ratio, rounding_mode="floor")
+        positions = torch.arange(width, device=visible.device)
+        for b in range(visible.shape[0]):
+            past = torch.nonzero(blocks[b] > keep).flatten()
+            if not past.numel():
+                continue
+            start, n = int(starts[b]), int(blocks[b].max())
+            tokens = torch.arange(start, start + n * ratio, device=visible.device).view(n, ratio)
+            block_keys = pooled(self, keys[b], tokens, cos[b], sin[b])
+            for queries in past.split(max(1, _SELECTOR_CHUNK // max(q.shape[2] * n, width))):
+                seen = blocks[b, queries]
+                got = scores(self, q[b, queries], block_keys)
+                got = got.masked_fill(torch.arange(n, device=got.device) >= seen[:, None], float("-inf"))
+                values, best = got.topk(keep + 1, dim=-1)
+                # an exact tie at the edge: which of the tied blocks the loop keeps is its own topk's
+                certain = values[:, keep - 1] > values[:, keep]
+                kept = torch.zeros_like(got, dtype=torch.bool).scatter_(1, best[:, :keep], True)
+                rows = torch.zeros(len(queries), width, dtype=torch.bool, device=visible.device)
+                rows[:, start:start + n * ratio] = kept.repeat_interleave(ratio, dim=1)
+                rows = visible[b, queries] & (rows | (positions >= (start + seen * ratio)[:, None]))
+                unsure = torch.nonzero(~certain).flatten().tolist()
+                for j in unsure:
+                    i = int(queries[j])
+                    rows[j] = False
+                    rows[j, loop_steps(self, q[b, i], keys[b], cos[b], sin[b], visible[b, i])] = True
+                selected[b, queries] = rows
+                _SELECTOR_COUNTS["chosen"] += len(queries)
+                _SELECTOR_COUNTS["loop steps"] += len(unsure)
+        return selected
+
     @functools.wraps(forward)
     def shortcut(self, hidden_states, position_embeddings, attention_mask, past_key_values=None, *args, **kwargs):
-        if args or kwargs or attention_mask is None or attention_mask.shape[-1] > self.token_budget:
+        if args or kwargs or attention_mask is None:
             return forward(self, hidden_states, position_embeddings, attention_mask, past_key_values, *args, **kwargs)
-        if past_key_values is not None:  # the cache the loop keeps: its token keys, as it computes them
-            batch_size, seq_length, _ = hidden_states.shape
-            token_k = self.index_qk_proj(hidden_states)[..., self.index_n_heads * self.index_head_dim:]
-            past_key_values.update_indexer(token_k.reshape(batch_size, seq_length, -1, self.index_head_dim).squeeze(2),
-                                           self.layer_idx)
         visible = (attention_mask if attention_mask.dtype == torch.bool else attention_mask == 0)[:, :1]
+        if attention_mask.shape[-1] <= self.token_budget:
+            if past_key_values is not None:  # the cache the loop keeps: its token keys, as it computes them
+                batch_size, seq_length, _ = hidden_states.shape
+                token_k = self.index_qk_proj(hidden_states)[..., self.index_n_heads * self.index_head_dim:]
+                past_key_values.update_indexer(
+                    token_k.reshape(batch_size, seq_length, -1, self.index_head_dim).squeeze(2), self.layer_idx)
+        else:
+            with torch.no_grad():
+                rows = _contiguous_rows(visible[:, 0])
+            if rows is None:
+                _SELECTOR_COUNTS["loop forwards"] += 1
+                return forward(self, hidden_states, position_embeddings, attention_mask, past_key_values)
+            # the loop's queries and keys, as it computes them
+            batch_size, seq_length, _ = hidden_states.shape
+            hidden_shape = (batch_size, seq_length, -1, self.index_head_dim)
+            full_cos, full_sin = position_embeddings
+            current_cos, current_sin = full_cos[:, -seq_length:, :], full_sin[:, -seq_length:, :]
+            q, token_k = torch.split(self.index_qk_proj(hidden_states), [
+                self.index_n_heads * self.index_head_dim, self.index_kv_heads * self.index_head_dim], dim=-1)
+            q, raw_keys = q.reshape(*hidden_shape), token_k.reshape(*hidden_shape).squeeze(2)
+            q = rope(self.q_layernorm(q), cos=current_cos, sin=current_sin, unsqueeze_dim=2)
+            if past_key_values is not None:
+                raw_keys = past_key_values.update_indexer(raw_keys, self.layer_idx)
+            with torch.no_grad():
+                visible = choose(self, q, raw_keys, full_cos, full_sin, visible[:, 0], *rows).unsqueeze(1)
         if attention_mask.is_floating_point():
             return torch.where(visible, attention_mask.new_zeros(()), torch.finfo(attention_mask.dtype).min)
         return visible
@@ -125,7 +248,7 @@ def _selector_within_budget(forward):
 # own computation, and runs that computation otherwise: by transformers class name, the replacement's maker. Each is
 # installed as a subclass that keeps the class's name, module and qualified name (as _refusing_cpu), so whatever
 # reads a module's class by name reads the same, and is proven equal to the class's own forward by kilearn's tests.
-SHORTCUTS: dict[str, Callable] = {"Qwen4ExpTextQSAIndexer": _selector_within_budget}
+SHORTCUTS: dict[str, Callable] = {"Qwen4ExpTextQSAIndexer": _selector}
 _SHORTCUT_CLASSES: dict[type, type] = {}
 
 

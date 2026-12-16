@@ -315,9 +315,9 @@ def test_each_selector_carries_its_shortcut_under_its_own_name(tmp_path):
 @pytest.mark.parametrize("cache", [False, True])
 @pytest.mark.parametrize("length,shortcut", [(8, True), (24, False)])  # the shrunk selector's budget is 8 tokens
 def test_the_selector_shortcut_gives_the_loops_logits_and_gradients(tmp_path, length, shortcut, cache):
-    """Within the budget the shortcut is taken (without a cache the selector's projection never runs) and logits and
-    every gradient are the loop's to the bit; past it the loop runs, as transformers wrote it. With the cache
-    transformers makes by default, the shortcut fills it as the loop does."""
+    """Within the budget the visible mask is the selector's (without a cache its projection never runs); past it
+    every query is chosen at once (the projection runs). Either way logits and every gradient are the loop's to the
+    bit. With the cache transformers makes by default, both fill it as the loop does."""
     fast, loop_ = _fresh(tmp_path, "fast"), _loop_only(_fresh(tmp_path, "loop"))
     assert fast.config.indexer_budget == 8
     calls = _projections_run(fast)
@@ -332,7 +332,7 @@ def test_the_selector_shortcut_gives_the_loops_logits_and_gradients(tmp_path, le
 
 def test_generating_across_the_budget_reads_the_keys_the_shortcut_cached(tmp_path):
     """A 6-token prompt and 6 new tokens: the first steps are within the shrunk budget of 8 (the shortcut, filling
-    the selector's key cache), the last ones past it (the loop, reading those keys). The same tokens and the same
+    the selector's key cache), the last ones past it (chosen at once, reading those keys). The same tokens and the same
     cached keys as the loop throughout."""
     from transformers import DynamicCache
 
@@ -373,17 +373,17 @@ def _loop_calls(monkeypatch) -> list[int]:
 
 
 # The shrunk selector's budget is 8 tokens; a row of n tokens is an input of n - 1 positions.
-@pytest.mark.parametrize("lengths,shortcut", [((6, 9), True), ((9, 4, 7), True), ((6, 25), False)])
-def test_a_padded_training_batch_through_kilearns_loop_is_the_selector_loops(tmp_path, monkeypatch, lengths, shortcut):
+@pytest.mark.parametrize("lengths,past", [((6, 9), False), ((9, 4, 7), False), ((6, 25), True), ((40, 25, 6), True)])
+def test_a_padded_training_batch_through_kilearns_loop_is_the_selector_loops(tmp_path, monkeypatch, lengths, past):
     """kilearn's own training path (loop._logits, loop.step_loss) on rows of different lengths padded as training pads
-    them: the selector sees the model's causal mask (the right padding comes after every real token), takes the
-    shortcut while the batch fits its budget and the loop past it, and the logits at every real position and every
-    gradient are the loop's to the bit."""
+    them: the selector sees the model's causal mask (the right padding comes after every real token), returns it while
+    the batch fits its budget and chooses for every query at once past it, never running transformers' loop, and the
+    logits at every real position and every gradient are the loop's to the bit."""
     fast, loop_ = _fresh(tmp_path, "fast"), _loop_only(_fresh(tmp_path, "loop"))
     batch = _collated(lengths, fast.config.vocab_size)
     real = batch.loss_mask
     calls = _loop_calls(monkeypatch)
-    out = {}
+    out, chosen = {}, km._SELECTOR_COUNTS["chosen"]
     for name, model in (("fast", fast), ("loop", loop_)):
         before = calls[0]
         with torch.no_grad():
@@ -393,18 +393,19 @@ def test_a_padded_training_batch_through_kilearns_loop_is_the_selector_loops(tmp
         loop.step_loss(model, [batch], [ks.CrossEntropy()], precision="fp32")
         out[name] = (logits[real], {n: p.grad.detach().clone() for n, p in model.named_parameters() if p.grad is not None},
                      calls[0] - before)
-    assert (out["fast"][2] == 0) == shortcut and out["loop"][2] > 0
+    assert out["fast"][2] == 0 and out["loop"][2] > 0 and (km._SELECTOR_COUNTS["chosen"] > chosen) == past
     assert torch.equal(out["fast"][0], out["loop"][0])
     grads_fast, grads_loop = out["fast"][1], out["loop"][1]
     assert grads_fast.keys() == grads_loop.keys() and all(torch.equal(grads_fast[n], grads_loop[n]) for n in grads_fast)
 
 
-def test_a_left_padded_batch_with_its_attention_mask_is_the_selector_loops(tmp_path, monkeypatch):
+@pytest.mark.parametrize("lengths,width", [((8, 6, 3), 8), ((30, 21, 9), 30)])  # within the budget of 8, past it
+def test_a_left_padded_batch_with_its_attention_mask_is_the_selector_loops(tmp_path, monkeypatch, lengths, width):
     """Scoring and generating pad on the left and pass the padding mask: rows then see different keys, and the
-    shortcut returns each row's own visible keys, as the loop keeps them. The last row is the most padded, so a
-    shortcut that gave every row one row's mask would hide real keys from the others."""
+    selector keeps each row's own, as the loop keeps them: within the budget its visible keys, past it blocks pooled
+    from its own first real token. The last row is the most padded, so a selector that gave every row one row's mask,
+    or pooled every row's blocks from key 0, would show other keys than the loop."""
     fast, loop_ = _fresh(tmp_path, "fast"), _loop_only(_fresh(tmp_path, "loop"))
-    lengths, width = (8, 6, 3), 8  # within the budget of 8
     g = torch.Generator().manual_seed(0)
     ids = torch.zeros(len(lengths), width, dtype=torch.long)
     mask = torch.zeros(len(lengths), width, dtype=torch.long)
@@ -418,3 +419,90 @@ def test_a_left_padded_batch_with_its_attention_mask_is_the_selector_loops(tmp_p
         b = loop_(input_ids=ids, attention_mask=mask, use_cache=False).logits
     real = mask.bool()
     assert calls[0] > 0 and torch.equal(a[real], b[real])
+
+
+# --- the selector past its budget, one selector of the shrunk model against transformers' loop -----------------------
+
+def _selector_and_loop(tmp_path):
+    """One selector of the shrunk model, on kilearn's class, and its transformers class's own forward: the loop."""
+    selector = next(m for m in _fresh(tmp_path, "m").modules() if type(m).__name__ == SELECTOR)
+    return selector, type(selector).__mro__[1].forward
+
+
+def _rotations(batch, width, dim, dtype):
+    """Rotary tables for keys 0..width-1 over half the selector's head (the release rotates part of it)."""
+    rotated = dim // 2
+    angles = torch.outer(torch.arange(width).float(), 1.0 / 10000 ** (torch.arange(0, rotated, 2).float() / rotated))
+    angles = torch.cat([angles, angles], -1)[None].expand(batch, -1, -1)
+    return angles.cos().to(dtype), angles.sin().to(dtype)
+
+
+def _visible(kind, lengths, width):
+    """(rows, 1, width, width) visible masks: causal; left padded (padding neither seen nor seeing); a sliding window
+    of 12 keys (queries of a row start at different keys); causal with key 5 hidden (a query's keys not one range)."""
+    keys = torch.arange(width)
+    causal = keys[None, :] <= keys[:, None]
+    masks = {"causal": lambda n: causal, "window": lambda n: causal & (keys[None, :] > keys[:, None] - 12),
+             "hole": lambda n: causal & (keys != 5)[None, :],
+             "left": lambda n: causal & (keys >= width - n)[None, :] & (keys >= width - n)[:, None]}
+    return torch.stack([masks[kind](n) for n in lengths])[:, None]
+
+
+def _both(selector, loop_forward, hidden, mask, monkeypatch):
+    """The selector's mask and the loop's, the loop's iterations within the selector, and the selector's counts."""
+    rotations = _rotations(hidden.shape[0], hidden.shape[1], selector.index_head_dim, hidden.dtype)
+    calls, before = _loop_calls(monkeypatch), dict(km._SELECTOR_COUNTS)
+    with torch.no_grad():
+        fast = selector(hidden, rotations, mask, None)
+        inside = calls[0]
+        loop_ = loop_forward(selector, hidden, rotations, mask, None)
+    assert calls[0] > inside
+    return fast, loop_, inside, {k: v - before.get(k, 0) for k, v in km._SELECTOR_COUNTS.items()}
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("additive", [False, True])
+@pytest.mark.parametrize("kind,lengths", [("causal", (97,)), ("causal", (64, 64)), ("left", (97, 60, 23))])
+def test_past_its_budget_the_selector_chooses_for_every_query_at_once_as_the_loop_does(tmp_path, monkeypatch, kind,
+                                                                                         lengths, additive, dtype):
+    """Rows of up to 97 keys against a budget of 8 (2 blocks of 4 kept of up to 24): every query that sees more blocks
+    than that is chosen at once, transformers' loop never runs, and the mask, boolean or additive, is the loop's."""
+    selector, loop_forward = _selector_and_loop(tmp_path)
+    selector.to(dtype)
+    width = max(lengths)
+    hidden = torch.randn(len(lengths), width, selector.index_qk_proj.in_features,
+                         generator=torch.Generator().manual_seed(width)).to(dtype)
+    mask = _visible(kind, lengths, width)
+    if additive:
+        mask = torch.where(mask, torch.zeros((), dtype=dtype), torch.finfo(dtype).min)
+    fast, loop_, inside, counts = _both(selector, loop_forward, hidden, mask, monkeypatch)
+    assert inside == 0 and counts.get("chosen", 0) > 0 and not counts.get("loop forwards")
+    assert torch.equal(fast, loop_)
+
+
+def test_blocks_that_tie_at_the_edge_take_the_loops_own_steps(tmp_path, monkeypatch):
+    """Hidden states of zero but at every 97th position: most queries and block keys are zero, so most queries score
+    all of up to 180 blocks 0 and keep 2 of them. Which 2 is topk's order among equals, and topk over all of a row's
+    blocks orders them otherwise than over a query's own (on CPU from about 160 blocks): those queries take the loop's
+    own steps, and the mask is the loop's."""
+    selector, loop_forward = _selector_and_loop(tmp_path)
+    width = 720
+    hidden = torch.zeros(1, width, selector.index_qk_proj.in_features)
+    hidden[0, ::97] = torch.randn(len(range(0, width, 97)), hidden.shape[-1],
+                                  generator=torch.Generator().manual_seed(0))
+    mask = _visible("causal", (width,), width)
+    fast, loop_, inside, counts = _both(selector, loop_forward, hidden, mask, monkeypatch)
+    assert inside == 0 and counts.get("loop steps", 0) > 0
+    assert torch.equal(fast, loop_)
+
+
+@pytest.mark.parametrize("kind", ["window", "hole"])
+def test_a_mask_whose_queries_do_not_see_one_range_from_their_rows_first_key_runs_the_loop(tmp_path, monkeypatch,
+                                                                                          kind):
+    """A sliding window (each query starts at its own key) or a hidden key (a query's keys in two ranges): a row's
+    blocks are not the same for its queries, so the loop runs, as transformers wrote it."""
+    selector, loop_forward = _selector_and_loop(tmp_path)
+    hidden = torch.randn(2, 48, selector.index_qk_proj.in_features, generator=torch.Generator().manual_seed(1))
+    fast, loop_, inside, counts = _both(selector, loop_forward, hidden, _visible(kind, (48, 48), 48), monkeypatch)
+    assert inside > 0 and counts.get("loop forwards") == 1 and not counts.get("chosen")
+    assert torch.equal(fast, loop_)
