@@ -96,9 +96,45 @@ def _guard_linear_attention(model: nn.Module) -> nn.Module:
 
 
 # The selector past its budget: elements a step holds at once (queries x keys, or queries x heads x blocks), and how
-# many queries it chose for all at once, by the loop's own steps (exact ties), and in forwards the loop ran whole.
+# many queries it chose for all at once, of them with an exact tie at the edge chosen at once ("ties at once") or by
+# the loop's own steps ("loop steps"), and in forwards the loop ran whole.
 _SELECTOR_CHUNK = 2 ** 26
 _SELECTOR_COUNTS: collections.Counter = collections.Counter()
+# Whether a device type's topk keeps the lowest-indexed of equal scores at the edge, by (device type, blocks kept).
+_TIES: dict[tuple[str, int], bool] = {}
+
+
+def _lowest_first(scores: torch.Tensor, edge: torch.Tensor, keep: int) -> torch.Tensor:
+    """The `keep` blocks of each row of scores (rows, blocks) that a topk keeps when, of the blocks scoring the row's
+    `keep`-th best (`edge`, (rows, 1)), it keeps the lowest-indexed: every block above it, then as many of those
+    scoring it, from the first, as fill the rest."""
+    above, tied = scores > edge, scores == edge
+    return above | (tied & (tied.cumsum(-1) <= keep - above.sum(-1, keepdim=True)))
+
+
+def _ties_lowest_first(device: torch.device, keep: int) -> bool:
+    """Whether topk on this device, called as transformers' loop calls it (one query's block scores, `keep` kept),
+    keeps the lowest-indexed of the blocks that tie at the edge. CUDA's and the Mac GPU's do (they take the scores
+    above the edge, then the tied ones in the order they lie); CPU's does not (its partial sort leaves equals in an
+    order that depends on the values). Probed once for each device type and budget, on the ties the selector meets:
+    scores of 0 with a few above them, and scores of two values that tie in many places, on as many blocks as just
+    past the budget to 24 times it."""
+    key = (device.type, keep)
+    if key not in _TIES:
+        g, same = torch.Generator().manual_seed(0), True
+        for n in sorted({keep + 1, keep + 7, 2 * keep + 3, 4 * keep, 12 * keep + 5, 24 * keep}):
+            for above in sorted({0, keep // 3, keep - 1}):
+                for scores in (torch.zeros(n), torch.full((n,), 0.5)):
+                    if scores[0] == 0:
+                        scores[torch.randperm(n, generator=g)[:above]] = torch.rand(above, generator=g) + 0.5
+                    else:
+                        scores[torch.randperm(n, generator=g)[:above]] = 1.0
+                    kept = torch.zeros(n, dtype=torch.bool)
+                    kept[scores.to(device).topk(keep, dim=0).indices.cpu()] = True
+                    edge = scores.sort(descending=True).values[keep - 1:keep]
+                    same = same and torch.equal(kept, _lowest_first(scores[None], edge[None], keep)[0])
+        _TIES[key] = same
+    return _TIES[key]
 
 
 def _contiguous_rows(visible: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | None:
@@ -141,9 +177,12 @@ def _selector(forward):
     training and scoring, right padding without a mask, left padding with one): a row's blocks are then the same for
     every query, so each row's block keys are pooled once (as the loop pools them, block by block), every query's
     scores come from one product, and a query that sees more blocks than the budget keeps takes its best by topk. A
-    query whose last block kept and first left out score exactly alike takes the loop's own steps, since which of them
-    the loop keeps is its topk's order among equals (blocks scoring 0 just past the budget, where fewer blocks score
-    above 0 than the budget keeps). The result is the loop's where the product of all queries at once rounds as the
+    query whose last block kept and first left out score exactly alike keeps of them what the loop's topk would keep:
+    its order among equals decides (blocks scoring 0 just past the budget, where fewer blocks score above 0 than the
+    budget keeps: 8-46% of the queries past the budget of 3k- to 24k-token rows of the release's weights). Where the
+    device's topk keeps the lowest-indexed of equals (CUDA's, the Mac GPU's; probed by _ties_lowest_first) every such
+    query is chosen at once, keeping them as the loop would; elsewhere (CPU) it takes the loop's own steps, one query
+    at a time. The result is the loop's where the product of all queries at once rounds as the
     loop's product of one does: on CPU, to the bit. Where a device rounds them apart (the Mac's GPU, by a unit in the
     last place), a query whose two blocks at the edge sit within that rounding may keep the other one: a choice float32
     rounding decides either way (1 query of 45,144 on 4,096- to 24,576-token rows on the Mac). Masks of any other
@@ -180,6 +219,7 @@ def _selector(forward):
         selected = visible.clone()
         blocks = torch.div(count, ratio, rounding_mode="floor")
         positions = torch.arange(width, device=visible.device)
+        lowest_first = _ties_lowest_first(visible.device, keep)
         for b in range(visible.shape[0]):
             past = torch.nonzero(blocks[b] > keep).flatten()
             if not past.numel():
@@ -194,11 +234,15 @@ def _selector(forward):
                 values, best = got.topk(keep + 1, dim=-1)
                 # an exact tie at the edge: which of the tied blocks the loop keeps is its own topk's
                 certain = values[:, keep - 1] > values[:, keep]
-                kept = torch.zeros_like(got, dtype=torch.bool).scatter_(1, best[:, :keep], True)
+                if lowest_first:  # the loop's topk keeps the lowest-indexed of equals: so are they kept here
+                    kept, unsure = _lowest_first(got, values[:, keep - 1:keep], keep), []
+                    _SELECTOR_COUNTS["ties at once"] += int((~certain).sum())
+                else:
+                    kept = torch.zeros_like(got, dtype=torch.bool).scatter_(1, best[:, :keep], True)
+                    unsure = torch.nonzero(~certain).flatten().tolist()
                 rows = torch.zeros(len(queries), width, dtype=torch.bool, device=visible.device)
                 rows[:, start:start + n * ratio] = kept.repeat_interleave(ratio, dim=1)
                 rows = visible[b, queries] & (rows | (positions >= (start + seen * ratio)[:, None]))
-                unsure = torch.nonzero(~certain).flatten().tolist()
                 for j in unsure:
                     i = int(queries[j])
                     rows[j] = False

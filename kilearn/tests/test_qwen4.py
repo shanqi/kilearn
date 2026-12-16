@@ -2,6 +2,7 @@
 the experts and n-gram table merged as transformers' loader merges them, the sparse-attention selector that receives
 no gradient by design, packed rows refused until G7 passes, and LoRA on each group of its non-expert linears."""
 
+import collections
 import json
 import sys
 
@@ -480,19 +481,60 @@ def test_past_its_budget_the_selector_chooses_for_every_query_at_once_as_the_loo
     assert torch.equal(fast, loop_)
 
 
-def test_blocks_that_tie_at_the_edge_take_the_loops_own_steps(tmp_path, monkeypatch):
-    """Hidden states of zero but at every 97th position: most queries and block keys are zero, so most queries score
-    all of up to 180 blocks 0 and keep 2 of them. Which 2 is topk's order among equals, and topk over all of a row's
-    blocks orders them otherwise than over a query's own (on CPU from about 160 blocks): those queries take the loop's
-    own steps, and the mask is the loop's."""
-    selector, loop_forward = _selector_and_loop(tmp_path)
+def _tied(selector):
+    """Hidden states of zero but at every 97th position of a 720-token row, and its causal mask."""
     width = 720
     hidden = torch.zeros(1, width, selector.index_qk_proj.in_features)
     hidden[0, ::97] = torch.randn(len(range(0, width, 97)), hidden.shape[-1],
                                   generator=torch.Generator().manual_seed(0))
-    mask = _visible("causal", (width,), width)
-    fast, loop_, inside, counts = _both(selector, loop_forward, hidden, mask, monkeypatch)
-    assert inside == 0 and counts.get("loop steps", 0) > 0
+    return hidden, _visible("causal", (width,), width)
+
+
+def test_blocks_that_tie_at_the_edge_take_the_loops_own_steps(tmp_path, monkeypatch):
+    """Hidden states of zero but at every 97th position: most queries and block keys are zero, so most queries score
+    all of up to 180 blocks 0 and keep 2 of them. Which 2 is topk's order among equals, and topk over all of a row's
+    blocks orders them otherwise than over a query's own (on CPU from about 160 blocks), and CPU's topk does not keep
+    the lowest-indexed of equals: those queries take the loop's own steps, and the mask is the loop's."""
+    selector, loop_forward = _selector_and_loop(tmp_path)
+    assert not km._ties_lowest_first(torch.device("cpu"), selector.block_topk)
+    fast, loop_, inside, counts = _both(selector, loop_forward, *_tied(selector), monkeypatch)
+    assert inside == 0 and counts.get("loop steps", 0) > 0 and not counts.get("ties at once")
+    assert torch.equal(fast, loop_)
+
+
+_TopK = collections.namedtuple("topk", "values indices")
+
+
+def _topk_keeping(order):
+    """Tensor.topk that keeps, of values equal at the edge, the lowest-indexed (as CUDA's and the Mac GPU's do) or the
+    highest-indexed, and lists what it keeps by value with equals from the highest index: which it keeps is the rule,
+    their order among equals is not (CUDA's sorts its result unstably)."""
+    def topk(self, k, dim=-1, largest=True, sorted=True):
+        indices = torch.sort(self if order == "lowest" else self.flip(dim), dim=dim, descending=largest,
+                             stable=True).indices.narrow(dim, 0, k)
+        if order == "highest":
+            indices = self.shape[dim] - 1 - indices
+        indices = indices.sort(dim=dim, descending=True).values
+        indices = indices.gather(dim, self.gather(dim, indices).sort(dim=dim, descending=largest, stable=True).indices)
+        return _TopK(self.gather(dim, indices), indices)
+    return topk
+
+
+@pytest.mark.parametrize("order", ["lowest", "highest"])
+def test_where_the_devices_topk_keeps_the_lowest_indexed_equals_ties_are_chosen_at_once(tmp_path, monkeypatch, order):
+    """The same ties, on a device whose topk keeps the lowest-indexed of equals at the edge (CPU's topk replaced, for
+    the loop and the selector alike, by one that does, as CUDA's and the Mac GPU's do): the probe says so, every tied
+    query is chosen at once and none by the loop's steps, and the mask is the loop's. On a device whose topk keeps the
+    highest-indexed the probe says it does not, the tied queries take the loop's own steps, and the mask is the
+    loop's."""
+    monkeypatch.setattr(torch.Tensor, "topk", _topk_keeping(order))
+    monkeypatch.setattr(km, "_TIES", {})
+    selector, loop_forward = _selector_and_loop(tmp_path)
+    assert km._ties_lowest_first(torch.device("cpu"), selector.block_topk) == (order == "lowest")
+    fast, loop_, inside, counts = _both(selector, loop_forward, *_tied(selector), monkeypatch)
+    assert inside == 0 and counts.get("chosen", 0) > 0
+    at_once, steps = counts.get("ties at once", 0), counts.get("loop steps", 0)
+    assert (at_once > 0 and steps == 0) if order == "lowest" else (steps > 0 and at_once == 0)
     assert torch.equal(fast, loop_)
 
 
