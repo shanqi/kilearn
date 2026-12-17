@@ -24,15 +24,17 @@ exporter, data and Jobs belong to a downstream project. This branch is the gener
 | K6 | The trainable rotation `vq.Rotation(block, trainable, per_expert)`. Signs are fixed and supplied as data; butterfly angles train (`w2.butterfly`, the same family as the two-bit trained rotation). With all angles at zero, the read is exactly the two-bit signed Hadamard transform (tested against `w2.signed_fwht`). There is one angle set per parameter, or per expert with `per_expert`. The optimizer kinds are `vq.KINDS` (`vq.param_groups`, and `distill.stage_optimizer(lr_vq=...)` → groups `vq_<kind>`). The checkpoint keys are `<param>_q.{codes, codebook, row_scales, affine_scales, affine_mins, signs, angles}`, and they strict-load into a model installed alike. | `kilearn/w2/vq.py`, `kilearn/w2/distill.py` |
 | C1 | Save and load. `SiteMap.to_record()` / `SiteMap.from_record()` write a site map as JSON (`kiln.frozen_codes/1`) and read it back to an equal map; the reader refuses another schema, an unknown grid kind, and a site whose fields are not exactly its class's in this code. `vq.install(fit=False)` installs the structure alone. `checkpoint.save(frozen_codes=<record>)` checks the record is the model's and writes it as a declared file of the artifact (`kiln_frozen_codes.json`); `checkpoint.load` reads it and calls `vq.install(fit=False)` before the strict load. Head: cbfc9a6. | `kilearn/w2/vq.py`, `kilearn/checkpoint.py` |
 | C2 | Memory measurement. `python -m kilearn.cli.vq_memory` builds one mixture-of-experts layer at a release's real sizes, holds its stacked experts on a site map (nothing is fitted), runs one forward and one backward on a short row on the CPU, and reports the allocator's peak bytes beside the layer's dense bf16 size. `--experts N` measures a layer of fewer experts of the release's size. The numbers are below; **they are above the stop line, so C2 ends in a question** ("Open choices"). Head: 6eddb1b. | `kilearn/cli/vq_memory.py` |
+| C3 | Sharding. A model with held parameters is sharded by `mesh.shard` as any model is: the trained parts of a held parameter (tables, scales, minimums, angles) are sharded with the block that owns it, and its codes and signs, which are buffers, are whole on every rank. Two ranks on gloo take the step one process takes. `vq.rotation_moved(model, mesh)` reduces over the ranks; `vq.to_plain` refuses a sharded model. Head: 61c0b8c. | `kilearn/w2/vq.py`, `kilearn/mesh.py` (comments only) |
 
-Tests: `kilearn/tests/test_w2_vq.py`, 57 tests, ~8 s on CPU. Run them with:
+Tests: `kilearn/tests/test_w2_vq.py`, 59 tests, ~25 s on CPU (one of them starts ranks as processes). Run them with:
 
 ```
 PYTHONPATH=$PWD/kilearn python -m pytest -q kilearn/tests/test_w2_vq.py
 ```
 
 The existing w2, onboard, Qwen 4 and checkpoint suites still pass on this branch (789 passed, 5 skipped, CPU, 8 min 37 s, at ec48b32;
-807 passed, 12 skipped at cbfc9a6 on a Linux machine with neither CUDA nor MPS, where the device tests skip).
+807 passed, 12 skipped at cbfc9a6 and 813 passed, 12 skipped at 61c0b8c, both on a Linux machine with neither CUDA
+nor MPS, where the device tests skip).
 
 **C1, as built:**
 - The record is a file of the artifact, declared and hashed in the manifest's `files` like the resume state. The
@@ -47,6 +49,33 @@ The existing w2, onboard, Qwen 4 and checkpoint suites still pass on this branch
   parameter more) is the strict load's to refuse, by shape or by name.
 - A load decodes to the dtype the model is built in (the contract's master, or the config's with
   `stored_dtypes=True`): the dtype a layer had when it was held is not stored.
+
+**C3, as built:**
+- `mesh.shard` needed no change. A held parameter's `FrozenCodes` is a child module of the layer that owns the
+  parameter, so its trained tensors are in that block's group: gathered whole for the block's forward, decoded
+  there by the pre-forward hook, and given back after it. What changed is in `vq`: two functions that read the
+  trained tensors outside a forward.
+  - `vq.rotation_moved(model, mesh)` takes the run's mesh and returns the largest angle over every rank (a
+    collective: every rank calls it at the same point). Without the mesh a sharded model is refused: before, a rank
+    answered with the largest angle of its own rows.
+  - `vq.to_plain` refuses a sharded model and says what to do: gather the state (`mesh.full_state`), load it into a
+    model held alike (`install(fit=False)`), and export that.
+- Done-when, with a test in the style of `kilearn/tests/test_mesh.py`: the shrunk Qwen 4 fixture, experts and trunk
+  held on all five kinds, two steps with the stage's optimizer (`distill.stage_optimizer(lr_vq=...)`), run three
+  ways: alone in one process, as one rank on gloo, and as two ranks. The losses, the gradient norm and every stored
+  tensor after the steps are compared.
+  - The test's lines are 1e-5 relative on a loss and 5e-4 on a trained tensor, the lines the sharded stages are held
+    to. On the CPU this ran on, the three runs agree to the bit (largest difference of a trained tensor: 0.0).
+  - Everything that does not train (codes, signs, every plain tensor) must be equal to the bit, and is.
+  - Checked on each rank: every trained tensor is sharded; the tables of the 8 experts are cut by expert, 4 and 4;
+    the codes and signs are whole; a block's parameters are given back after a forward.
+  - The state gathered from the two ranks strict-loads into a model installed with `fit=False`, and that model
+    saves and loads through C1's record to the same logits to the bit.
+- **Codes are replicated.** Every rank holds every code: 0.39 GiB a layer at 256 experts on the C2 sites, 15.7 GiB
+  for 40 layers. `mesh.rows` gives the rows of a stacked parameter a rank holds, if a later step wants a rank to
+  work only on its own experts' codes.
+- **Not covered:** more than two ranks, a GPU, and a held model inside a stage's own loop (`distill`'s frozen-code
+  stage on a mesh). The test drives `loop.start` and `mesh.step` directly.
 
 ## C2: what one mixture-of-experts layer costs in memory
 
@@ -145,7 +174,7 @@ first fact wanted with it? Options 1 and 3 can be combined; 3 needs no new code 
   the options, commit, and push.
 - Update this file at the end of every piece: what is done, the head commit, and what is next.
 
-**Already written (K1-K6, C1, C2):** the table above. The interfaces are in `kilearn/w2/vq.py`:
+**Already written (K1-K6, C1, C2, C3):** the table above. The interfaces are in `kilearn/w2/vq.py`:
 
 | Interface | What it is |
 |---|---|
@@ -154,7 +183,7 @@ first fact wanted with it? Options 1 and 3 can be combined; 3 needs no new code 
 | `install` (`fit=False`: the structure alone), `frozen`, `check`, `to_plain` | holding a model's parameters, and undoing it |
 | `checkpoint.save(frozen_codes=...)`, `checkpoint.load`, `checkpoint.read_frozen_codes` | an artifact of a held model, and its record |
 | `trained_names`, `param_groups`, `KINDS` | the trainable parts, by optimizer group |
-| `rotation_moved`, `grid_bits` | numbers a run logs |
+| `rotation_moved` (on a mesh: `rotation_moved(model, mesh)`), `grid_bits` | numbers a run logs |
 | `python -m kilearn.cli.vq_memory` (`measure`, `traced`) | one mixture-of-experts layer's memory with its experts held |
 | `onboard.FROZEN_CODES`, `onboard.frozen_code_sites` | which parameters an architecture lets a grid hold |
 | `distill.stage_optimizer(lr_vq=...)` | the optimizer groups in a stage |
@@ -165,15 +194,33 @@ first fact wanted with it? Options 1 and 3 can be combined; 3 needs no new code 
 2. **C2: memory measurement.** Measured (6eddb1b); the numbers are in "C2: what one mixture-of-experts layer costs
    in memory" above. The peak is 9.5× the layer's dense bf16 size, above the stop line of about 3×, so the piece is
    **stopped on a question**: see "Open choices". Nothing in the decode was changed.
-3. **C3: sharding.** Untested with `mesh.shard` (FSDP2). The first pilot runs replicated, so this comes after C1 and
-   C2.
-   - **Build:** held parameters sharded with their block; codes and signs are buffers and are replicated.
-   - **Done when:** one rank equals two on CPU with gloo, in the style of `kilearn/tests/test_mesh.py`: the same loss
-     and the same step on a tiny model with held parameters.
+3. **C3: sharding.** Done (61c0b8c); see the table and "C3, as built" above.
 4. **Re-assignment (later, after a pilot: do not start it on this branch without a decision).** The codes stay as the start put them. A latent straight-through
    stage, or periodic nearest-entry re-assignment (`vq.nearest` exists), is the step after the frozen-code pilot.
 5. **Downstream (not in this repo):** the downstream format's codec and test vectors, a start builder that
    supplies codes through `vq.install(codes=...)` (`FrozenCodes.from_codes`), the exporter to the downstream
    format, data, and the Job.
+
+**What is next:** the answer to C2's question ("Open choices"), then the decode change it names. C1 and C3 do not
+wait on it. Re-assignment (item 4) is not started and waits for its own decision.
+
+## Before a merge
+
+- `docs/public-api.txt` was last written before this branch, so `tools/tests/test_public_api.py` fails its
+  snapshot comparison (its other 20 tests pass). It failed the same way before C1. The branch's additions to the
+  public API, as `tools/public_api.py` prints them: the module `kilearn.w2.vq`, `onboard.FROZEN_CODES` and
+  `onboard.frozen_code_sites`, `distill.stage_optimizer(lr_vq=...)`, `checkpoint.save(frozen_codes=...)`, and the
+  module `kilearn.cli.vq_memory`. The snapshot was not regenerated here: docs/PUBLIC-API.md makes that a reviewed
+  change, which belongs to the merge (`make api`).
+- Not in any `__all__`, so private by that rule, though this file names them as interfaces: `vq.rotation_moved`,
+  `vq.grid_bits`, `vq.KINDS`, `vq.nearest`, `checkpoint.read_frozen_codes`. Whether a downstream project should
+  import them is for the same review.
+- `tools/tests/test_mutation_registry.py` fails on this branch since c593980, the first frozen-code commit: three
+  registered mutations name lines of `kilearn/w2/distill.py` that the commit reworded ("... are counted among the
+  protected tensors", found 0 times). It passes on `main` at 7720ef5. Not fixed here: the registry's entries need
+  the new wording, and each mutation checked to still fail its test. The other 160 tests under `tools/tests` pass.
+- `tools/content_boundary.py` finds nothing in the tracked files, under its generic rules.
+- `kilearn/tests/test_mesh.py` and `test_mesh_stages.py` pass at 61c0b8c (38 passed, CPU, gloo): `mesh.py` changed in
+  its comments only.
 
 Nothing on this branch has run on a GPU.
