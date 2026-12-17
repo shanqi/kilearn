@@ -23,8 +23,9 @@ exporter, data and Jobs belong to a downstream project. This branch is the gener
 | K5 | Stacked experts `[E, out, in]`, held as `FrozenCodes` beside the owner (`<attr>_q`). A pre-forward hook puts the decoded weight where the layer reads it, so the transformers class runs unchanged. Between forwards the attribute is a meta placeholder, so no second dense copy is kept. Tested end to end on the shrunk Qwen 4 fixture: forward, backward and an AdamW step on all five kinds. The router stays bit-identical, and the plain export (`vq.to_plain`) is the same function. | `kilearn/w2/vq.py`, `kilearn/onboard.py` |
 | K6 | The trainable rotation `vq.Rotation(block, trainable, per_expert)`. Signs are fixed and supplied as data; butterfly angles train (`w2.butterfly`, the same family as the two-bit trained rotation). With all angles at zero, the read is exactly the two-bit signed Hadamard transform (tested against `w2.signed_fwht`). There is one angle set per parameter, or per expert with `per_expert`. The optimizer kinds are `vq.KINDS` (`vq.param_groups`, and `distill.stage_optimizer(lr_vq=...)` → groups `vq_<kind>`). The checkpoint keys are `<param>_q.{codes, codebook, row_scales, affine_scales, affine_mins, signs, angles}`, and they strict-load into a model installed alike. | `kilearn/w2/vq.py`, `kilearn/w2/distill.py` |
 | C1 | Save and load. `SiteMap.to_record()` / `SiteMap.from_record()` write a site map as JSON (`kiln.frozen_codes/1`) and read it back to an equal map; the reader refuses another schema, an unknown grid kind, and a site whose fields are not exactly its class's in this code. `vq.install(fit=False)` installs the structure alone. `checkpoint.save(frozen_codes=<record>)` checks the record is the model's and writes it as a declared file of the artifact (`kiln_frozen_codes.json`); `checkpoint.load` reads it and calls `vq.install(fit=False)` before the strict load. Head: cbfc9a6. | `kilearn/w2/vq.py`, `kilearn/checkpoint.py` |
+| C2 | Memory measurement. `python -m kilearn.cli.vq_memory` builds one mixture-of-experts layer at a release's real sizes, holds its stacked experts on a site map (nothing is fitted), runs one forward and one backward on a short row on the CPU, and reports the allocator's peak bytes beside the layer's dense bf16 size. `--experts N` measures a layer of fewer experts of the release's size. The numbers are below; **they are above the stop line, so C2 ends in a question** ("Open choices"). Head: 6eddb1b. | `kilearn/cli/vq_memory.py` |
 
-Tests: `kilearn/tests/test_w2_vq.py`, 53 tests, ~6 s on CPU. Run them with:
+Tests: `kilearn/tests/test_w2_vq.py`, 57 tests, ~8 s on CPU. Run them with:
 
 ```
 PYTHONPATH=$PWD/kilearn python -m pytest -q kilearn/tests/test_w2_vq.py
@@ -47,7 +48,80 @@ The existing w2, onboard, Qwen 4 and checkpoint suites still pass on this branch
 - A load decodes to the dtype the model is built in (the contract's master, or the config's with
   `stored_dtypes=True`): the dtype a layer had when it was held is not stored.
 
-## Open choices (for the downstream format, not decided here)
+## C2: what one mixture-of-experts layer costs in memory
+
+One `Qwen4ExpTextSparseMoeBlock` at the release config's sizes (hidden 2048, expert width 512, 8 experts a token),
+its two stacked expert parameters held: `gate_up_proj` on `vec2-u6-ax0`, `down_proj` on `vec2-u6-ax0+rot128t`
+(about 3 bits a weight). One row of 32 tokens, fp32, CPU, the experts' forward the model runs (`grouped_mm`). Only the
+frozen-code parts train; the row asks for its own gradient. Bytes are the CPU allocator's, from the profiler's
+memory events, so they do not depend on the machine.
+
+```
+python -m kilearn.cli.vq_memory --experts 128
+```
+
+| Experts | Layer dense in bf16 | Standing (codes, tables, scales) | Forward: peak | Forward: kept for the backward | Step's peak above standing | Peak in all | Peak / dense bf16 |
+|---|---|---|---|---|---|---|---|
+| 32, measured | 0.193 GiB | 0.059 GiB | 1.501 GiB | 1.257 GiB | 1.751 GiB | 1.811 GiB | 9.36 |
+| 64, measured | 0.381 GiB | 0.107 GiB | 3.001 GiB | 2.507 GiB | 3.501 GiB | 3.608 GiB | 9.47 |
+| 128, measured | 0.756 GiB | 0.202 GiB | 6.001 GiB | 5.007 GiB | 7.002 GiB | 7.203 GiB | 9.52 |
+| **256, the release's count, computed** | **1.507 GiB** | 0.392 GiB | 12.001 GiB | 10.007 GiB | 14.002 GiB | **14.394 GiB** | **9.55** |
+
+- **The 256 row is not a measurement.** The machine this ran on has 15 GB, and the layer needs 14.4 GiB plus the
+  process. Every column grows by a fixed number of bytes for each expert, and the three measured rows agree on that
+  number to the byte (the step's peak: 58,724,480 bytes an expert, plus 1,254,544). The 256 row is that line. A
+  machine with about 17 GB free can run `python -m kilearn.cli.vq_memory` with no `--experts` to measure it.
+- The process's peak RSS was 2.51, 4.30 and 7.91 GiB for the three measured rows: the allocator's peak plus about
+  0.75 GiB of interpreter and libraries.
+- The decode alone, as a multiple of the parameter's dense fp32 size: `gate_up_proj` peaks at 4.0× and keeps 3.0× for
+  the backward; `down_proj`, which is rotated, peaks at 5.0× and keeps 4.0×.
+- Where the kept bytes go, for each held weight (a dense fp32 weight is 4 bytes, a bf16 one 2):
+  - 4 bytes: the int64 index the gather keeps (`codes.long()`: 8 bytes for each vector of two weights);
+  - 4 bytes: the gathered vectors put back in row order (`_matrix` copies);
+  - 4 bytes, rotated parameters only: the stored weight before the rotation;
+  - 4 bytes: the dense weight the layer reads.
+  So the forward keeps 13.3 bytes a held weight and the step peaks at 18.7, against 2 for the dense bf16 weight.
+- **In a whole model** every layer's kept bytes are alive at once between the forward and the backward: 40 layers
+  × 10.0 GiB = 400 GiB, against 60 GiB for the 40 layers' experts dense in bf16.
+- The layer's own activations are not what costs: at 32 tokens they are a few megabytes. The cost is the decode of
+  every expert, whichever the router chose.
+
+## Open choices
+
+### C2: how to bring the decode's memory down (needs a decision; stopped here)
+
+The stop line was a peak above about 3× the layer's dense bf16 size. The peak is 9.5×. Nothing was changed in the
+decode. The options from this file, with what the measurement says about each:
+
+1. **A bf16 decode.** The float tensors of the decode become 2 bytes a weight; the index does not change. Estimated
+   from the breakdown above, not measured: the forward keeps about 8.7 bytes a held weight in place of 13.3 (about
+   6.5 GiB a layer in place of 10.0), and the peak is about 6× the dense bf16 size. **Alone it does not reach 3×.**
+   It also raises a numerical question: a codebook entry's gradient is a sum over every weight that uses it, and
+   that sum should stay in fp32.
+2. **A decode expert by expert, inside the experts' forward.** Only the experts a step routes to are decoded, one at
+   a time, so the transient peak falls to about one expert's decode (about 60 MB). The bytes kept for the backward
+   fall only when few experts are hit: a batch of a few thousand tokens hits all 256, and then they are what they
+   are now. It also changes K5's property that the transformers class runs unchanged: `grouped_mm` reads the whole
+   stacked parameter. transformers has a registry of experts' forwards (`ExpertsInterface`,
+   `config._experts_implementation`), which is one way to do it without editing the class.
+3. **Recompute.** `model.recompute_layers` works with held experts as the code is now: a test on the shrunk fixture
+   shows the same gradients to the bit, a forward that keeps under a quarter of what it kept (there, 0.25 MB in place
+   of 5.4 MB), and a backward that decodes one layer at a time. It does not lower one layer's peak (14.4 GiB at 256
+   experts). It removes the 40-layer sum: the model then needs one layer's peak at a time, not 400 GiB. The cost
+   is a second forward of every layer in each step, so a second decode.
+
+Two facts hold under every option:
+- 8 of the 12 bytes a held weight keeps (unrotated) are not the weight: the int64 index and the row-order copy. A
+  decode that keeps only the codes it already holds and the dense weight would keep 4 bytes a weight in fp32, 2 in
+  bf16. That is a rewrite of `FrozenCodes.stored()` with its own gradient, and K4's finite-difference tests would
+  hold it.
+- The codes are a buffer, so with `mesh.shard` every rank holds all of them (0.39 GiB a layer at 256 experts,
+  15.7 GiB for 40 layers), whatever the trained parts are sharded to.
+
+**The question:** which of 1, 2, 3, or which combination, should be built, and is the rewrite of the decode in the
+first fact wanted with it? Options 1 and 3 can be combined; 3 needs no new code for a first pilot.
+
+### For the downstream format (not decided here)
 
 - **Rotation angles:** one set per stacked parameter (the default here) or one per expert (`per_expert=True`). Per
   expert is 256× the angles and needs the kernel to read a rotation per expert. Both are built and tested.
@@ -71,7 +145,7 @@ The existing w2, onboard, Qwen 4 and checkpoint suites still pass on this branch
   the options, commit, and push.
 - Update this file at the end of every piece: what is done, the head commit, and what is next.
 
-**Already written (K1-K6, C1):** the table above. The interfaces are in `kilearn/w2/vq.py`:
+**Already written (K1-K6, C1, C2):** the table above. The interfaces are in `kilearn/w2/vq.py`:
 
 | Interface | What it is |
 |---|---|
@@ -81,20 +155,16 @@ The existing w2, onboard, Qwen 4 and checkpoint suites still pass on this branch
 | `checkpoint.save(frozen_codes=...)`, `checkpoint.load`, `checkpoint.read_frozen_codes` | an artifact of a held model, and its record |
 | `trained_names`, `param_groups`, `KINDS` | the trainable parts, by optimizer group |
 | `rotation_moved`, `grid_bits` | numbers a run logs |
+| `python -m kilearn.cli.vq_memory` (`measure`, `traced`) | one mixture-of-experts layer's memory with its experts held |
 | `onboard.FROZEN_CODES`, `onboard.frozen_code_sites` | which parameters an architecture lets a grid hold |
 | `distill.stage_optimizer(lr_vq=...)` | the optimizer groups in a stage |
 
 ## Not done yet: the next steps, in order
 
 1. **C1: save and load.** Done (cbfc9a6); see the table and "C1, as built" above.
-2. **C2: memory measurement.** The decode of a stacked expert parameter is dense and fp32, for the whole layer, in
-   every forward, plus the rotation einsum's temporaries.
-   - **Build:** a CPU test or tool that reports the peak bytes of one forward + backward of one MoE layer. Use the
-     release config's real expert sizes (`kilearn/kilearn/fixtures/qwen4-35b-a3b/release_config.json`: num_experts,
-     moe_intermediate_size, hidden_size) and a short sequence. Report the numbers in this file.
-   - **Done when:** the numbers are here, next to the layer's dense bf16 size.
-   - **Stop and write the options** if the peak is above ~3× the layer's dense bf16 size. Options: a bf16 decode,
-     a decode expert by expert inside the experts' forward, or recompute. Do not pick one alone.
+2. **C2: memory measurement.** Measured (6eddb1b); the numbers are in "C2: what one mixture-of-experts layer costs
+   in memory" above. The peak is 9.5× the layer's dense bf16 size, above the stop line of about 3×, so the piece is
+   **stopped on a question**: see "Open choices". Nothing in the decode was changed.
 3. **C3: sharding.** Untested with `mesh.shard` (FSDP2). The first pilot runs replicated, so this comes after C1 and
    C2.
    - **Build:** held parameters sharded with their block; codes and signs are buffers and are replicated.
