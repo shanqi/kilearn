@@ -559,9 +559,25 @@ def param_groups(model: nn.Module, rates: Mapping[str, float]) -> list[dict]:
             for k, lr in rates.items() if names[k]]
 
 
+def _sharded(model: nn.Module) -> list[str]:
+    """The held parameters of which this rank holds only its part right now (`mesh.shard`), by name."""
+    # Imported here: checkpoint.load imports this module, and a load should not start the loop and torch's
+    # distributed runtime with it.
+    from kilearn import mesh as kmesh
+
+    return sorted(n for n, q in frozen(model).items() if any(kmesh.sharded(p) for p in q.parameters()))
+
+
 def to_plain(model: nn.Module) -> tuple[str, ...]:
     """Every held parameter back to a dense parameter of its decoded weight, in its original dtype (the plain
-    export a downstream converter reads). Returns their names."""
+    export a downstream converter reads). Returns their names. A sharded model is refused: a rank holds its part
+    of each trained tensor, which decodes to nothing. Its state is gathered first (`mesh.full_state`) and loaded
+    into a model held alike (`install(fit=False)`)."""
+    parts = _sharded(model)
+    if parts:
+        raise ValueError(f"the model is sharded: this rank holds its part of {len(parts)} held parameters, e.g. "
+                         f"{parts[:3]}. Gather the state (mesh.full_state), load it into a model held alike "
+                         "(install(fit=False)), and export that")
     names = []
     for path, owner in list(model.named_modules()):
         held = _held(owner)
@@ -580,10 +596,25 @@ def to_plain(model: nn.Module) -> tuple[str, ...]:
     return tuple(sorted(names))
 
 
-def rotation_moved(model: nn.Module) -> float:
-    """The largest |angle| of any trained rotation, in radians: zero until the angles move."""
-    moved = [q.angles.detach().abs().max().item() for q in frozen(model).values() if hasattr(q, "angles")]
-    return max(moved, default=0.0)
+def rotation_moved(model: nn.Module, mesh=None) -> float:
+    """The largest |angle| of any trained rotation, in radians: zero until the angles move.
+
+    On a mesh (`mesh`: the run's, from `mesh.join`) each rank takes the largest of its own part of every sharded
+    set of angles, and the largest over the ranks is the model's: a collective, which every rank calls at the same
+    point. A set that is whole on this rank is read as it is. A sharded model without its mesh is refused: a rank's
+    own largest would come back as the model's."""
+    from kilearn import mesh as kmesh  # imported here: see `_sharded`
+
+    angles = [q.angles.detach() for q in frozen(model).values() if hasattr(q, "angles")]
+    parts = [kmesh.local(a) for a in angles if kmesh.sharded(a)]
+    if parts and mesh is None:
+        raise ValueError("the model is sharded: give rotation_moved the run's mesh, or this rank's largest angle "
+                         "would be reported as the model's")
+    largest = max([float(a.abs().max()) for a in angles if not kmesh.sharded(a) and a.numel()], default=0.0)
+    if mesh is None:
+        return largest
+    mine = max([float(a.abs().max()) for a in parts if a.numel()], default=0.0)
+    return max(largest, *kmesh.gather(mine, mesh))
 
 
 def grid_bits(model: nn.Module) -> float:

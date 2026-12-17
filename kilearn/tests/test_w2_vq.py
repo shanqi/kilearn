@@ -1,8 +1,12 @@
 """T0: frozen-code grids (`kilearn.w2.vq`): the affine and codebook grids decode as stated, the rotation reads an
 input as the two-bit transform does while its angles are zero, gradients reach exactly the trained parts, the site
-map refuses what it does not select, and a mixture-of-experts model trains on held experts through its own forward."""
+map refuses what it does not select, and a mixture-of-experts model trains on held experts through its own forward.
+Then: a held model saves and loads through its record (kilearn/checkpoint.py), one layer's memory is measured
+(kilearn/cli/vq_memory.py), and held parameters sharded over the ranks of a mesh take the step one process takes
+(kilearn/mesh.py; ranks are processes on the CPU, on gloo)."""
 
 import json
+import os
 
 import pytest
 import torch
@@ -727,3 +731,189 @@ def test_a_recomputed_layer_decodes_again_in_the_backward_and_gives_the_same_gra
     assert grads.keys() == same.keys() and grads and all(torch.equal(grads[n], same[n]) for n in grads)
     assert again["forward"]["kept_bytes"] < kept["forward"]["kept_bytes"] / 4
     assert again["all"]["peak_bytes"] < kept["all"]["peak_bytes"]
+
+
+# --- sharding ---------------------------------------------------------------------------------------------------
+
+# One run of two steps on the shrunk release with held experts and trunk: alone (no launcher's environment), or as a
+# rank of a mesh. Every rank builds the same model and installs the same start, then shards it; the 8 rows of a
+# step are shared by the ranks, and a process alone takes them in two passes of 4.
+_HELD_STEPS = r"""
+import json, os, sys
+from pathlib import Path
+import torch
+from safetensors.torch import save_file
+from kilearn import loop, mesh as kmesh, model as km, onboard, params as kp, signals as ks, teacher as kt, w2
+from kilearn.w2 import distill, vq
+
+checkpoint, out, record = Path(sys.argv[1]), Path(sys.argv[2]), json.loads(sys.argv[3])
+mesh = kmesh.join("cpu") if os.environ.get("RANK") else None
+world, rank = (kmesh.world(mesh), kmesh.rank(mesh)) if mesh is not None else (1, 0)
+_, _, config, _, _ = onboard.resolve(checkpoint)
+model = km.build(config)
+tensors, _ = onboard.transform(onboard.read_hf(checkpoint), onboard.DECLARATIONS[km.architecture(model)], config.model_type)
+state = km.stored_state(model)
+km.load_state_strict(model, {n: t.to(state[n].dtype) for n, t in tensors.items()})
+sites = vq.SiteMap.from_record(record)
+signs = {n: w2.seeded_signs(model.get_parameter(n).shape[-1], 11) for n, s in sites.select(model).items() if s.rotation}
+vq.install(model, sites, signs=signs)
+names = list(km.stored_state(model))
+facts = {"rank": rank, "world": world}
+if mesh is not None:
+    kmesh.shard(model, model.model.layers, mesh)
+    vq.check(model, sites)
+trained = [n for kind in vq.trained_names(model).values() for n in kind]
+_, optimizer = distill.stage_optimizer(model, False, 1e-2, 1e-3, lr_vq={kind: 1e-2 for kind in vq.KINDS})
+run = loop.start(model, kp.Subset(tuple(trained)), "fp32", optimizer)
+rows = torch.randint(0, config.vocab_size, (8, 13), generator=torch.Generator().manual_seed(3))
+mine = kmesh.share(torch.arange(8), mesh) if mesh is not None else torch.arange(8)
+batches = [kt.rows_batch(rows[part]) for part in mine.chunk(2 // world)]
+signals = [ks.CrossEntropy()]
+losses = []
+for _ in range(2):
+    if mesh is not None:
+        metrics = kmesh.step(model, run, batches, signals, optimizer, mesh)
+    else:
+        metrics = loop.step(model, run, batches, signals, optimizer)
+    losses.append(metrics.loss["ce"])
+facts.update(losses=losses, grad_norm=metrics.grad_norm, moved=vq.rotation_moved(model, mesh), bits=vq.grid_bits(model))
+if mesh is not None:
+    held = vq.frozen(model)
+    q = held[next(n for n in held if n.endswith("experts.down_proj"))]
+    part = lambda t: [list(t.shape), list(kmesh.local(t).shape), [kmesh.rows(t, mesh).start, kmesh.rows(t, mesh).stop]]
+    facts.update(trained=len(trained), sharded=sum(kmesh.sharded(model.get_parameter(n)) for n in trained),
+                 codebook=part(q.codebook), angles=part(q.angles),
+                 buffers=[[kmesh.sharded(b), list(b.shape)] for b in (q.codes, q.signs)])
+    with torch.no_grad():  # a forward no backward follows: the root's group stays whole, a block's is given back
+        model(rows[:1])
+    whole = [n for n, p in model.named_parameters() if not kmesh.sharded(p)]
+    facts.update(whole_in_blocks=sum(n.startswith("model.layers.") for n in whole), whole_at_root=len(whole))
+    kmesh.reshard(model)
+    for what, call in (("moved_alone", lambda: vq.rotation_moved(model)), ("plain", lambda: vq.to_plain(model))):
+        try:
+            call()
+            facts[what] = "ran"
+        except ValueError as refusal:
+            facts[what] = str(refusal)
+    full = kmesh.full_state(model, names, mesh)
+else:
+    full = {n: t.detach().clone() for n, t in km.stored_state(model).items()}
+if full is not None:
+    save_file(full, str(out))
+print(json.dumps(facts))
+if mesh is not None:
+    kmesh.leave()
+"""
+
+
+def test_held_parameters_sharded_over_two_ranks_take_the_step_one_rank_takes(tmp_path):
+    """The shrunk release with held experts and trunk, two steps on every frozen-code kind with the stage's
+    optimizer: alone in one process, as one rank on gloo, and as two ranks. The same losses and the same step.
+    Tolerance: 1e-5 relative on a loss and 5e-4 on a stored tensor, the lines kilearn's sharded stages are held to;
+    on the CPU this was written on the three runs agree to the bit, and what never trains (codes, signs, every
+    plain tensor) must on every CPU. Of each trained tensor a rank holds its rows, cut by expert for a stacked
+    parameter's tables; the codes and signs are whole on every rank; a held parameter is in its block's group."""
+    import subprocess
+    import sys
+
+    from safetensors.torch import load_file
+
+    from kilearn import mesh as kmesh
+    from kilearn import testing
+
+    (tmp_path / "release").mkdir()
+    checkpoint = script.write_shrunk(RELEASE, tmp_path / "release")
+    command = lambda name: [sys.executable, "-c", _HELD_STEPS, str(checkpoint), str(tmp_path / f"{name}.safetensors"),
+                            json.dumps(QWEN4_SITES.to_record())]
+    said, states = {}, {}
+    env = {k: v for k, v in os.environ.items() if k not in kmesh.LAUNCH}
+    alone = subprocess.run(command("alone"), env=env, capture_output=True, text=True, timeout=600)
+    assert alone.returncode == 0, alone.stderr[-3000:]
+    said["alone"] = [json.loads(alone.stdout.strip().splitlines()[-1])]
+    for name, ranks in (("one", 1), ("two", 2)):
+        results = testing.ranks(command(name), ranks)
+        assert [code for code, _, _ in results] == [0] * ranks, results
+        said[name] = [json.loads(out.strip().splitlines()[-1]) for _, out, _ in results]
+    states = {name: load_file(str(tmp_path / f"{name}.safetensors")) for name in said}
+
+    reference = said["alone"][0]
+    assert reference["losses"][1] < reference["losses"][0] and reference["moved"] > 0  # it trained, rotation too
+    for name in ("one", "two"):
+        for facts in said[name]:  # every rank reports the step's numbers, not its own part's
+            assert facts["losses"] == pytest.approx(reference["losses"], rel=1e-5)
+            assert facts["grad_norm"] == pytest.approx(reference["grad_norm"], rel=1e-5)
+            assert facts["moved"] == pytest.approx(reference["moved"], rel=1e-5) and facts["bits"] == reference["bits"]
+            assert facts["sharded"] == facts["trained"] > 0
+            assert facts["buffers"] == [[False, [8, 1024]], [False, [32]]]  # codes and signs: whole on every rank
+            assert facts["whole_in_blocks"] == 0 and facts["whole_at_root"] > 0
+            assert "give rotation_moved the run's mesh" in facts["moved_alone"]
+            assert "the model is sharded" in facts["plain"]
+    # Two ranks: the tables of the 8 experts are cut by expert, 4 and 4; the five rows of angles 3 and 2.
+    first, second = sorted(said["two"], key=lambda facts: facts["rank"])
+    assert first["codebook"] == [[8, 64, 2], [4, 64, 2], [0, 4]] and second["codebook"] == [[8, 64, 2], [4, 64, 2], [4, 8]]
+    assert first["angles"] == [[5, 16], [3, 16], [0, 3]] and second["angles"] == [[5, 16], [2, 16], [3, 5]]
+    assert said["one"][0]["codebook"] == [[8, 64, 2], [8, 64, 2], [0, 8]]
+
+    start = _qwen4(tmp_path)  # what every run started from, before anything was held
+    trained = {n for n in states["alone"] if n.rpartition(".")[2] in ("codebook", "row_scales", "affine_scales",
+                                                                     "affine_mins", "angles")}
+    assert trained and all("_q." in n for n in trained)
+    worst = 0.0
+    for name in ("one", "two"):
+        assert states[name].keys() == states["alone"].keys()
+        for n, t in states["alone"].items():
+            if n in trained:
+                worst = max(worst, float((states[name][n].double() - t.double()).abs().max()))
+            else:
+                assert torch.equal(states[name][n], t), n
+    print("largest difference of a trained tensor, sharded against one process:", worst)
+    assert worst <= 5e-4
+    plain = km.stored_state(start)
+    assert all(torch.equal(states["two"][n], plain[n]) for n in plain if n in states["two"])  # nothing else moved
+    # The gathered state of the sharded run is a held model's state: it strict-loads into the structure alone, and
+    # that model is saved and loaded as any held model is.
+    from kilearn import checkpoint as ck
+
+    vq.install(start, QWEN4_SITES, fit=False)
+    km.load_state_strict(start, states["two"])
+    vq.check(start, QWEN4_SITES)
+    ids = torch.randint(0, 256, (2, 12), generator=torch.Generator().manual_seed(0))
+    with torch.no_grad():
+        logits = start(ids).logits
+    assert torch.isfinite(logits).all()
+    ck.save(start, tmp_path / "gathered", precision="fp32", frozen_codes=QWEN4_SITES.to_record())
+    with torch.no_grad():
+        assert torch.equal(ck.load(tmp_path / "gathered")[0](ids).logits, logits)
+
+
+def test_the_largest_angle_of_a_sharded_model_is_reduced_over_every_rank(monkeypatch):
+    """A rank holds the first rows of every set of angles, and the largest angle sits in the other rank's rows:
+    with the mesh the reading is the whole model's, as one process reads it. Without the mesh a sharded model is
+    refused, since this rank's own largest is not the model's. A set of angles that is whole on the rank (a fixed
+    rotation's is a buffer) is read as it is."""
+    from kilearn import mesh as kmesh
+
+    torch.manual_seed(0)
+    model = _Tiny()
+    vq.install(model, vq.SiteMap({r"a\.weight": vq.Site(AFF, vq.Rotation(32, trainable=False)),
+                                  r"b\.weight": vq.Site(VEC, vq.Rotation(64))}))
+    with torch.no_grad():
+        model.b.weight_q.angles.uniform_(-0.01, 0.01)
+        model.b.weight_q.angles[-1, 0] = 0.7  # the last rows are the other rank's
+    whole = vq.rotation_moved(model)
+    assert whole == pytest.approx(0.7)
+    trained = model.b.weight_q.angles
+    cut = trained.shape[0] // 2
+    other = float(trained[cut:].abs().max())
+    monkeypatch.setattr(kmesh, "sharded", lambda t: t.shape == trained.shape)  # the trained angles, and nothing else
+    monkeypatch.setattr(kmesh, "local", lambda t: t[:cut])
+    monkeypatch.setattr(kmesh, "gather", lambda mine, mesh: [mine, other])
+    assert vq.rotation_moved(model, mesh=object()) == pytest.approx(whole)
+    assert float(trained[:cut].abs().max()) < 0.02  # this rank's own part would have said so
+    with pytest.raises(ValueError, match="give rotation_moved the run's mesh"):
+        vq.rotation_moved(model)
+    with pytest.raises(ValueError, match="the model is sharded"):
+        vq.to_plain(model)
+    with torch.no_grad():  # a fixed rotation's angles are whole on the rank: counted as they are
+        model.a.weight_q.angles[0, 0] = 0.9
+    assert vq.rotation_moved(model, mesh=object()) == pytest.approx(0.9)
