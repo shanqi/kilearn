@@ -1,0 +1,491 @@
+"""Frozen-code grids: affine groups and output-axis codebooks, a per-site format map, and a trainable input rotation.
+
+The two-bit grid (`kilearn.w2`) trains a latent per weight that a hard forward rounds to the grid. The grids here
+start from codes another tool already chose (a one-shot quantizer, or a fit below) and hold them: what trains is the
+small continuous part of the format, the part a code points into.
+
+- An affine grid stores, per group of `group` weights along the input, `bits`-bit codes q and a scale s and a minimum
+  m: a weight decodes to s·q + m. With the codes held, s and m train.
+- A codebook grid stores, per matrix, a table of 2^bits vectors of `dim` entries, and per output row a scale. The
+  weights are cut into vectors of `dim` along one axis (`axis` 0: `dim` neighbouring output rows at one input
+  column), and each vector stores one index. A weight decodes to row_scale · codebook[index][j]. With the indices
+  held, the codebook and the row scales train.
+- A rotation is a fixed sign per input coordinate and a block of `block` along the input, rotated by
+  `w2.butterfly`: the normalized Hadamard matrix while every angle is zero, any rotation of that family after the
+  angles train. The stored weights live in the rotated basis; the dense weight a layer multiplies by is
+  W' · Bᵀ · diag(signs), block by block, so that a forward reads x as the format does: signs, then the block.
+
+A weight is either a linear's [out, in] or a stacked parameter [E, out, in] (a mixture-of-experts layer holds its
+experts so); a stacked parameter has one codebook, one set of row scales and one set of groups per expert. Its
+rotation is shared by its experts unless the site says `per_expert`.
+
+`SiteMap` names, per parameter-name pattern, the grid and the rotation; `install` replaces each selected
+parameter with a `FrozenCodes` module beside it (`<name>_q`) and a pre-forward hook that puts the decoded weight
+where the layer reads it. The layer's own forward is unchanged, so a model class needs no edit to be trained on
+these grids. Gradients reach the trained parts through the decode itself (plain autograd, checked against
+finite differences in the tests); the codes are buffers and get none.
+
+Which format a site takes in a given model is the downstream project's; this module is the mechanism.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+from dataclasses import dataclass
+from typing import Mapping
+
+import torch
+from torch import nn
+
+from kilearn import w2
+
+__all__ = ["Affine", "Codebook", "FrozenCodes", "Rotation", "Site", "SiteMap", "check", "frozen", "install",
+           "param_groups", "to_plain", "trained_names"]
+
+KINDS = ("affine_scales", "affine_mins", "codebook", "row_scales", "rotation")  # optimizer groups, by what they hold
+
+
+@dataclass(frozen=True)
+class Affine:
+    """`bits`-bit codes 0 … 2^bits − 1, one scale and one minimum per `group` weights along the input."""
+
+    bits: int
+    group: int
+
+    def __post_init__(self):
+        if not 1 <= self.bits <= 8 or self.group < 1:
+            raise ValueError(f"an affine grid is 1-8 bits over a positive group, got {self}")
+
+    @property
+    def name(self) -> str:
+        return f"affine{self.bits}-g{self.group}"
+
+
+@dataclass(frozen=True)
+class Codebook:
+    """A table of 2^bits vectors of `dim`, one per matrix (per expert of a stacked parameter); vectors cut along
+    `axis` (0: output rows, 1: input columns); one scale per output row."""
+
+    dim: int = 2
+    bits: int = 6
+    axis: int = 0
+
+    def __post_init__(self):
+        if self.dim < 1 or not 1 <= self.bits <= 16 or self.axis not in (0, 1):
+            raise ValueError(f"a codebook grid has dim >= 1, 1-16 bits and axis 0 or 1, got {self}")
+
+    @property
+    def name(self) -> str:
+        return f"vec{self.dim}-u{self.bits}-ax{self.axis}"
+
+    @property
+    def entries(self) -> int:
+        return 1 << self.bits
+
+
+@dataclass(frozen=True)
+class Rotation:
+    """A block rotation of the input: fixed signs, then a butterfly of `block` whose angles train when `trainable`.
+    An input narrower than the block is rotated as one block of its own width (a power of two)."""
+
+    block: int
+    trainable: bool = True
+    per_expert: bool = False
+
+    def __post_init__(self):
+        if self.block < 2 or self.block & (self.block - 1):
+            raise ValueError(f"a rotation block is a power of two, got {self.block}")
+
+    def width(self, in_features: int) -> int:
+        if in_features >= self.block:
+            if in_features % self.block:
+                raise ValueError(f"an input of {in_features} is not a whole number of {self.block}-blocks")
+            return self.block
+        if in_features & (in_features - 1):
+            raise ValueError(f"an input of {in_features}, narrower than the block, is not a power of two")
+        return in_features
+
+
+@dataclass(frozen=True)
+class Site:
+    """What one parameter is held to: a grid, and optionally the rotation its input is read in."""
+
+    grid: Affine | Codebook
+    rotation: Rotation | None = None
+
+    @property
+    def name(self) -> str:
+        return self.grid.name + ("" if self.rotation is None else f"+rot{self.rotation.block}"
+                                 + ("t" if self.rotation.trainable else ""))
+
+
+class SiteMap:
+    """Parameter-name patterns (regular expressions, matched in full against a parameter's name) to sites.
+
+    `select` refuses a pattern that matches nothing (a declared site the model does not have) and a parameter two
+    patterns claim. `check` (after `install`) refuses a model whose held parameters are not exactly the map's."""
+
+    def __init__(self, sites: Mapping[str, Site]):
+        self.sites = dict(sites)
+        self._compiled = {p: re.compile(p) for p in self.sites}
+
+    def select(self, model: nn.Module) -> dict[str, Site]:
+        names = [n for n, p in model.named_parameters() if p.dim() in (2, 3)]
+        chosen: dict[str, Site] = {}
+        unmatched = []
+        for pattern, site in self.sites.items():
+            hits = [n for n in names if self._compiled[pattern].fullmatch(n)]
+            if not hits:
+                unmatched.append(pattern)
+            for n in hits:
+                if n in chosen:
+                    raise ValueError(f"{n} is claimed by two patterns of the site map")
+                chosen[n] = site
+        if unmatched:
+            raise ValueError(f"site patterns {sorted(unmatched)} match no 2-D or stacked 3-D parameter of this model")
+        return dict(sorted(chosen.items()))
+
+    def describe(self) -> dict[str, str]:
+        """pattern -> site name: what a record of the run carries."""
+        return {p: s.name for p, s in self.sites.items()}
+
+
+# --- fitting a start --------------------------------------------------------------------------------------------
+
+def fit_affine(weight: torch.Tensor, grid: Affine) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """(codes, scales, mins) by min/max per group: the generic start. A downstream format with its own rounding
+    rules supplies its own codes through `FrozenCodes.from_codes` instead."""
+    w = weight.detach().float()
+    if w.shape[-1] % grid.group:
+        raise ValueError(f"an input of {w.shape[-1]} is not a whole number of {grid.group}-groups")
+    g = w.unflatten(-1, (-1, grid.group))
+    lo, hi = g.amin(-1), g.amax(-1)
+    top = (1 << grid.bits) - 1
+    scales = ((hi - lo) / top).clamp_min(torch.finfo(torch.float32).tiny)
+    codes = ((g - lo.unsqueeze(-1)) / scales.unsqueeze(-1)).round().clamp_(0, top)
+    return codes.flatten(-2).to(torch.uint8 if grid.bits <= 8 else torch.int16), scales, lo
+
+
+def _vectors(w: torch.Tensor, grid: Codebook) -> torch.Tensor:
+    """[..., out, in] -> [..., n, dim]: the weight's vectors in storage order (vector p of axis 0 is rows
+    p·dim … p·dim + dim − 1 at one column; of axis 1, columns at one row)."""
+    if grid.axis == 0:
+        if w.shape[-2] % grid.dim:
+            raise ValueError(f"{w.shape[-2]} output rows are not a whole number of {grid.dim}-vectors")
+        return w.unflatten(-2, (-1, grid.dim)).transpose(-1, -2).flatten(-3, -2)  # [..., (out/dim)·in, dim]
+    if w.shape[-1] % grid.dim:
+        raise ValueError(f"{w.shape[-1]} input columns are not a whole number of {grid.dim}-vectors")
+    return w.unflatten(-1, (-1, grid.dim)).flatten(-3, -2)
+
+
+def _matrix(v: torch.Tensor, grid: Codebook, out: int, inp: int) -> torch.Tensor:
+    """The inverse of `_vectors`."""
+    if grid.axis == 0:
+        return v.unflatten(-2, (out // grid.dim, inp)).transpose(-1, -2).flatten(-3, -2)
+    return v.unflatten(-2, (out, inp // grid.dim)).flatten(-2)
+
+
+def nearest(vectors: torch.Tensor, codebook: torch.Tensor) -> torch.Tensor:
+    """[..., n] the index of each vector's nearest entry (squared distance; a tie to the lower index)."""
+    return torch.cdist(vectors.float(), codebook.float()).argmin(-1)
+
+
+def fit_codebook(weight: torch.Tensor, grid: Codebook, *, rounds: int = 8, seed: int = 0
+                 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """(codes, codebook, row_scales) by a per-row RMS scale and k-means on the normalized vectors, per matrix:
+    the generic start. A downstream format's own quantizer supplies its codes through `FrozenCodes.from_codes`."""
+    w = weight.detach().float()
+    stacked = w.dim() == 3
+    w = w if stacked else w.unsqueeze(0)
+    rows = w.pow(2).mean(-1).sqrt().clamp_min(torch.finfo(torch.float32).tiny)  # [E, out]
+    v = _vectors(w / rows.unsqueeze(-1), grid)  # [E, n, dim]
+    g = torch.Generator().manual_seed(seed)
+    books, codes = [], []
+    for e in range(v.shape[0]):
+        pick = torch.randperm(v.shape[1], generator=g)[:grid.entries]
+        book = v[e, pick].clone()
+        if book.shape[0] < grid.entries:  # fewer vectors than entries: the rest start as copies, never chosen first
+            book = torch.cat([book, book[torch.arange(grid.entries - book.shape[0]) % book.shape[0]]])
+        for _ in range(rounds):
+            idx = nearest(v[e], book)
+            sums = torch.zeros_like(book).index_add_(0, idx, v[e])
+            counts = torch.bincount(idx, minlength=grid.entries).unsqueeze(-1)
+            book = torch.where(counts > 0, sums / counts.clamp_min(1), book)
+        books.append(book)
+        codes.append(nearest(v[e], book))
+    codes_t, books_t = torch.stack(codes), torch.stack(books)
+    if not stacked:
+        codes_t, books_t, rows = codes_t[0], books_t[0], rows[0]
+    return codes_t.to(torch.uint8 if grid.bits <= 8 else torch.int16), books_t, rows
+
+
+# --- the module that holds one parameter ------------------------------------------------------------------------
+
+class FrozenCodes(nn.Module):
+    """One parameter on a frozen-code grid: the codes (a buffer), the trained parts (parameters, fp32), and the
+    rotation's signs (a buffer) and angles (a parameter when it trains). `forward()` returns the dense weight in the
+    layer's basis, [out, in] or [E, out, in], in fp32."""
+
+    def __init__(self, site: Site, shape: tuple[int, ...], *, signs: torch.Tensor | None = None):
+        super().__init__()
+        if len(shape) not in (2, 3):
+            raise ValueError(f"a held parameter is [out, in] or [E, out, in], got {list(shape)}")
+        self.site, self.shape = site, tuple(shape)
+        lead, (out, inp) = tuple(shape[:-2]), shape[-2:]
+        grid = site.grid
+        if isinstance(grid, Affine):
+            if inp % grid.group:
+                raise ValueError(f"an input of {inp} is not a whole number of {grid.group}-groups")
+            self.register_buffer("codes", torch.zeros(*lead, out, inp, dtype=torch.uint8))
+            self.affine_scales = nn.Parameter(torch.ones(*lead, out, inp // grid.group))
+            self.affine_mins = nn.Parameter(torch.zeros(*lead, out, inp // grid.group))
+        else:
+            n = out * inp // grid.dim
+            _vectors(torch.empty(1, out, inp, device="meta"), grid)  # refuses a shape the vectors do not tile
+            self.register_buffer("codes", torch.zeros(*lead, n, dtype=torch.uint8 if grid.bits <= 8 else torch.int16))
+            self.codebook = nn.Parameter(torch.zeros(*lead, grid.entries, grid.dim))
+            self.row_scales = nn.Parameter(torch.ones(*lead, out))
+        rot = site.rotation
+        if rot is not None:
+            block = rot.width(inp)
+            if signs is None:
+                signs = torch.ones(inp, dtype=torch.int8)
+            if tuple(signs.shape) != (inp,) or signs.is_floating_point() or bool((signs.abs() != 1).any()):
+                raise ValueError(f"a rotation's signs are [{inp}] integers, each +1 or -1")
+            self.register_buffer("signs", signs.to(torch.int8).clone())
+            angle_lead = lead if (rot.per_expert and lead) else ()
+            angles = torch.zeros(*angle_lead, *w2.angle_shape(block))
+            if rot.trainable:
+                self.angles = nn.Parameter(angles)
+            else:
+                self.register_buffer("angles", angles)
+            self.block = block
+
+    # The rotation: x is read as (x · signs) @ B per block, so the dense weight is W' @ Bᵀ · signs, block by block.
+    def _rotate_back(self, stored: torch.Tensor) -> torch.Tensor:
+        block, angles = self.block, self.angles
+        if angles.dim() == 2:
+            b = w2.butterfly(angles, block)  # [block, block]
+            dense = torch.einsum("...okj,ij->...oki", stored.unflatten(-1, (-1, block)), b)
+        else:  # one rotation per expert
+            b = torch.stack([w2.butterfly(a, block) for a in angles])  # [E, block, block]
+            dense = torch.einsum("eokj,eij->eoki", stored.unflatten(-1, (-1, block)), b)
+        return dense.flatten(-2) * self.signs.to(dense.dtype)
+
+    def _rotate_in(self, weight: torch.Tensor) -> torch.Tensor:
+        """The inverse of `_rotate_back` with the angles as they are: the weight in the rotated basis."""
+        block, angles = self.block, self.angles.detach()
+        w = weight * self.signs.to(weight.dtype)
+        if angles.dim() == 2:
+            b = w2.butterfly(angles.to(w.dtype), block)
+            return torch.einsum("...oki,ij->...okj", w.unflatten(-1, (-1, block)), b).flatten(-2)
+        b = torch.stack([w2.butterfly(a.to(w.dtype), block) for a in angles])
+        return torch.einsum("eoki,eij->eokj", w.unflatten(-1, (-1, block)), b).flatten(-2)
+
+    def stored(self) -> torch.Tensor:
+        """The weight as the format stores it: in the rotated basis where there is a rotation."""
+        grid, (out, inp) = self.site.grid, self.shape[-2:]
+        if isinstance(grid, Affine):
+            q = self.codes.to(self.affine_scales.dtype).unflatten(-1, (-1, grid.group))
+            return (q * self.affine_scales.unsqueeze(-1) + self.affine_mins.unsqueeze(-1)).flatten(-2)
+        idx = self.codes.long()
+        if idx.dim() == 1:
+            vectors = self.codebook[idx]
+        else:
+            vectors = torch.gather(self.codebook, 1, idx.unsqueeze(-1).expand(*idx.shape, grid.dim))
+        return _matrix(vectors, grid, out, inp) * self.row_scales.unsqueeze(-1)
+
+    def forward(self) -> torch.Tensor:
+        stored = self.stored()
+        return stored if self.site.rotation is None else self._rotate_back(stored)
+
+    @classmethod
+    def fit(cls, weight: torch.Tensor, site: Site, *, signs: torch.Tensor | None = None,
+            seed: int = 0) -> "FrozenCodes":
+        """A start from a dense weight: rotated into the format's basis (angles zero), then fitted by the generic
+        quantizer of the grid."""
+        q = cls(site, tuple(weight.shape), signs=signs)
+        w = weight.detach().float()
+        if site.rotation is not None:
+            w = q._rotate_in(w)
+        with torch.no_grad():
+            if isinstance(site.grid, Affine):
+                codes, scales, mins = fit_affine(w, site.grid)
+                q.codes.copy_(codes)
+                q.affine_scales.copy_(scales)
+                q.affine_mins.copy_(mins)
+            else:
+                codes, book, rows = fit_codebook(w, site.grid, seed=seed)
+                q.codes.copy_(codes)
+                q.codebook.copy_(book)
+                q.row_scales.copy_(rows)
+        return q
+
+    @classmethod
+    def from_codes(cls, site: Site, shape: tuple[int, ...], tensors: Mapping[str, torch.Tensor]) -> "FrozenCodes":
+        """A start from another tool's codes: `tensors` holds this module's state by name (codes, and the grid's
+        trained parts; signs and angles where there is a rotation). Every key is required; none may be extra."""
+        q = cls(site, shape, signs=tensors.get("signs"))
+        own = q.state_dict()
+        if set(tensors) != set(own):
+            raise ValueError(f"from_codes takes exactly {sorted(own)}, got {sorted(tensors)}")
+        for name, t in tensors.items():
+            if tuple(t.shape) != tuple(own[name].shape):
+                raise ValueError(f"{name}: expected {list(own[name].shape)}, got {list(t.shape)}")
+        q.load_state_dict({n: t.to(own[n].dtype) for n, t in tensors.items()})
+        return q
+
+
+# --- putting held parameters in a model ------------------------------------------------------------------------
+
+SUFFIX = "_q"  # the held form of `<owner>.<attr>` is the module `<owner>.<attr>_q`
+_HOOK = "_frozen_codes_hook"
+
+
+def _owner(model: nn.Module, name: str) -> tuple[nn.Module, str]:
+    path, _, attr = name.rpartition(".")
+    return (model.get_submodule(path) if path else model), attr
+
+
+def _held(owner: nn.Module) -> dict[str, FrozenCodes]:
+    return {n[:-len(SUFFIX)]: m for n, m in owner.named_children() if isinstance(m, FrozenCodes) and n.endswith(SUFFIX)}
+
+
+def _decode(owner: nn.Module, args):
+    for attr, q in _held(owner).items():
+        # A plain tensor where the parameter was: the layer's own forward reads it as it read the parameter.
+        object.__setattr__(owner, attr, q().to(owner._frozen_codes_dtype[attr]))
+
+
+def _placeholder(owner: nn.Module, attr: str, q: FrozenCodes) -> None:
+    """Between forwards the layer's attribute is a meta tensor of the weight's shape and dtype: readable (a shape,
+    a dtype, a repr), holding no memory. A decoded weight kept there would be a second dense copy of every held
+    parameter for the whole run; the backward keeps what it needs through autograd, not through the attribute."""
+    object.__setattr__(owner, attr, torch.empty(q.shape, dtype=owner._frozen_codes_dtype[attr], device="meta"))
+
+
+def _release(owner: nn.Module, args, output):
+    for attr, q in _held(owner).items():
+        _placeholder(owner, attr, q)
+
+
+def _attach(owner: nn.Module, attr: str, q: FrozenCodes, dtype: torch.dtype) -> None:
+    del owner._parameters[attr]
+    owner.add_module(attr + SUFFIX, q)
+    if not hasattr(owner, "_frozen_codes_dtype"):
+        object.__setattr__(owner, "_frozen_codes_dtype", {})
+        object.__setattr__(owner, _HOOK, (owner.register_forward_pre_hook(_decode),
+                                          owner.register_forward_hook(_release)))
+    owner._frozen_codes_dtype[attr] = dtype
+    _placeholder(owner, attr, q)
+
+
+def install(model: nn.Module, sites: SiteMap, *, signs: Mapping[str, torch.Tensor] | None = None,
+            codes: Mapping[str, Mapping[str, torch.Tensor]] | None = None, seed: int = 0) -> tuple[str, ...]:
+    """Every parameter `sites` selects, put on its grid. A parameter with an entry in `codes` starts from those
+    tensors (`FrozenCodes.from_codes`); one without is fitted from its dense weight. `signs` gives a rotated
+    site's signs by parameter name (default all +1; a format with seeded signs supplies them). Returns the held
+    parameters' names."""
+    chosen = sites.select(model)
+    codes, signs = codes or {}, signs or {}
+    unknown = sorted(set(codes) - set(chosen)) + sorted(set(signs) - set(chosen))
+    if unknown:
+        raise ValueError(f"codes or signs for parameters the site map does not select: {unknown}")
+    for name, site in chosen.items():
+        owner, attr = _owner(model, name)
+        p = owner._parameters[attr]
+        if name in codes:
+            q = FrozenCodes.from_codes(site, tuple(p.shape), codes[name])
+        else:
+            q = FrozenCodes.fit(p, site, signs=signs.get(name), seed=seed)
+        _attach(owner, attr, q.to(p.device), p.dtype)
+    return tuple(chosen)
+
+
+def frozen(model: nn.Module) -> dict[str, FrozenCodes]:
+    """Held parameters by the name the parameter had."""
+    out = {}
+    for path, owner in model.named_modules():
+        for attr, q in _held(owner).items():
+            out[f"{path}.{attr}" if path else attr] = q
+    return out
+
+
+def check(model: nn.Module, sites: SiteMap) -> None:
+    """Refuses a model whose held parameters, or their sites, are not the map's: what a resumed or loaded run
+    checks before it trains (the frozen-code counterpart of the two-bit contract's check)."""
+    held = {n: q.site for n, q in frozen(model).items()}
+    expected = {}
+    for pattern, site in sites.sites.items():
+        hits = [n for n in held if re.fullmatch(pattern, n)]
+        if not hits:
+            raise ValueError(f"site pattern {pattern!r} holds no parameter of this model")
+        expected.update({n: site for n in hits})
+    if held != expected:
+        diff = sorted(set(held) ^ set(expected)) or sorted(n for n in held if held[n] != expected[n])
+        raise ValueError(f"the model's held parameters are not the site map's: {diff}")
+
+
+def trained_names(model: nn.Module) -> dict[str, tuple[str, ...]]:
+    """The trainable parameters of every held parameter, by optimizer group (`KINDS`)."""
+    groups: dict[str, list[str]] = {k: [] for k in KINDS}
+    prefix = {id(q): f"{path}." if path else "" for path, q in model.named_modules() if isinstance(q, FrozenCodes)}
+    for q in [m for m in model.modules() if isinstance(m, FrozenCodes)]:
+        for local, p in q.named_parameters(recurse=False):
+            kind = "rotation" if local == "angles" else local
+            groups[kind].append(prefix[id(q)] + local)
+    return {k: tuple(sorted(v)) for k, v in groups.items()}
+
+
+def param_groups(model: nn.Module, rates: Mapping[str, float]) -> list[dict]:
+    """Optimizer groups for the kinds `rates` names, each with its own rate; a kind it leaves out does not train.
+    Each group says what it holds (`kind`), as `w2.distill.stage_optimizer`'s do."""
+    unknown = sorted(set(rates) - set(KINDS))
+    if unknown:
+        raise ValueError(f"unknown kinds {unknown}; known: {list(KINDS)}")
+    names = trained_names(model)
+    return [{"params": [model.get_parameter(n) for n in names[k]], "lr": lr, "base": lr, "kind": k}
+            for k, lr in rates.items() if names[k]]
+
+
+def to_plain(model: nn.Module) -> tuple[str, ...]:
+    """Every held parameter back to a dense parameter of its decoded weight, in its original dtype (the plain
+    export a downstream converter reads). Returns their names."""
+    names = []
+    for path, owner in list(model.named_modules()):
+        held = _held(owner)
+        for attr, q in held.items():
+            with torch.no_grad():
+                dense = q().to(owner._frozen_codes_dtype[attr])
+            delattr(owner, attr + SUFFIX)
+            if attr in owner.__dict__:
+                del owner.__dict__[attr]
+            owner.register_parameter(attr, nn.Parameter(dense))
+            names.append(f"{path}.{attr}" if path else attr)
+        if held:
+            for hook in getattr(owner, _HOOK):
+                hook.remove()
+            del owner.__dict__[_HOOK], owner.__dict__["_frozen_codes_dtype"]
+    return tuple(sorted(names))
+
+
+def rotation_moved(model: nn.Module) -> float:
+    """The largest |angle| of any trained rotation, in radians: zero until the angles move."""
+    moved = [q.angles.detach().abs().max().item() for q in frozen(model).values() if hasattr(q, "angles")]
+    return max(moved, default=0.0)
+
+
+def grid_bits(model: nn.Module) -> float:
+    """Bits a weight over every held parameter, counting codes, scales/mins/row scales at 16 bits and codebooks
+    at 16 bits an entry; signs and angles left out (fixed size, not per weight)."""
+    bits = weights = 0
+    for q in frozen(model).values():
+        n = math.prod(q.shape)
+        weights += n
+        grid = q.site.grid
+        if isinstance(grid, Affine):
+            bits += n * grid.bits + 32 * q.affine_scales.numel()
+        else:
+            bits += (n // grid.dim) * grid.bits + 16 * (q.codebook.numel() + q.row_scales.numel())
+    return bits / weights if weights else 0.0

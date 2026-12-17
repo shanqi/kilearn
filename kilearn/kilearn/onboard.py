@@ -32,11 +32,11 @@ from kilearn import params as kp
 from kilearn import signals as ks
 from kilearn import w2
 
-__all__ = ["DECLARATIONS", "Declaration", "HEADS", "HOST_RESIDENT", "LOWERED_IN_ISLANDS", "METADATA", "NO_GRADIENT",
-           "NotOnboarded", "RECORDS", "RELEASES", "Release", "TABLES", "W2_LINEARS", "certifies_head",
-           "certifies_packing", "contract_entry", "extend", "fp32_modules", "gate", "head_split", "host_resident",
-           "install", "lowered", "measured_on", "no_gradient", "read_hf", "record_dirs", "register", "registered",
-           "reproduces", "require", "resolve", "transform", "w2_linears"]
+__all__ = ["DECLARATIONS", "Declaration", "FROZEN_CODES", "HEADS", "HOST_RESIDENT", "LOWERED_IN_ISLANDS", "METADATA",
+           "NO_GRADIENT", "NotOnboarded", "RECORDS", "RELEASES", "Release", "TABLES", "W2_LINEARS", "certifies_head",
+           "certifies_packing", "contract_entry", "extend", "fp32_modules", "frozen_code_sites", "gate", "head_split",
+           "host_resident", "install", "lowered", "measured_on", "no_gradient", "read_hf", "record_dirs", "register",
+           "registered", "reproduces", "require", "resolve", "transform", "w2_linears"]
 
 
 RECORDS = Path(__file__).parent / "support"  # records are checked in and reviewed like code
@@ -432,6 +432,43 @@ W2_LINEARS: dict[str, dict[str, str]] = {
         "mlp.down_proj": f"{_PLAIN}; its input is the gated product inside the MLP, which nothing else consumes",
     },
 }
+
+
+# The parameters a frozen-code grid (`kilearn.w2.vq`) may hold, by architecture: every parameter whose name ends
+# with one of these, each with the reason it is eligible. A site map (`vq.SiteMap`) that selects anything else is
+# refused by `frozen_code_sites`, the router above all: which experts a token reaches is decided by its BF16 logits,
+# and a grid under it changes the routing, not only the arithmetic. A stacked parameter [E, out, in] holds its
+# experts' weights; the grid has one table per expert.
+_STACKED = "the experts' weights, stacked [E, out, in]; one codebook and one set of row scales per expert"
+FROZEN_CODES: dict[str, dict[str, str]] = {
+    "Qwen4ExpForCausalLM": {
+        "mlp.experts.gate_up_proj": _STACKED,
+        "mlp.experts.down_proj": f"{_STACKED}; its input is the experts' gated product, which nothing else reads",
+        "self_attn.q_proj.weight": _PLAIN, "self_attn.k_proj.weight": _PLAIN, "self_attn.v_proj.weight": _PLAIN,
+        "self_attn.o_proj.weight": _PLAIN,
+        "self_attn.indexer.index_qk_proj.weight": f"{_PLAIN}: the selector's query-key projection",
+        "linear_attn.in_proj_qkv.weight": _PLAIN, "linear_attn.in_proj_z.weight": _PLAIN,
+        "linear_attn.out_proj.weight": _PLAIN,
+        "mlp.shared_expert.gate_proj.weight": _PLAIN, "mlp.shared_expert.up_proj.weight": _PLAIN,
+        "mlp.shared_expert.down_proj.weight": _PLAIN,
+        "ple.key_proj.weight": f"{_PLAIN}: the per-layer embedding's key", "ple.value_proj.weight": _PLAIN,
+        "input_mix_weight_down.weight": "a hyper-connection mixer's low-rank down projection",
+        "input_mix_weight_up.weight": "a hyper-connection mixer's low-rank up projection",
+    },
+}
+
+
+def frozen_code_sites(model: nn.Module, sites) -> dict:
+    """`sites.select(model)` (a `vq.SiteMap`), refused where it selects a parameter this architecture does not
+    declare eligible in FROZEN_CODES, or where the architecture declares none."""
+    entry = FROZEN_CODES.get(km.architecture(model))
+    if not entry:
+        raise NotOnboarded(f"{km.architecture(model)} declares no parameters a frozen-code grid may hold")
+    chosen = sites.select(model)
+    outside = sorted(n for n in chosen if not any(n == e or n.endswith("." + e) for e in entry))
+    if outside:
+        raise NotOnboarded(f"{km.architecture(model)} does not declare {outside} eligible for a frozen-code grid")
+    return chosen
 
 
 # Under a contract with `tables` (the `…-v4-…` names): the input embedding and the output head, by module name.
