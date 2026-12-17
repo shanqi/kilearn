@@ -22,14 +22,30 @@ exporter, data and Jobs belong to a downstream project. This branch is the gener
 | K4 | Frozen-code gradients. The decode is plain autograd, checked against finite differences for every grid and rotation case. Codes and signs are buffers and get no gradient. | `kilearn/w2/vq.py` |
 | K5 | Stacked experts `[E, out, in]`, held as `FrozenCodes` beside the owner (`<attr>_q`). A pre-forward hook puts the decoded weight where the layer reads it, so the transformers class runs unchanged. Between forwards the attribute is a meta placeholder, so no second dense copy is kept. Tested end to end on the shrunk Qwen 4 fixture: forward, backward and an AdamW step on all five kinds. The router stays bit-identical, and the plain export (`vq.to_plain`) is the same function. | `kilearn/w2/vq.py`, `kilearn/onboard.py` |
 | K6 | The trainable rotation `vq.Rotation(block, trainable, per_expert)`. Signs are fixed and supplied as data; butterfly angles train (`w2.butterfly`, the same family as the two-bit trained rotation). With all angles at zero, the read is exactly the two-bit signed Hadamard transform (tested against `w2.signed_fwht`). There is one angle set per parameter, or per expert with `per_expert`. The optimizer kinds are `vq.KINDS` (`vq.param_groups`, and `distill.stage_optimizer(lr_vq=...)` → groups `vq_<kind>`). The checkpoint keys are `<param>_q.{codes, codebook, row_scales, affine_scales, affine_mins, signs, angles}`, and they strict-load into a model installed alike. | `kilearn/w2/vq.py`, `kilearn/w2/distill.py` |
+| C1 | Save and load. `SiteMap.to_record()` / `SiteMap.from_record()` write a site map as JSON (`kiln.frozen_codes/1`) and read it back to an equal map; the reader refuses another schema, an unknown grid kind, and a site whose fields are not exactly its class's in this code. `vq.install(fit=False)` installs the structure alone. `checkpoint.save(frozen_codes=<record>)` checks the record is the model's and writes it as a declared file of the artifact (`kiln_frozen_codes.json`); `checkpoint.load` reads it and calls `vq.install(fit=False)` before the strict load. Head: cbfc9a6. | `kilearn/w2/vq.py`, `kilearn/checkpoint.py` |
 
-Tests: `kilearn/tests/test_w2_vq.py`, 33 tests, ~1 s on CPU. Run them with:
+Tests: `kilearn/tests/test_w2_vq.py`, 53 tests, ~6 s on CPU. Run them with:
 
 ```
 PYTHONPATH=$PWD/kilearn python -m pytest -q kilearn/tests/test_w2_vq.py
 ```
 
-The existing w2, onboard, Qwen 4 and checkpoint suites still pass on this branch (789 passed, 5 skipped, CPU, 8 min 37 s, at ec48b32).
+The existing w2, onboard, Qwen 4 and checkpoint suites still pass on this branch (789 passed, 5 skipped, CPU, 8 min 37 s, at ec48b32;
+807 passed, 12 skipped at cbfc9a6 on a Linux machine with neither CUDA nor MPS, where the device tests skip).
+
+**C1, as built:**
+- The record is a file of the artifact, declared and hashed in the manifest's `files` like the resume state. The
+  manifest schema has no new field, so the stop rule of C1 did not arise. A field in the manifest instead is a small
+  change (`manifest.build`, `COMPARED_FIELDS`) if that is preferred; nothing else depends on which.
+- Done-when, each with a test: the shrunk Qwen 4 fixture, held experts and trunk after one step on every kind, saves
+  and loads to the same logits to the bit (copied, placed with `device=`, and with `stored_dtypes=True`); a record
+  that differs from the site classes is refused, in `from_record` and through `checkpoint.load`; a checkpoint
+  without the record is written and read as before (no record file, the same manifest fields).
+- `checkpoint.save` refuses a held model without its record, a record for a model that holds nothing, and a record
+  that is not the model's (`vq.check`). A record this code reads but that is not the tensors' format (other bits, a
+  parameter more) is the strict load's to refuse, by shape or by name.
+- A load decodes to the dtype the model is built in (the contract's master, or the config's with
+  `stored_dtypes=True`): the dtype a layer had when it was held is not stored.
 
 ## Open choices (for the downstream format, not decided here)
 
@@ -55,13 +71,14 @@ The existing w2, onboard, Qwen 4 and checkpoint suites still pass on this branch
   the options, commit, and push.
 - Update this file at the end of every piece: what is done, the head commit, and what is next.
 
-**Already written (K1-K6):** the table above. The interfaces are in `kilearn/w2/vq.py`:
+**Already written (K1-K6, C1):** the table above. The interfaces are in `kilearn/w2/vq.py`:
 
 | Interface | What it is |
 |---|---|
-| `Affine`, `Codebook`, `Rotation`, `Site`, `SiteMap` | the formats and the site map |
+| `Affine`, `Codebook`, `Rotation`, `Site`, `SiteMap` (`.to_record()`, `.from_record()`) | the formats, the site map, and its JSON record |
 | `FrozenCodes` (`.fit`, `.from_codes`, `.stored()`, `forward()`) | one held parameter |
-| `install`, `frozen`, `check`, `to_plain` | holding a model's parameters, and undoing it |
+| `install` (`fit=False`: the structure alone), `frozen`, `check`, `to_plain` | holding a model's parameters, and undoing it |
+| `checkpoint.save(frozen_codes=...)`, `checkpoint.load`, `checkpoint.read_frozen_codes` | an artifact of a held model, and its record |
 | `trained_names`, `param_groups`, `KINDS` | the trainable parts, by optimizer group |
 | `rotation_moved`, `grid_bits` | numbers a run logs |
 | `onboard.FROZEN_CODES`, `onboard.frozen_code_sites` | which parameters an architecture lets a grid hold |
@@ -69,20 +86,7 @@ The existing w2, onboard, Qwen 4 and checkpoint suites still pass on this branch
 
 ## Not done yet: the next steps, in order
 
-1. **C1: save and load.** Records and `checkpoint.load` know nothing of the frozen-code grids yet. Today a test
-   installs the structure itself and then strict-loads.
-   - **Build:**
-     - `SiteMap.to_record()` / `SiteMap.from_record()`: JSON, round trip exact.
-     - `vq.install(..., fit=False)`: the structure only, with no k-means, for a load.
-     - `checkpoint.save(..., frozen_codes=<record>)` carries the record; `checkpoint.load` reads it and calls
-       `vq.install(fit=False)` before the strict load. This is the frozen-code counterpart of the two-bit
-       contract's rebuild in `load`.
-   - **Done when:**
-     - On the shrunk Qwen 4 fixture, save → load gives the same logits to the bit.
-     - A load whose stored record differs from the code's site classes is refused.
-     - A checkpoint without the record still loads as before.
-   - **Stop if** the manifest schema needs a new field and its tests refuse one. That is a decision: a field
-     in the manifest, or a file beside it.
+1. **C1: save and load.** Done (cbfc9a6); see the table and "C1, as built" above.
 2. **C2: memory measurement.** The decode of a stacked expert parameter is dense and fp32, for the whole layer, in
    every forward, plus the rotation einsum's temporaries.
    - **Build:** a CPU test or tool that reports the peak bytes of one forward + backward of one MoE layer. Use the
