@@ -25,6 +25,10 @@ where the layer reads it. The layer's own forward is unchanged, so a model class
 these grids. Gradients reach the trained parts through the decode itself (plain autograd, checked against
 finite differences in the tests); the codes are buffers and get none.
 
+A site map is written as JSON by `SiteMap.to_record` and read back by `SiteMap.from_record`. A checkpoint carries
+that record (`checkpoint.save(frozen_codes=...)`), and a load installs the structure from it (`install(fit=False)`)
+before its strict load puts every held tensor in place.
+
 Which format a site takes in a given model is the downstream project's; this module is the mechanism.
 """
 
@@ -32,8 +36,8 @@ from __future__ import annotations
 
 import math
 import re
-from dataclasses import dataclass, replace
-from typing import Mapping
+from dataclasses import asdict, dataclass, fields, replace
+from typing import Any, Mapping
 
 import torch
 from torch import nn
@@ -44,6 +48,7 @@ __all__ = ["Affine", "Codebook", "FrozenCodes", "Rotation", "Site", "SiteMap", "
            "param_groups", "to_plain", "trained_names"]
 
 KINDS = ("affine_scales", "affine_mins", "codebook", "row_scales", "rotation")  # optimizer groups, by what they hold
+RECORD_SCHEMA = "kiln.frozen_codes/1"  # a site map as JSON (SiteMap.to_record): what a checkpoint carries
 
 
 @dataclass(frozen=True)
@@ -138,15 +143,77 @@ class Site:
                                  + ("t" if self.rotation.trainable else ""))
 
 
+_GRIDS = {"affine": Affine, "codebook": Codebook}  # a grid's name in a record
+_FIELD_TYPES = {"int": (int,), "bool": (bool,), "int | None": (int, type(None))}
+
+
+def _written(obj) -> dict[str, Any]:
+    """One of the site classes as a record holds it: every field of the class by name."""
+    return asdict(obj)
+
+
+def _read(cls: type, entry: Any, where: str):
+    """The inverse of `_written`, for a record this code may not have written: the entry's fields must be exactly
+    the class's, each of the class's type. A record written by code whose class had another field, or lacked one,
+    is refused here: read loosely, it would be a different format under the same name."""
+    declared = {f.name: _FIELD_TYPES[f.type] for f in fields(cls)}
+    if not isinstance(entry, Mapping) or set(entry) != set(declared):
+        got = sorted(entry) if isinstance(entry, Mapping) else type(entry).__name__
+        raise ValueError(f"{where}: this code's {cls.__name__} has exactly the fields {sorted(declared)}, the "
+                         f"record has {got}")
+    wrong = sorted(n for n, v in entry.items() if type(v) not in declared[n])
+    if wrong:
+        raise ValueError(f"{where}: {cls.__name__} fields {wrong} are not of the class's types")
+    return cls(**entry)  # and the class's own refusals: a value it does not allow
+
+
 class SiteMap:
     """Parameter-name patterns (regular expressions, matched in full against a parameter's name) to sites.
 
     `select` refuses a pattern that matches nothing (a declared site the model does not have) and a parameter two
-    patterns claim. `check` (after `install`) refuses a model whose held parameters are not exactly the map's."""
+    patterns claim. `check` (after `install`) refuses a model whose held parameters are not exactly the map's.
+    Two maps are equal when they hold the same sites under the same patterns."""
 
     def __init__(self, sites: Mapping[str, Site]):
         self.sites = dict(sites)
         self._compiled = {p: re.compile(p) for p in self.sites}
+
+    def __eq__(self, other) -> bool:
+        return self.sites == other.sites if isinstance(other, SiteMap) else NotImplemented
+
+    def to_record(self) -> dict[str, Any]:
+        """The map as JSON data: every pattern with its grid (by kind, with every field of its class) and its
+        rotation (every field, or null). `from_record` gives an equal map back, through `json` as well."""
+        kinds = {cls: kind for kind, cls in _GRIDS.items()}
+        return {"schema": RECORD_SCHEMA,
+                "sites": {pattern: {"grid": {"kind": kinds[type(site.grid)], **_written(site.grid)},
+                                    "rotation": None if site.rotation is None else _written(site.rotation)}
+                          for pattern, site in self.sites.items()}}
+
+    @classmethod
+    def from_record(cls, record: Mapping[str, Any]) -> "SiteMap":
+        """The map a record describes. Refused: another schema, a grid kind this code does not have, and a site
+        whose fields are not exactly its class's here (`_read`), so a record never loads as a neighbouring format."""
+        if (not isinstance(record, Mapping) or record.get("schema") != RECORD_SCHEMA
+                or set(record) != {"schema", "sites"}):
+            got = record.get("schema") if isinstance(record, Mapping) else type(record).__name__
+            raise ValueError(f"a frozen-code record is {{schema: {RECORD_SCHEMA!r}, sites}}, got schema {got!r}"
+                             + (f" with {sorted(record)}" if isinstance(record, Mapping) else ""))
+        if not isinstance(record["sites"], Mapping) or not record["sites"]:
+            raise ValueError("a frozen-code record names at least one site, by pattern")
+        sites = {}
+        for pattern, entry in record["sites"].items():
+            where = f"site {pattern!r}"
+            if not isinstance(entry, Mapping) or set(entry) != {"grid", "rotation"}:
+                raise ValueError(f"{where}: a site is {{grid, rotation}}")
+            grid = entry["grid"]
+            if not isinstance(grid, Mapping) or grid.get("kind") not in _GRIDS:
+                kind = grid.get("kind") if isinstance(grid, Mapping) else grid
+                raise ValueError(f"{where}: grid kind {kind!r} is not one of {sorted(_GRIDS)}")
+            rotation = entry["rotation"]
+            sites[pattern] = Site(_read(_GRIDS[grid["kind"]], {k: v for k, v in grid.items() if k != "kind"}, where),
+                                  None if rotation is None else _read(Rotation, rotation, where))
+        return cls(sites)
 
     def select(self, model: nn.Module) -> dict[str, Site]:
         names = [n for n, p in model.named_parameters() if p.dim() in (2, 3)]
@@ -415,20 +482,30 @@ def _attach(owner: nn.Module, attr: str, q: FrozenCodes, dtype: torch.dtype) -> 
 
 
 def install(model: nn.Module, sites: SiteMap, *, signs: Mapping[str, torch.Tensor] | None = None,
-            codes: Mapping[str, Mapping[str, torch.Tensor]] | None = None, seed: int = 0) -> tuple[str, ...]:
+            codes: Mapping[str, Mapping[str, torch.Tensor]] | None = None, seed: int = 0,
+            fit: bool = True) -> tuple[str, ...]:
     """Every parameter `sites` selects, put on its grid. A parameter with an entry in `codes` starts from those
     tensors (`FrozenCodes.from_codes`); one without is fitted from its dense weight. `signs` gives a rotated
     site's signs by parameter name (default all +1; a format with seeded signs supplies them). Returns the held
-    parameters' names."""
+    parameters' names.
+
+    `fit=False` installs the structure only, for a caller about to load every held tensor (`checkpoint.load`): each
+    held parameter's tensors have their shapes and dtypes and no values that mean anything, the dense weight is
+    not read and nothing is fitted. It takes no `codes` or `signs`: the load supplies them."""
     chosen = sites.select(model)
     codes, signs = codes or {}, signs or {}
     unknown = sorted(set(codes) - set(chosen)) + sorted(set(signs) - set(chosen))
     if unknown:
         raise ValueError(f"codes or signs for parameters the site map does not select: {unknown}")
+    if not fit and (codes or signs):
+        raise ValueError("install(fit=False) is the structure alone: the load that follows supplies the codes and "
+                         "the signs, so it takes neither")
     for name, site in chosen.items():
         owner, attr = _owner(model, name)
         p = owner._parameters[attr]
-        if name in codes:
+        if not fit:
+            q = FrozenCodes(site, tuple(p.shape))
+        elif name in codes:
             q = FrozenCodes.from_codes(site, tuple(p.shape), codes[name])
         else:
             q = FrozenCodes.fit(p, site, signs=signs.get(name), seed=seed)

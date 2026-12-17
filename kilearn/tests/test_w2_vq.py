@@ -402,3 +402,213 @@ def test_stage_optimizer_trains_the_frozen_code_kinds_it_is_given_at_their_rates
     assert [n for n, p in model.named_parameters() if p.requires_grad] == ["b.weight_q.codebook", "b.weight_q.angles"]
     with pytest.raises(ValueError, match="unknown frozen-code kinds"):
         distill.stage_optimizer(model, False, 1e-2, 1e-3, lr_vq={"latents": 1e-3})
+
+
+# --- save and load ----------------------------------------------------------------------------------------------
+
+EVERY_SITE = vq.SiteMap({
+    r"a\.weight": vq.Site(AFF),
+    r"b\.weight": vq.Site(VEC, vq.Rotation(64)),
+    r"c": vq.Site(vq.Codebook(dim=4, bits=9, axis=1), vq.Rotation(128, trainable=False, per_expert=True)),
+    r"d\..*": vq.Site(vq.Codebook(dim=2, bits=6, rows_per_table=8)),
+})
+
+
+def test_a_site_map_round_trips_through_its_record_and_json_exactly():
+    record = EVERY_SITE.to_record()
+    assert record["schema"] == vq.RECORD_SCHEMA
+    assert record["sites"][r"a\.weight"] == {"grid": {"kind": "affine", "bits": 6, "group": 32}, "rotation": None}
+    assert record["sites"][r"c"] == {
+        "grid": {"kind": "codebook", "dim": 4, "bits": 9, "axis": 1, "rows_per_table": None},
+        "rotation": {"block": 128, "trainable": False, "per_expert": True}}
+    for through in (record, json.loads(json.dumps(record)), json.loads(json.dumps(record, sort_keys=True))):
+        again = vq.SiteMap.from_record(through)
+        assert again == EVERY_SITE and again.sites == EVERY_SITE.sites and again.to_record() == record
+    assert vq.SiteMap({r"a\.weight": vq.Site(vq.Affine(5, 32))}) != vq.SiteMap({r"a\.weight": vq.Site(AFF)})
+
+
+def _edited(edit):
+    record = json.loads(json.dumps(EVERY_SITE.to_record()))
+    edit(record)
+    return record
+
+
+@pytest.mark.parametrize("edit,refusal", [
+    (lambda r: r.update(schema="kiln.frozen_codes/2"), "schema"),
+    (lambda r: r.update(note="x"), "schema"),
+    (lambda r: r.update(sites={}), "at least one site"),
+    (lambda r: r["sites"]["c"].pop("rotation"), "grid, rotation"),
+    (lambda r: r["sites"]["c"]["grid"].update(kind="lattice"), "grid kind 'lattice'"),
+    # a later code's class with a field this code does not have, and an earlier one's without a field it has
+    (lambda r: r["sites"]["c"]["grid"].update(shared=True), "this code's Codebook has exactly"),
+    (lambda r: r["sites"]["c"]["grid"].pop("rows_per_table"), "this code's Codebook has exactly"),
+    (lambda r: r["sites"][r"a\.weight"]["grid"].update(signed=False), "this code's Affine has exactly"),
+    (lambda r: r["sites"]["c"]["rotation"].pop("per_expert"), "this code's Rotation has exactly"),
+    (lambda r: r["sites"]["c"]["rotation"].update(trainable=1), "not of the class's types"),
+    (lambda r: r["sites"]["c"]["grid"].update(bits="9"), "not of the class's types"),
+    (lambda r: r["sites"]["c"]["grid"].update(bits=40), "1-16 bits"),  # the class's own refusal
+], ids=["schema", "extra-key", "no-sites", "site-keys", "grid-kind", "grid-extra-field", "grid-missing-field",
+        "affine-extra-field", "rotation-missing-field", "bool-as-int", "int-as-str", "value"])
+def test_a_record_that_differs_from_the_codes_site_classes_is_refused(edit, refusal):
+    with pytest.raises(ValueError, match=refusal):
+        vq.SiteMap.from_record(_edited(edit))
+
+
+def test_install_without_a_fit_is_the_structure_alone():
+    torch.manual_seed(0)
+    fitted = _Tiny()
+    vq.install(fitted, SITES, signs={"b.weight": w2.seeded_signs(64, 2)})
+    bare = _Tiny()
+    with torch.no_grad():  # nothing reads the dense weight: one that is not a number changes nothing
+        bare.a.weight.fill_(float("nan"))
+    assert vq.install(bare, SITES, fit=False) == ("a.weight", "b.weight")
+    vq.check(bare, SITES)
+    want, got = fitted.state_dict(), bare.state_dict()
+    assert {n: (t.shape, t.dtype) for n, t in got.items()} == {n: (t.shape, t.dtype) for n, t in want.items()}
+    assert not got["a.weight_q.codes"].any() and not got["b.weight_q.codes"].any()  # no k-means, no min/max
+    assert vq.trained_names(bare) == vq.trained_names(fitted)
+    km.load_state_strict(bare, km.stored_state(fitted))
+    x = _w(5, 32, seed=6)
+    assert torch.equal(bare(x), fitted(x))
+    with pytest.raises(ValueError, match="takes neither"):
+        vq.install(_Tiny(), SITES, fit=False, signs={"b.weight": w2.seeded_signs(64, 2)})
+    with pytest.raises(ValueError, match="takes neither"):
+        vq.install(_Tiny(), SITES, fit=False, codes={"a.weight": {}})
+
+
+def _held_qwen4(tmp_path):
+    """The shrunk release held on QWEN4_SITES with seeded signs, after one step on every kind: the trained parts and
+    the angles are no longer what a fit gives."""
+    model = _qwen4(tmp_path)
+    signs = {n: w2.seeded_signs(model.get_parameter(n).shape[-1], 11)
+             for n in QWEN4_SITES.select(model) if n.endswith("down_proj")}
+    vq.install(model, QWEN4_SITES, signs=signs)
+    for p in model.parameters():
+        p.requires_grad_(False)
+    groups = vq.param_groups(model, {k: 1e-2 for k in vq.KINDS})
+    for g in groups:
+        for p in g["params"]:
+            p.requires_grad_(True)
+    ids = torch.randint(0, model.config.vocab_size, (2, 12), generator=torch.Generator().manual_seed(0))
+    logits = model(ids).logits
+    nn.functional.cross_entropy(logits[:, :-1].flatten(0, 1), ids[:, 1:].flatten()).backward()
+    torch.optim.AdamW(groups, weight_decay=0.0).step()
+    model.zero_grad(set_to_none=True)
+    assert vq.rotation_moved(model) > 0
+    return model, ids
+
+
+@pytest.mark.parametrize("how", [{}, {"device": "cpu"}, {"stored_dtypes": True}],
+                         ids=["copied", "placed", "stored-dtypes"])
+def test_a_held_moe_model_saves_and_loads_to_the_same_logits_to_the_bit(tmp_path, how):
+    from kilearn import checkpoint as ck
+
+    model, ids = _held_qwen4(tmp_path)
+    with torch.no_grad():
+        before = model(ids).logits
+    written = ck.save(model, tmp_path / "held", precision="fp32", frozen_codes=QWEN4_SITES.to_record())
+    assert ck.FROZEN_CODES_FILE in written["files"]
+    assert json.loads((tmp_path / "held" / ck.FROZEN_CODES_FILE).read_text(encoding="utf-8")) == QWEN4_SITES.to_record()
+    loaded, manifest = ck.load(tmp_path / "held", **how)
+    assert manifest["digest"] == written["digest"]
+    vq.check(loaded, QWEN4_SITES)
+    assert ck.read_frozen_codes(tmp_path / "held", manifest) == QWEN4_SITES
+    held, back = km.stored_state(model), km.stored_state(loaded)
+    assert held.keys() == back.keys() and all(torch.equal(held[n], back[n]) for n in held)
+    assert {n: q.site for n, q in vq.frozen(loaded).items()} == {n: q.site for n, q in vq.frozen(model).items()}
+    assert vq.trained_names(loaded) == vq.trained_names(model)
+    with torch.no_grad():
+        assert torch.equal(loaded(ids).logits, before)
+    ck.verify(tmp_path / "held", mode="full")
+
+
+def _rewrite_record(artifact, edit):
+    """The artifact's record edited and its manifest signed again: what code with other site classes would have
+    written, with every hash in order."""
+    from kilearn import checkpoint as ck
+    from kilearn import manifest as mf
+
+    record = json.loads((artifact / ck.FROZEN_CODES_FILE).read_text(encoding="utf-8"))
+    edit(record)
+    (artifact / ck.FROZEN_CODES_FILE).write_text(json.dumps(record), encoding="utf-8")
+    manifest = json.loads((artifact / mf.MANIFEST_FILE).read_text(encoding="utf-8"))
+    manifest["files"][ck.FROZEN_CODES_FILE] = mf.file_entry(artifact / ck.FROZEN_CODES_FILE)
+    manifest["digest"] = mf.digest(manifest)
+    (artifact / mf.MANIFEST_FILE).write_text(json.dumps(manifest), encoding="utf-8")
+
+
+def test_a_load_whose_stored_record_differs_from_the_codes_site_classes_is_refused(tmp_path):
+    from kilearn import checkpoint as ck
+
+    model, _ = _held_qwen4(tmp_path)
+    artifact = tmp_path / "held"
+    ck.save(model, artifact, precision="fp32", frozen_codes=QWEN4_SITES.to_record())
+    experts = r".*\.mlp\.experts\.down_proj"
+    pristine = (artifact / ck.FROZEN_CODES_FILE).read_bytes(), (artifact / "kiln_manifest.json").read_bytes()
+
+    def restored():
+        (artifact / ck.FROZEN_CODES_FILE).write_bytes(pristine[0])
+        (artifact / "kiln_manifest.json").write_bytes(pristine[1])
+
+    # A site class written with a field this code's class does not have, and one without a field it has.
+    _rewrite_record(artifact, lambda r: r["sites"][experts]["grid"].update(shared_table=False))
+    with pytest.raises(ValueError, match="this code's Codebook has exactly"):
+        ck.load(artifact)
+    restored()
+    _rewrite_record(artifact, lambda r: r["sites"][experts]["rotation"].pop("per_expert"))
+    with pytest.raises(ValueError, match="this code's Rotation has exactly"):
+        ck.load(artifact)
+    restored()
+    _rewrite_record(artifact, lambda r: r.update(schema="kiln.frozen_codes/0"))
+    with pytest.raises(ValueError, match="schema"):
+        ck.load(artifact)
+    restored()
+    # A record this code reads, of another format than the tensors': the strict load refuses the shapes.
+    _rewrite_record(artifact, lambda r: r["sites"][experts]["grid"].update(bits=5))
+    with pytest.raises(km.StrictLoadError, match="shape: .*down_proj_q.codebook"):
+        ck.load(artifact)
+    restored()
+    # A record that holds a parameter the tensors do not: refused by name. One that holds nothing of this model too.
+    _rewrite_record(artifact, lambda r: r["sites"].update({r".*\.mlp\.gate\.weight": r["sites"][experts]}))
+    with pytest.raises(km.StrictLoadError, match="unexpected: .*mlp.gate.weight"):
+        ck.load(artifact)
+    restored()
+    _rewrite_record(artifact, lambda r: r.update(sites={r"nothing\.here": r["sites"][experts]}))
+    with pytest.raises(ValueError, match="match no"):
+        ck.load(artifact)
+    restored()
+    # The record's bytes changed under an unchanged manifest: refused before it is read.
+    (artifact / ck.FROZEN_CODES_FILE).write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="content mismatch"):
+        ck.load(artifact)
+    restored()
+    ck.load(artifact)  # and as it was written, it loads
+
+
+def test_save_refuses_a_held_model_without_its_record_and_a_record_that_is_not_the_models(tmp_path, model):
+    from kilearn import checkpoint as ck
+
+    held, _ = _held_qwen4(tmp_path)
+    with pytest.raises(ValueError, match="frozen_codes="):
+        ck.save(held, tmp_path / "bare", precision="fp32")
+    fewer = vq.SiteMap({p: s for p, s in QWEN4_SITES.sites.items() if "experts" in p})
+    with pytest.raises(ValueError, match="not the site map's"):
+        ck.save(held, tmp_path / "fewer", precision="fp32", frozen_codes=fewer.to_record())
+    other = vq.SiteMap({**QWEN4_SITES.sites, r".*\.mlp\.experts\.gate_up_proj": vq.Site(vq.Codebook(2, 5))})
+    with pytest.raises(ValueError, match="not the site map's"):
+        ck.save(held, tmp_path / "other", precision="fp32", frozen_codes=other.to_record())
+    with pytest.raises(ValueError, match="holds none"):  # the tiny plain model
+        ck.save(model, tmp_path / "plain", precision="fp32", frozen_codes=QWEN4_SITES.to_record())
+    assert not any((tmp_path / name).exists() for name in ("bare", "fewer", "other", "plain"))
+
+
+def test_a_checkpoint_without_the_record_saves_and_loads_as_before(tmp_path, model):
+    from kilearn import checkpoint as ck
+
+    written = ck.save(model, tmp_path / "plain", precision="fp32")
+    assert sorted(written["files"]) == ["config.json"] and not (tmp_path / "plain" / ck.FROZEN_CODES_FILE).exists()
+    assert ck.read_frozen_codes(tmp_path / "plain", written) is None
+    loaded, manifest = ck.load(tmp_path / "plain")
+    assert manifest["digest"] == written["digest"] and not vq.frozen(loaded)
+    state, back = km.stored_state(model), km.stored_state(loaded)
+    assert state.keys() == back.keys() and all(torch.equal(state[n], back[n]) for n in state)
