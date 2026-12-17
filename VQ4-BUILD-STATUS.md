@@ -29,7 +29,7 @@ Tests: `kilearn/tests/test_w2_vq.py`, 33 tests, ~1 s on CPU. Run them with:
 PYTHONPATH=$PWD/kilearn python -m pytest -q kilearn/tests/test_w2_vq.py
 ```
 
-The existing w2, onboard and Qwen 4 suites still pass on this branch (766 passed, 5 skipped, CPU, 4 min 44 s).
+The existing w2, onboard, Qwen 4 and checkpoint suites still pass on this branch (789 passed, 5 skipped, CPU, 8 min 37 s, at ec48b32).
 
 ## Open choices (for the downstream format, not decided here)
 
