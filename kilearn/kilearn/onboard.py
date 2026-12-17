@@ -449,6 +449,8 @@ FROZEN_CODES: dict[str, dict[str, str]] = {
         "self_attn.indexer.index_qk_proj.weight": f"{_PLAIN}: the selector's query-key projection",
         "linear_attn.in_proj_qkv.weight": _PLAIN, "linear_attn.in_proj_z.weight": _PLAIN,
         "linear_attn.out_proj.weight": _PLAIN,
+        "linear_attn.in_proj_a.weight": "the recurrence's small decay-control projection (fp32 under a two-bit contract)",
+        "linear_attn.in_proj_b.weight": "the recurrence's small write-strength projection (fp32 under a two-bit contract)",
         "mlp.shared_expert.gate_proj.weight": _PLAIN, "mlp.shared_expert.up_proj.weight": _PLAIN,
         "mlp.shared_expert.down_proj.weight": _PLAIN,
         "ple.key_proj.weight": f"{_PLAIN}: the per-layer embedding's key", "ple.value_proj.weight": _PLAIN,

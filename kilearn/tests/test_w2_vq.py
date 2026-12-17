@@ -359,6 +359,8 @@ def test_the_qwen4_sites_are_eligible_and_a_map_that_holds_the_router_is_refused
     mixers = vq.SiteMap({**QWEN4_SITES.sites, r".*input_mix_weight_(down|up)\.weight": vq.Site(vq.Affine(8, 16))})
     chosen = onboard.frozen_code_sites(model, mixers)
     assert any("input_mix_weight_up" in n for n in chosen) and any(".experts." in n for n in chosen)
+    small = vq.SiteMap({r".*\.linear_attn\.in_proj_[ab]\.weight": vq.Site(vq.Affine(6, 32))})
+    assert onboard.frozen_code_sites(model, small)
     with pytest.raises(onboard.NotOnboarded, match="mlp.gate.weight"):
         onboard.frozen_code_sites(model, vq.SiteMap({r".*\.mlp\.gate\.weight": vq.Site(vq.Affine(8, 32))}))
     with pytest.raises(onboard.NotOnboarded, match="declares no parameters"):
