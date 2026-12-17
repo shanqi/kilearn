@@ -612,3 +612,118 @@ def test_a_checkpoint_without_the_record_saves_and_loads_as_before(tmp_path, mod
     assert manifest["digest"] == written["digest"] and not vq.frozen(loaded)
     state, back = km.stored_state(model), km.stored_state(loaded)
     assert state.keys() == back.keys() and all(torch.equal(state[n], back[n]) for n in state)
+
+
+# --- memory -----------------------------------------------------------------------------------------------------
+
+def test_traced_counts_the_allocators_peak_and_what_a_span_leaves():
+    from torch.profiler import record_function
+
+    from kilearn.cli import vq_memory
+
+    kept = []
+
+    def run():
+        with record_function("first"):
+            a = torch.zeros(1000, 1000)  # 4 MB held
+            b = a + 1  # 8 MB held
+            del a
+            kept.append(b)  # the span ends holding 4 MB
+        with record_function("second"):
+            c = torch.zeros(3000, 1000)  # 16 MB held: the call's peak
+            del c
+
+    spans = vq_memory.traced(run, ("first", "second"))
+    mb, slack = 4_000_000, 4096  # the tensors, and room for the few bytes of scalars torch makes beside them
+    assert 2 * mb <= spans["first"]["peak_bytes"] < 2 * mb + slack
+    assert mb <= spans["first"]["kept_bytes"] < mb + slack
+    assert 4 * mb <= spans["second"]["peak_bytes"] < 4 * mb + slack
+    assert 4 * mb <= spans["all"]["peak_bytes"] < 4 * mb + slack and mb <= spans["all"]["kept_bytes"] < mb + slack
+    with pytest.raises(ValueError, match="no span"):
+        vq_memory.traced(lambda: None, ("absent",))
+
+
+def test_the_memory_report_of_a_moe_layer_adds_up_and_scales_with_the_experts():
+    """The command's report on the shrunk release's layer: its parts are consistent, the decode keeps at least the
+    dense fp32 weight, and the bytes grow by the same amount for every expert added: what lets a layer of fewer
+    experts stand for the release's count where that does not fit in memory."""
+    from kilearn.cli import vq_memory
+
+    reports = {e: vq_memory.measure(RELEASE, experts=e, shrunk=True, tokens=12) for e in (8, 16, 32)}
+    r = reports[8]
+    assert r["class"] == "Qwen4ExpTextSparseMoeBlock" and r["layer"] == "model.layers.0.mlp"
+    assert r["sizes"] == {"num_experts": 8, "release_num_experts": 256, "hidden_size": 64,
+                          "moe_intermediate_size": 32, "experts_per_token": 2, "tokens": 12}
+    assert r["sites"] == vq_memory.DEFAULT_SITES.describe()
+    held = 8 * (64 * 64 + 64 * 32)  # gate_up_proj [8, 64, 64] and down_proj [8, 64, 32]
+    assert r["dense"]["held_weights"] == held and r["dense"]["weights"] > held
+    assert r["dense"]["bf16_bytes"] == 2 * r["dense"]["weights"]
+    assert r["standing"]["codes_bytes"] == held // 2  # one byte an index, a vector of two weights
+    assert set(r["decode"]) == {"model.layers.0.mlp.experts.gate_up_proj", "model.layers.0.mlp.experts.down_proj"}
+    for d in r["decode"].values():
+        assert d["peak_bytes"] >= d["kept_bytes"] >= d["dense_fp32_bytes"]
+    step = r["step"]
+    assert step["forward_peak_bytes"] >= step["forward_kept_bytes"] >= sum(d["kept_bytes"] for d in r["decode"].values())
+    assert step["peak_bytes"] == max(step["forward_peak_bytes"], step["backward_peak_bytes"])
+    assert r["total_peak_bytes"] == r["standing"]["bytes"] + step["peak_bytes"]
+    assert r["peak_over_dense_bf16"] == pytest.approx(r["total_peak_bytes"] / r["dense"]["bf16_bytes"])
+    assert 0 < step["kept_bytes"] < r["standing"]["bytes"]  # after the step: the gradients of the trained parts
+
+    def numbers(report):
+        return [report["standing"]["bytes"], report["step"]["peak_bytes"], report["step"]["forward_kept_bytes"],
+                *(d[k] for _, d in sorted(report["decode"].items()) for k in ("peak_bytes", "kept_bytes"))]
+
+    a, b, c = (numbers(reports[e]) for e in (8, 16, 32))
+    assert [y - x for x, y in zip(a, b)] == [(z - y) // 2 for y, z in zip(b, c)]  # the same bytes for every expert
+    assert all(y > x for x, y in zip(a, b))
+
+
+def test_the_memory_report_takes_a_site_map_written_for_the_whole_model(tmp_path):
+    from kilearn.cli import vq_memory
+
+    record = tmp_path / "sites.json"
+    record.write_text(json.dumps(QWEN4_SITES.to_record()), encoding="utf-8")  # trunk patterns too: not in the layer
+    sites = vq.SiteMap.from_record(json.loads(record.read_text(encoding="utf-8")))
+    r = vq_memory.measure(RELEASE, sites=sites, shrunk=True, tokens=12)
+    assert r["sites"] == {p: s.name for p, s in QWEN4_SITES.sites.items() if "experts" in p or "shared_expert" in p}
+    assert r["dense"]["held_weights"] == 8 * (64 * 64 + 64 * 32) + 3 * 64 * 32  # the shared expert is held as well
+    with pytest.raises(ValueError, match="no pattern"):
+        vq_memory.measure(RELEASE, sites=vq.SiteMap({r".*\.self_attn\.q_proj\.weight": vq.Site(AFF)}), shrunk=True)
+
+
+def test_a_recomputed_layer_decodes_again_in_the_backward_and_gives_the_same_gradients(tmp_path):
+    """`model.recompute_layers` and held experts together, as they are: a layer that recomputes keeps almost nothing
+    of its decode through the forward and decodes once more in the backward pass, one layer at a time. The
+    gradients are the kept forward's to the bit; what the forward keeps for the backward is a fraction of it."""
+    from torch.profiler import record_function
+
+    from kilearn.cli import vq_memory
+
+    experts = vq.SiteMap({p: s for p, s in QWEN4_SITES.sites.items() if "experts" in p})
+    ids = torch.randint(0, 256, (2, 12), generator=torch.Generator().manual_seed(0))
+    seen = {}
+    for mode in ("kept", "recomputed"):
+        (tmp_path / mode).mkdir()
+        model = _qwen4(tmp_path / mode)
+        vq.install(model, experts)
+        model.requires_grad_(False)
+        for names in vq.trained_names(model).values():
+            for n in names:
+                model.get_parameter(n).requires_grad_(True)
+        model.train()
+        if mode == "recomputed":
+            assert km.recompute_layers(model) == model.config.num_hidden_layers
+
+        def step():
+            with record_function("forward"):
+                logits = model(ids).logits
+                loss = nn.functional.cross_entropy(logits[:, :-1].flatten(0, 1), ids[:, 1:].flatten())
+            with record_function("backward"):
+                loss.backward()
+
+        spans = vq_memory.traced(step, ("forward", "backward"))
+        seen[mode] = spans, {n: p.grad for n, p in model.named_parameters() if p.grad is not None}
+    (kept, grads), (again, same) = seen["kept"], seen["recomputed"]
+    assert grads.keys() == same.keys() and grads and all(torch.equal(grads[n], same[n]) for n in grads)
+    assert again["forward"]["kept_bytes"] < kept["forward"]["kept_bytes"] / 4
+    assert again["all"]["peak_bytes"] < kept["all"]["peak_bytes"]
