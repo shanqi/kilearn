@@ -69,6 +69,29 @@ def test_stacked_experts_hold_one_codebook_and_row_scale_each():
         assert torch.equal(q()[e], alone())
 
 
+@pytest.mark.parametrize("stacked", [False, True])
+def test_a_table_per_block_of_rows_decodes_each_block_from_its_own_table(stacked):
+    """Two projections quantized apart and stacked into one parameter (rows 0-7 and 8-15): each half reads its own
+    table, exactly as if it were held alone."""
+    grid = vq.Codebook(dim=2, bits=4, rows_per_table=8)
+    shape = (3, 16, 32) if stacked else (16, 32)
+    q = vq.FrozenCodes.fit(_w(*shape), vq.Site(grid))
+    lead = shape[:-2]
+    assert q.codebook.shape == (*lead, 2, 16, 2)
+    one = vq.Codebook(dim=2, bits=4)
+    for half in range(2):
+        codes = q.codes.unflatten(-1, (2, -1))[..., half, :]
+        alone = vq.FrozenCodes.from_codes(vq.Site(one), (*lead, 8, 32), {
+            "codes": codes, "codebook": q.codebook[..., half, :, :],
+            "row_scales": q.row_scales[..., 8 * half:8 * half + 8]})
+        assert torch.equal(q()[..., 8 * half:8 * half + 8, :], alone())
+    assert (q() - _w(*shape)).abs().mean() < 0.5  # and the fit is a fit
+    with pytest.raises(ValueError, match="rows_per_table"):
+        vq.Codebook(dim=2, rows_per_table=3)
+    with pytest.raises(ValueError, match="whole number"):
+        vq.FrozenCodes.fit(_w(12, 32), vq.Site(grid))
+
+
 def test_from_codes_refuses_a_missing_extra_or_misshapen_tensor():
     q = vq.FrozenCodes.fit(_w(4, 32), vq.Site(VEC))
     state = q.state_dict()
@@ -131,8 +154,10 @@ def test_a_fixed_rotation_holds_its_angles_as_a_buffer():
 # --- gradients reach exactly the trained parts ------------------------------------------------------------------
 
 @pytest.mark.parametrize("site", [vq.Site(AFF), vq.Site(VEC), vq.Site(VEC, ROT), vq.Site(AFF, ROT),
-                                  vq.Site(VEC, vq.Rotation(32, per_expert=True))],
-                         ids=["affine", "codebook", "codebook-rot", "affine-rot", "codebook-rot-per-expert"])
+                                  vq.Site(VEC, vq.Rotation(32, per_expert=True)),
+                                  vq.Site(vq.Codebook(dim=2, bits=6, rows_per_table=2), ROT)],
+                         ids=["affine", "codebook", "codebook-rot", "affine-rot", "codebook-rot-per-expert",
+                              "codebook-tables-rot"])
 def test_the_decode_gradient_matches_finite_differences(site):
     shape = (2, 4, 32) if site.rotation and site.rotation.per_expert else (4, 32)
     q = vq.FrozenCodes.fit(_w(*shape), site, signs=w2.seeded_signs(32, 5)).double()

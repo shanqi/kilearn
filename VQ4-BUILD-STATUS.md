@@ -18,12 +18,12 @@ exporter, data and Jobs belong to a downstream project. This branch is the gener
 |---|---|---|
 | K1 | A per-site format map: `vq.SiteMap` (regex → `vq.Site`). It refuses an unmatched pattern or a double claim. `vq.check` refuses a model held otherwise. `onboard.FROZEN_CODES` + `onboard.frozen_code_sites` declare which parameters of an architecture may be held, and refuse the router. | `kilearn/w2/vq.py`, `kilearn/onboard.py` |
 | K2 | An affine grid `vq.Affine(bits, group)`: decodes to s·q + m. Codes are held; scales and minimums train. Includes a generic min/max fit. | `kilearn/w2/vq.py` |
-| K3 | A codebook grid `vq.Codebook(dim, bits, axis)`: one table of 2^bits vectors per matrix (per expert), vectors cut along the output axis (axis 0) or the input axis, and a scale per output row. Includes a generic k-means fit. | `kilearn/w2/vq.py` |
+| K3 | A codebook grid `vq.Codebook(dim, bits, axis, rows_per_table)`: one table of 2^bits vectors per matrix (per expert), vectors cut along the output axis (axis 0) or the input axis, and a scale per output row. With `rows_per_table`, each block of that many output rows has its own table (a fused gate and up projection quantized as two). Includes a generic k-means fit. | `kilearn/w2/vq.py` |
 | K4 | Frozen-code gradients. The decode is plain autograd, checked against finite differences for every grid and rotation case. Codes and signs are buffers and get no gradient. | `kilearn/w2/vq.py` |
 | K5 | Stacked experts `[E, out, in]`, held as `FrozenCodes` beside the owner (`<attr>_q`). A pre-forward hook puts the decoded weight where the layer reads it, so the transformers class runs unchanged. Between forwards the attribute is a meta placeholder, so no second dense copy is kept. Tested end to end on the shrunk Qwen 4 fixture: forward, backward and an AdamW step on all five kinds. The router stays bit-identical, and the plain export (`vq.to_plain`) is the same function. | `kilearn/w2/vq.py`, `kilearn/onboard.py` |
 | K6 | The trainable rotation `vq.Rotation(block, trainable, per_expert)`. Signs are fixed and supplied as data; butterfly angles train (`w2.butterfly`, the same family as the two-bit trained rotation). With all angles at zero, the read is exactly the two-bit signed Hadamard transform (tested against `w2.signed_fwht`). There is one angle set per parameter, or per expert with `per_expert`. The optimizer kinds are `vq.KINDS` (`vq.param_groups`, and `distill.stage_optimizer(lr_vq=...)` → groups `vq_<kind>`). The checkpoint keys are `<param>_q.{codes, codebook, row_scales, affine_scales, affine_mins, signs, angles}`, and they strict-load into a model installed alike. | `kilearn/w2/vq.py`, `kilearn/w2/distill.py` |
 
-Tests: `kilearn/tests/test_w2_vq.py`, 30 tests, ~1 s on CPU. Run them with:
+Tests: `kilearn/tests/test_w2_vq.py`, 33 tests, ~1 s on CPU. Run them with:
 
 ```
 PYTHONPATH=$PWD/kilearn python -m pytest -q kilearn/tests/test_w2_vq.py

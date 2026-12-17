@@ -32,7 +32,7 @@ from __future__ import annotations
 
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Mapping
 
 import torch
@@ -65,19 +65,37 @@ class Affine:
 @dataclass(frozen=True)
 class Codebook:
     """A table of 2^bits vectors of `dim`, one per matrix (per expert of a stacked parameter); vectors cut along
-    `axis` (0: output rows, 1: input columns); one scale per output row."""
+    `axis` (0: output rows, 1: input columns); one scale per output row.
+
+    With `rows_per_table` (axis 0 only) each block of that many output rows has a table of its own: a matrix has
+    out / rows_per_table tables. Two uses: a format whose tables cover a few rows each, and a stacked parameter
+    made of two projections that were quantized apart (a fused gate and up projection: rows_per_table = the
+    width of one). The codebook parameter is then [..., tables, entries, dim]."""
 
     dim: int = 2
     bits: int = 6
     axis: int = 0
+    rows_per_table: int | None = None
 
     def __post_init__(self):
         if self.dim < 1 or not 1 <= self.bits <= 16 or self.axis not in (0, 1):
             raise ValueError(f"a codebook grid has dim >= 1, 1-16 bits and axis 0 or 1, got {self}")
+        if self.rows_per_table is not None and (self.axis != 0 or self.rows_per_table < self.dim
+                                                or self.rows_per_table % self.dim):
+            raise ValueError(f"rows_per_table is a multiple of dim on axis 0, got {self}")
 
     @property
     def name(self) -> str:
-        return f"vec{self.dim}-u{self.bits}-ax{self.axis}"
+        return f"vec{self.dim}-u{self.bits}-ax{self.axis}" + ("" if self.rows_per_table is None
+                                                               else f"-r{self.rows_per_table}")
+
+    def tables(self, out_features: int) -> int | None:
+        """How many tables a matrix of `out_features` rows has; None for the one-table layout."""
+        if self.rows_per_table is None:
+            return None
+        if out_features % self.rows_per_table:
+            raise ValueError(f"{out_features} rows are not a whole number of {self.rows_per_table}-row tables")
+        return out_features // self.rows_per_table
 
     @property
     def entries(self) -> int:
@@ -196,6 +214,13 @@ def fit_codebook(weight: torch.Tensor, grid: Codebook, *, rounds: int = 8, seed:
     """(codes, codebook, row_scales) by a per-row RMS scale and k-means on the normalized vectors, per matrix:
     the generic start. A downstream format's own quantizer supplies its codes through `FrozenCodes.from_codes`."""
     w = weight.detach().float()
+    tables = grid.tables(w.shape[-2])
+    if tables is not None:  # each table's rows are a matrix of their own: fit them so, then put them back
+        flat = replace(grid, rows_per_table=None)
+        codes, books, rows = fit_codebook(w.unflatten(-2, (tables, -1)).flatten(0, -3), flat, rounds=rounds, seed=seed)
+        lead = w.shape[:-2]
+        return (codes.unflatten(0, (*lead, tables)).flatten(-2), books.unflatten(0, (*lead, tables)),
+                rows.unflatten(0, (*lead, tables)).flatten(-2))
     stacked = w.dim() == 3
     w = w if stacked else w.unsqueeze(0)
     rows = w.pow(2).mean(-1).sqrt().clamp_min(torch.finfo(torch.float32).tiny)  # [E, out]
@@ -244,7 +269,9 @@ class FrozenCodes(nn.Module):
             n = out * inp // grid.dim
             _vectors(torch.empty(1, out, inp, device="meta"), grid)  # refuses a shape the vectors do not tile
             self.register_buffer("codes", torch.zeros(*lead, n, dtype=torch.uint8 if grid.bits <= 8 else torch.int16))
-            self.codebook = nn.Parameter(torch.zeros(*lead, grid.entries, grid.dim))
+            tables = grid.tables(out)
+            self.codebook = nn.Parameter(torch.zeros(*lead, *(() if tables is None else (tables,)), grid.entries,
+                                                     grid.dim))
             self.row_scales = nn.Parameter(torch.ones(*lead, out))
         rot = site.rotation
         if rot is not None:
@@ -290,10 +317,16 @@ class FrozenCodes(nn.Module):
             q = self.codes.to(self.affine_scales.dtype).unflatten(-1, (-1, grid.group))
             return (q * self.affine_scales.unsqueeze(-1) + self.affine_mins.unsqueeze(-1)).flatten(-2)
         idx = self.codes.long()
+        book = self.codebook
+        tables = grid.tables(out)
+        if tables is not None:  # vector p·inp + i belongs to rows dim·p …, so to table dim·p // rows_per_table
+            table = torch.arange(idx.shape[-1]) // inp * grid.dim // grid.rows_per_table
+            idx = idx + table * grid.entries
+            book = book.flatten(-3, -2)
         if idx.dim() == 1:
-            vectors = self.codebook[idx]
+            vectors = book[idx]
         else:
-            vectors = torch.gather(self.codebook, 1, idx.unsqueeze(-1).expand(*idx.shape, grid.dim))
+            vectors = torch.gather(book, 1, idx.unsqueeze(-1).expand(*idx.shape, grid.dim))
         return _matrix(vectors, grid, out, inp) * self.row_scales.unsqueeze(-1)
 
     def forward(self) -> torch.Tensor:
