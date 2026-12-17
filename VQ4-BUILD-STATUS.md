@@ -37,18 +37,66 @@ The existing w2, onboard and Qwen 4 suites still pass on this branch (766 passed
   expert is 256× the angles and needs the kernel to read a rotation per expert. Both are built and tested.
 - **Bias-free affine:** the affine grid always trains a minimum. A format without one would need a flag.
 
+## For a session continuing this branch
+
+**Rules:**
+- Work on branch `vq-aware-qwen4` only. Never push to `main`, never merge, and open no pull request unless asked.
+- Code and CPU tests only; no GPU.
+- No product or company names, data paths or machine names in this repository. Write "a downstream project".
+- Extend the existing modules (`w2`, `onboard`, `checkpoint`, `mesh`); never copy one to edit it.
+- Commit each piece with its tests passing:
+
+  ```
+  PYTHONPATH=$PWD/kilearn python -m pytest -q kilearn/tests/test_w2_vq.py
+  ```
+
+  Before pushing, also run `kilearn/tests/test_w2_*.py`, `test_onboard*.py`, `test_qwen4.py` and `test_checkpoint*.py`.
+- When a piece needs a decision that is not written here, stop. Write the question under "Open choices" below with
+  the options, commit, and push.
+- Update this file at the end of every piece: what is done, the head commit, and what is next.
+
+**Already written (K1-K6):** the table above. The interfaces are in `kilearn/w2/vq.py`:
+
+| Interface | What it is |
+|---|---|
+| `Affine`, `Codebook`, `Rotation`, `Site`, `SiteMap` | the formats and the site map |
+| `FrozenCodes` (`.fit`, `.from_codes`, `.stored()`, `forward()`) | one held parameter |
+| `install`, `frozen`, `check`, `to_plain` | holding a model's parameters, and undoing it |
+| `trained_names`, `param_groups`, `KINDS` | the trainable parts, by optimizer group |
+| `rotation_moved`, `grid_bits` | numbers a run logs |
+| `onboard.FROZEN_CODES`, `onboard.frozen_code_sites` | which parameters an architecture lets a grid hold |
+| `distill.stage_optimizer(lr_vq=...)` | the optimizer groups in a stage |
+
 ## Not done yet: the next steps, in order
 
-1. **Contract wiring.** Records and `checkpoint.load` know nothing of the frozen-code grids yet. A load must
-   `vq.install` the structure (with the site map from the record) before the strict load. That is the frozen-code
-   counterpart of the two-bit contract's rebuild. Today the test installs the structure itself and then strict-loads.
-2. **Memory at scale.** The decode of a stacked expert parameter is dense, fp32, for the whole layer in every
-   forward, plus the rotation einsum's temporaries. This is fine for the first pilot sizes, but it needs a
-   measurement on a real layer before a GPU run. A chunked decode (expert by expert) would be the fix if the peak is
-   too high. Activation recompute reruns the pre-forward hook, so it composes.
-3. **Sharding.** It is untested with `mesh.shard` (FSDP2). The first pilot runs replicated, so this is not needed
-   before the pilot.
-4. **Re-assignment (later, after a pilot).** The codes stay as the start put them. A latent straight-through
+1. **C1: save and load.** Records and `checkpoint.load` know nothing of the frozen-code grids yet. Today a test
+   installs the structure itself and then strict-loads.
+   - **Build:**
+     - `SiteMap.to_record()` / `SiteMap.from_record()`: JSON, round trip exact.
+     - `vq.install(..., fit=False)`: the structure only, with no k-means, for a load.
+     - `checkpoint.save(..., frozen_codes=<record>)` carries the record; `checkpoint.load` reads it and calls
+       `vq.install(fit=False)` before the strict load. This is the frozen-code counterpart of the two-bit
+       contract's rebuild in `load`.
+   - **Done when:**
+     - On the shrunk Qwen 4 fixture, save → load gives the same logits to the bit.
+     - A load whose stored record differs from the code's site classes is refused.
+     - A checkpoint without the record still loads as before.
+   - **Stop if** the manifest schema needs a new field and its tests refuse one. That is a decision: a field
+     in the manifest, or a file beside it.
+2. **C2: memory measurement.** The decode of a stacked expert parameter is dense and fp32, for the whole layer, in
+   every forward, plus the rotation einsum's temporaries.
+   - **Build:** a CPU test or tool that reports the peak bytes of one forward + backward of one MoE layer. Use the
+     release config's real expert sizes (`kilearn/kilearn/fixtures/qwen4-35b-a3b/release_config.json`: num_experts,
+     moe_intermediate_size, hidden_size) and a short sequence. Report the numbers in this file.
+   - **Done when:** the numbers are here, next to the layer's dense bf16 size.
+   - **Stop and write the options** if the peak is above ~3× the layer's dense bf16 size. Options: a bf16 decode,
+     a decode expert by expert inside the experts' forward, or recompute. Do not pick one alone.
+3. **C3: sharding.** Untested with `mesh.shard` (FSDP2). The first pilot runs replicated, so this comes after C1 and
+   C2.
+   - **Build:** held parameters sharded with their block; codes and signs are buffers and are replicated.
+   - **Done when:** one rank equals two on CPU with gloo, in the style of `kilearn/tests/test_mesh.py`: the same loss
+     and the same step on a tiny model with held parameters.
+4. **Re-assignment (later, after a pilot: do not start it on this branch without a decision).** The codes stay as the start put them. A latent straight-through
    stage, or periodic nearest-entry re-assignment (`vq.nearest` exists), is the step after the frozen-code pilot.
 5. **Downstream (not in this repo):** the downstream format's codec and test vectors, a start builder that
    supplies codes through `vq.install(codes=...)` (`FrozenCodes.from_codes`), the exporter to the downstream
