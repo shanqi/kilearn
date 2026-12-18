@@ -26,7 +26,7 @@ exporter, data and Jobs belong to a downstream project. This branch is the gener
 | C2 | Memory measurement. `python -m kilearn.cli.vq_memory` builds one mixture-of-experts layer at a release's real sizes, holds its stacked experts on a site map (nothing is fitted), runs one forward and one backward on a short row on the CPU, and reports the allocator's peak bytes beside the layer's dense bf16 size. `--experts N` measures a layer of fewer experts of the release's size. The numbers are below; **they are above the stop line, so C2 ends in a question** ("Open choices"). Head: 6eddb1b. | `kilearn/cli/vq_memory.py` |
 | C3 | Sharding. A model with held parameters is sharded by `mesh.shard` as any model is: the trained parts of a held parameter (tables, scales, minimums, angles) are sharded with the block that owns it, and its codes and signs, which are buffers, are whole on every rank. Two ranks on gloo take the step one process takes. `vq.rotation_moved(model, mesh)` reduces over the ranks; `vq.to_plain` refuses a sharded model. Head: 61c0b8c. | `kilearn/w2/vq.py`, `kilearn/mesh.py` (comments only) |
 | K7 | Storage precision. A site can name the precision its format keeps the grid's trained parts in: `vq.Site(grid, rotation, storage=vq.Storage("float16", flush_below=2**-14, scale_floor=2**-14))`. With one, every forward decodes from the kept values (rounded to the dtype, small values flushed to zero, scales floored), and the gradient passes the rounding straight through to the fp32 parameters. `FrozenCodes.kept()` is what an exporter writes; its decode is the trained decode to the bit. The record carries the storage. Head: 5c60c37. | `kilearn/w2/vq.py` |
-| K8 | Periodic re-assignment. `vq.reassign(q, grad, alpha=, cap=)` gives a codebook parameter new codes from the gradient of its dense weight; `vq.Reassignment` runs it in rounds over groups of held parameters between optimizer steps, with a gate on a held-out measure and, on a mesh, a reduction of the gradient over the ranks and a checksum of the codes after each round. One choice is open: the unit the gradient is given in ("Open choices"). Head: df295ca. | `kilearn/w2/vq.py`, `kilearn/mesh.py` (`total_`) |
+| K8 | Periodic re-assignment. `vq.reassign(q, grad, alpha=, cap=)` gives a codebook parameter new codes from the gradient of its dense weight; `vq.Reassignment` runs it in rounds over groups of held parameters between optimizer steps, with a gate on a held-out measure and, on a mesh, a reduction of the gradient over the ranks and a checksum of the codes after each round. The gradient is given over its root mean square across the parameter (decided; "Open choices"). Head: df295ca. | `kilearn/w2/vq.py`, `kilearn/mesh.py` (`total_`) |
 
 Tests: `kilearn/tests/test_w2_vq.py`, 111 tests, ~40 s on CPU (two of them start ranks as processes). Run them with:
 
@@ -35,8 +35,9 @@ PYTHONPATH=$PWD/kilearn python -m pytest -q kilearn/tests/test_w2_vq.py
 ```
 
 The existing w2, onboard, Qwen 4 and checkpoint suites still pass on this branch (789 passed, 5 skipped, CPU, 8 min 37 s, at ec48b32;
-807 passed, 12 skipped at cbfc9a6, 813 passed, 12 skipped at 61c0b8c, 838 passed, 12 skipped at 5c60c37 and 864
-passed, 12 skipped at df295ca, all four on a Linux machine with neither CUDA nor MPS, where the device tests skip).
+807 passed, 12 skipped at cbfc9a6, 813 passed, 12 skipped at 61c0b8c, 838 passed, 12 skipped at 5c60c37, 864 passed,
+12 skipped at df295ca and 865 passed, 12 skipped at 897530f, all on a Linux machine with neither CUDA nor MPS,
+where the device tests skip).
 
 **C1, as built:**
 - The record is a file of the artifact, declared and hashed in the manifest's `files` like the resume state. The
@@ -137,7 +138,7 @@ is not built):
     space, each weight with its own scale and its own η.
   - With K7's storage, d and the entries are the kept values, as in a forward.
   - A negative row scale: η uses its magnitude.
-- **`vq.Reassignment(model, groups, *, alpha, cap, gradient, measure=None, noise=0.0, mesh=None, turn=0)`**, what a
+- **`vq.Reassignment(model, groups, *, alpha, cap, gradient="rms", measure=None, noise=0.0, mesh=None, turn=0)`**, what a
   training loop calls between steps. `groups` are lists of held parameters' names; the downstream run builds them
   (layers in a few groups, expert codes only).
   - `open()`: the group in turn starts summing its dense gradients. No other group collects anything.
@@ -254,7 +255,7 @@ Two facts hold under every option:
 **The question:** which of 1, 2, 3, or which combination, should be built, and is the rewrite of the decode in the
 first fact wanted with it? Options 1 and 3 can be combined; 3 needs no new code for a first pilot.
 
-### K8: the unit of the gradient (built both ways; the run has to pick one)
+### K8: the unit of the gradient (decided: `"rms"`, per parameter)
 
 The request's formula is t = d − η·g with η = alpha × gap × row scale, and a default alpha of 0.5. Taken as written,
 g is the raw gradient, and then alpha is not a share of a gap: it is in the loss's units. On the shrunk fixture the
@@ -262,22 +263,22 @@ dense gradients of the experts have a root mean square near 3e-5 against weights
 no vector a candidate; the first candidates appear near alpha = 5,000. The number also moves with how the loss is
 normalised and how a step is cut into backward passes, since the round takes the mean over the passes.
 
-`Reassignment` therefore takes a required `gradient=`:
+`Reassignment` therefore takes `gradient=`:
 
 1. **`"rms"`**: the mean gradient divided by its root mean square over the parameter (all experts of a stacked
    one together). A weight with the typical gradient then has its target moved by alpha gaps, whatever the loss's
    scale; alpha = 0.5 means what it reads as. A test shows the round is the same, to the code, when the loss is
    scaled by 64 or by 1/4096. An expert that saw few tokens has small gradients against the others' and so
-   switches little, which seems right. **This is what the tests of the round and of the ranks use, and what this
-   note recommends.**
+   switches little. This is what the tests of the round and of the ranks use.
 2. **`"raw"`**: the gradient as it is, the request's formula to the letter. alpha then has to be found in the
    rehearsal over orders of magnitude, and found again when the batch or the loss changes.
 
 Not built, and possible: the root mean square per expert in place of per parameter (every expert then switches
 about as much, the rarely routed ones on noisier gradients).
 
-**The question:** `"rms"` per parameter, `"raw"`, or per expert? `vq.reassign` itself takes the gradient it is
-given and is the same under all three.
+**Decided by the branch owner: `"rms"`, per parameter, for the pilot.** It is now what `Reassignment` does unless
+told otherwise (`gradient="rms"` is the default). `"raw"` stays, since it is the request's formula to the letter;
+per expert is not built. `vq.reassign` itself takes the gradient it is given and is the same under all three.
 
 ### For the downstream format (not decided here)
 
@@ -326,7 +327,7 @@ given and is the same under all three.
    **stopped on a question**: see "Open choices". Nothing in the decode was changed.
 3. **C3: sharding.** Done (61c0b8c); see the table and "C3, as built" above.
 4. **Re-assignment.** Periodic re-assignment is built as K8 (df295ca), on the branch owner's word; see "K8, as
-   built" and the open choice on the gradient's unit. The other half of the old item, a latent straight-through
+   built" and the choice of the gradient's unit, now decided. The other half of the old item, a latent straight-through
    stage, is not built and was not asked for.
 5. **Downstream (not in this repo):** the downstream format's codec and test vectors, a start builder that
    supplies codes through `vq.install(codes=...)` (`FrozenCodes.from_codes`), the exporter to the downstream
@@ -334,8 +335,17 @@ given and is the same under all three.
    often), the held-out batch and its measure, saving `Reassignment.turn` with the run's state, and the pilot's
    numbers (alpha, cap, the gate's noise).
 
-**What is next:** two answers. C2's question (which decode-memory option to build), and K8's (the unit of the
-gradient). Neither blocks the other. Nothing else on the list above is waiting to be built in this repository.
+**What is next:**
+- The answer to C2's question (which decode-memory option to build). K8's unit is decided.
+- **Asked for and not built:** an entry `"block_inject_weight.weight"` in
+  `onboard.FROZEN_CODES["Qwen4ExpForCausalLM"]`, with a reason such as "a hyper-connection block's inject
+  projection [4, hidden]", and a CPU test that a site map holding these parameters is accepted by
+  `onboard.frozen_code_sites`. The downstream site map holds every `(attn|mlp)_hyper_connection.block_inject_weight`
+  as a trained 8-bit affine site (group 32), like the mixers, and `frozen_code_sites` refuses that map until the
+  entry exists. The request came by relay, with the decision said to be made, while this session was being
+  packaged; it is left for the session that continues the branch. The two mixer entries beside it
+  (`input_mix_weight_down.weight`, `input_mix_weight_up.weight`) are the pattern.
+- Nothing else on the list above is waiting to be built in this repository.
 
 ## Before a merge
 
