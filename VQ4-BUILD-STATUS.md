@@ -27,8 +27,9 @@ exporter, data and Jobs belong to a downstream project. This branch is the gener
 | C3 | Sharding. A model with held parameters is sharded by `mesh.shard` as any model is: the trained parts of a held parameter (tables, scales, minimums, angles) are sharded with the block that owns it, and its codes and signs, which are buffers, are whole on every rank. Two ranks on gloo take the step one process takes. `vq.rotation_moved(model, mesh)` reduces over the ranks; `vq.to_plain` refuses a sharded model. Head: 61c0b8c. | `kilearn/w2/vq.py`, `kilearn/mesh.py` (comments only) |
 | K7 | Storage precision. A site can name the precision its format keeps the grid's trained parts in: `vq.Site(grid, rotation, storage=vq.Storage("float16", flush_below=2**-14, scale_floor=2**-14))`. With one, every forward decodes from the kept values (rounded to the dtype, small values flushed to zero, scales floored), and the gradient passes the rounding straight through to the fp32 parameters. `FrozenCodes.kept()` is what an exporter writes; its decode is the trained decode to the bit. The record carries the storage. Head: 5c60c37. | `kilearn/w2/vq.py` |
 | K8 | Periodic re-assignment. `vq.reassign(q, grad, alpha=, cap=)` gives a codebook parameter new codes from the gradient of its dense weight; `vq.Reassignment` runs it in rounds over groups of held parameters between optimizer steps, with a gate on a held-out measure and, on a mesh, a reduction of the gradient over the ranks and a checksum of the codes after each round. The gradient is given over its root mean square across the parameter (decided; "Open choices"). Head: df295ca. | `kilearn/w2/vq.py`, `kilearn/mesh.py` (`total_`) |
+| K9 | A bf16 decode (C2's answer, with `model.recompute_layers`). `vq.decode_in(model, torch.bfloat16)` makes held codebook parameters decode to the fp32 decode rounded to bf16, to the bit, through a function that keeps nothing of the decode for the backward and sums the gradients of the entries and row scales in fp32. A rotation is applied in bf16. Not part of the format, a record or a checkpoint; `to_plain` decodes in fp32. One layer at the release's sizes peaks at 2.25x its dense bf16 size (was 9.55x). | `kilearn/w2/vq.py`, `kilearn/cli/vq_memory.py` (`--dtype`, `--decode`) |
 
-Tests: `kilearn/tests/test_w2_vq.py`, 111 tests, ~40 s on CPU (two of them start ranks as processes). Run them with:
+Tests: `kilearn/tests/test_w2_vq.py`, 122 tests, ~20-40 s on CPU (two of them start ranks as processes). Run them with:
 
 ```
 PYTHONPATH=$PWD/kilearn python -m pytest -q kilearn/tests/test_w2_vq.py
@@ -183,6 +184,46 @@ is not built):
   in the last place from one process's, and a vector on a tie could then switch differently between a one-rank and
   a two-rank run. The ranks of one run always agree with each other, and the checksum checks it.
 
+**K9, as built** (the answer to C2's question: recompute plus a bf16 decode):
+- **`vq.decode_in(model, dtype, names=None)`**: torch.float32 (the default, as before, to the bit) or torch.bfloat16,
+  for every held codebook parameter or those named. An affine parameter, a name not held and another dtype are
+  refused. It is a training choice about memory, not a format: the record does not carry it, a load decodes in fp32
+  until it is called again, and `to_plain` decodes in fp32 whatever the training used.
+- **The decode** (`_NarrowDecode`, an autograd function): each matrix (an expert) is decoded in fp32 as before and
+  rounded once, so the weight is the fp32 decode rounded to bf16, to the bit. It saves only the codes (held anyway),
+  the entries and the row scales. The backward decodes each matrix again in fp32 and sums the gradients of the
+  entries (`index_add_`) and of the row scales in fp32, a matrix at a time: the numerical point C2 raised.
+- **A rotation** is applied in bf16 to the bf16 stored weight: the weight and the angles' gradients are the fp32
+  decode's to bf16's precision, not to the bit.
+- **The collected gradient** (`FrozenCodes.collect`, K8) is summed in fp32 whatever the decode's dtype.
+- **Memory**, `python -m kilearn.cli.vq_memory --dtype bfloat16 --decode bfloat16` (a bf16 layer, as a training
+  base is; C2's table was an fp32 layer):
+
+  | Experts | Layer dense in bf16 | Standing | Forward: peak | Forward: kept | Step's peak above standing | Peak in all | Peak / dense bf16 |
+  |---|---|---|---|---|---|---|---|
+  | 32, measured | 0.193 GiB | 0.053 GiB | 0.274 GiB | 0.254 GiB | 0.378 GiB | 0.432 GiB | 2.23 |
+  | 64, measured | 0.381 GiB | 0.101 GiB | 0.524 GiB | 0.504 GiB | 0.753 GiB | 0.854 GiB | 2.24 |
+  | 128, measured | 0.756 GiB | 0.195 GiB | 1.024 GiB | 1.004 GiB | 1.503 GiB | 1.699 GiB | 2.25 |
+  | **256, the release's count, computed** | **1.507 GiB** | 0.385 GiB | 2.024 GiB | 2.004 GiB | 3.003 GiB | **3.388 GiB** | **2.25** |
+
+  - The 256 row is the line through the measured rows: the step's peak grows by 12,583,044 bytes an expert, the
+    same to the byte from 32 to 64 and from 64 to 128.
+  - The decode alone keeps 0.5x a parameter's dense fp32 size (`gate_up_proj`: the bf16 weight) and 1.0x for the
+    rotated `down_proj` (the bf16 stored weight, which the rotation's einsum keeps, and the bf16 dense weight).
+  - At 8 experts, for the same layer: an fp32 layer with an fp32 decode 8.76x, a bf16 layer with an fp32 decode
+    8.35x, a bf16 layer with a bf16 decode 2.28x.
+  - The backward is now the step's peak (it decodes one matrix at a time in fp32 beside the bf16 weight's gradient).
+  - With `model.recompute_layers` a model holds one layer's peak at a time. K8's collected gradient is extra: fp32,
+    3.0 GiB a layer of the group in turn at 256 experts.
+- **Tests** (CPU): the bf16 weight is the fp32 decode rounded, to the bit, and the gradients of the entries and row
+  scales are the fp32 decode's up to the order of an fp32 sum, on six sites (2-D, stacked, a table per block of
+  rows, axis 1, with K7's storage, 16-bit codes); a rotated decode is the fp32 one to bf16's precision (trained,
+  per-expert and fixed rotations); the decode keeps only its bf16 weight for the backward (an fp32 decode keeps
+  at least 2.5x more); the shrunk Qwen 4 fixture trains on bf16-decoded experts, with recompute giving the kept
+  forward's gradients up to float32 rounding, a fp32 collected gradient, a load that decodes in fp32, and an export
+  equal to an fp32-decoding model's. A deliberate break (the entries' gradient summed in bf16) fails six of them.
+- The w2, mesh, checkpoint, Qwen 4 and onboard suites pass with K9: 920 passed, 6 skipped, on an Apple CPU (8 min).
+
 ## C2: what one mixture-of-experts layer costs in memory
 
 One `Qwen4ExpTextSparseMoeBlock` at the release config's sizes (hidden 2048, expert width 512, 8 experts a token),
@@ -223,7 +264,7 @@ python -m kilearn.cli.vq_memory --experts 128
 
 ## Open choices
 
-### C2: how to bring the decode's memory down (needs a decision; stopped here)
+### C2: how to bring the decode's memory down (decided: 1 and 3, built as K9)
 
 The stop line was a peak above about 3× the layer's dense bf16 size. The peak is 9.5×. Nothing was changed in the
 decode. The options from this file, with what the measurement says about each:
@@ -253,8 +294,9 @@ Two facts hold under every option:
 - The codes are a buffer, so with `mesh.shard` every rank holds all of them (0.39 GiB a layer at 256 experts,
   15.7 GiB for 40 layers), whatever the trained parts are sharded to.
 
-**The question:** which of 1, 2, 3, or which combination, should be built, and is the rewrite of the decode in the
-first fact wanted with it? Options 1 and 3 can be combined; 3 needs no new code for a first pilot.
+**Decided by the branch owner: options 1 and 3 together, a bf16 decode with recompute.** Built as K9, with the fp32
+gradient sums and the first fact's point (keep nothing but the weight) folded in for codebook parameters. Option 2
+is not built.
 
 ### K8: the unit of the gradient (decided: `"rms"`, per parameter)
 
@@ -315,6 +357,7 @@ per expert is not built. `vq.reassign` itself takes the gradient it is given and
 | `checkpoint.save(frozen_codes=...)`, `checkpoint.load`, `checkpoint.read_frozen_codes` | an artifact of a held model, and its record |
 | `trained_names`, `param_groups`, `KINDS` | the trainable parts, by optimizer group |
 | `reassign`, `Reassignment` (`.open()`, `.round()`, `.close()`, `.turn`), `FrozenCodes.collect()` / `.collected()` | moving held codes along the gradient, in gated rounds |
+| `decode_in` (`FrozenCodes.decode_dtype`, `forward(dtype)`, `stored(dtype)`) | the dtype a codebook parameter decodes in, for memory in training |
 | `rotation_moved` (on a mesh: `rotation_moved(model, mesh)`), `grid_bits` | numbers a run logs |
 | `python -m kilearn.cli.vq_memory` (`measure`, `traced`) | one mixture-of-experts layer's memory with its experts held |
 | `onboard.FROZEN_CODES`, `onboard.frozen_code_sites` | which parameters an architecture lets a grid hold |
@@ -324,8 +367,8 @@ per expert is not built. `vq.reassign` itself takes the gradient it is given and
 
 1. **C1: save and load.** Done (cbfc9a6); see the table and "C1, as built" above.
 2. **C2: memory measurement.** Measured (6eddb1b); the numbers are in "C2: what one mixture-of-experts layer costs
-   in memory" above. The peak is 9.5× the layer's dense bf16 size, above the stop line of about 3×, so the piece is
-   **stopped on a question**: see "Open choices". Nothing in the decode was changed.
+   in memory" above. The peak was 9.5× the layer's dense bf16 size; the answer (a bf16 decode with recompute) is
+   built as K9, and the peak is 2.25×.
 3. **C3: sharding.** Done (61c0b8c); see the table and "C3, as built" above.
 4. **Re-assignment.** Periodic re-assignment is built as K8 (df295ca), on the branch owner's word; see "K8, as
    built" and the choice of the gradient's unit, now decided. The other half of the old item, a latent straight-through
@@ -337,7 +380,7 @@ per expert is not built. `vq.reassign` itself takes the gradient it is given and
    numbers (alpha, cap, the gate's noise).
 
 **What is next:**
-- The answer to C2's question (which decode-memory option to build). K8's unit is decided.
+- C2's question is answered and built (K9). K8's unit is decided.
 - **Built after the hand-over:** `"block_inject_weight.weight"` in `onboard.FROZEN_CODES["Qwen4ExpForCausalLM"]`
   ("a hyper-connection block's inject projection [4, hidden]: one row a stream"). The downstream site map holds every
   `(attn|mlp)_hyper_connection.block_inject_weight` as a trained 8-bit affine site (group 32), like the mixers.
@@ -349,8 +392,8 @@ per expert is not built. `vq.reassign` itself takes the gradient it is given and
 
 - `docs/public-api.txt` was last written before this branch, so `tools/tests/test_public_api.py` fails its
   snapshot comparison (its other 20 tests pass). It failed the same way before C1. The branch's additions to the
-  public API, as `tools/public_api.py` prints them: the module `kilearn.w2.vq` (with K7's `Storage` and K8's
-  `reassign` and `Reassignment`), `mesh.total_`, `onboard.FROZEN_CODES` and `onboard.frozen_code_sites`,
+  public API, as `tools/public_api.py` prints them: the module `kilearn.w2.vq` (with K7's `Storage`, K8's
+  `reassign` and `Reassignment`, and K9's `decode_in`), `mesh.total_`, `onboard.FROZEN_CODES` and `onboard.frozen_code_sites`,
   `distill.stage_optimizer(lr_vq=...)`, `checkpoint.save(frozen_codes=...)`, and the module
   `kilearn.cli.vq_memory`. The snapshot was not regenerated here: docs/PUBLIC-API.md makes that a reviewed
   change, which belongs to the merge (`make api`).

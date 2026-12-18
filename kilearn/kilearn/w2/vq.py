@@ -38,6 +38,11 @@ The codes are held, not fixed for good: `reassign` moves a held parameter's code
 of the dense weight points, a capped share of them at a time, and `Reassignment` runs that in rounds over groups of
 held parameters between optimizer steps, with a gate that takes a round back when a held-out measure got worse.
 
+A codebook parameter decodes in fp32 unless told otherwise. `decode_in(model, torch.bfloat16)` makes its forward
+give the fp32 decode rounded to bfloat16, to the bit, through a function that keeps nothing of the decode for the
+backward (the codes it reads are held anyway) and sums the gradients of the entries and row scales in fp32. It is a
+choice about memory in training, not part of the format: a record does not carry it and an export decodes in fp32.
+
 Which format a site takes in a given model is the downstream project's; this module is the mechanism.
 """
 
@@ -55,7 +60,7 @@ from torch import nn
 from kilearn import w2
 
 __all__ = ["Affine", "Codebook", "FrozenCodes", "Reassignment", "Rotation", "Site", "SiteMap", "Storage", "check",
-           "frozen", "install", "param_groups", "reassign", "to_plain", "trained_names"]
+           "decode_in", "frozen", "install", "param_groups", "reassign", "to_plain", "trained_names"]
 
 KINDS = ("affine_scales", "affine_mins", "codebook", "row_scales", "rotation")  # optimizer groups, by what they hold
 RECORD_SCHEMA = "kiln.frozen_codes/2"  # a site map as JSON (SiteMap.to_record): what a checkpoint carries
@@ -378,10 +383,68 @@ def fit_codebook(weight: torch.Tensor, grid: Codebook, *, rounds: int = 8, seed:
 
 # --- the module that holds one parameter ------------------------------------------------------------------------
 
+def _codebook_matrix(book: torch.Tensor, codes: torch.Tensor, grid: Codebook, out: int, inp: int) -> torch.Tensor:
+    """One matrix's decode before its row scales, in the codebook's dtype: `book` is [entries, dim] or, with a table
+    per block of rows, [tables, entries, dim]; `codes` is [n]."""
+    idx = codes.long()
+    if book.dim() == 3:  # vector p·inp + i belongs to rows dim·p …, so to table dim·p // rows_per_table
+        idx = idx + torch.arange(idx.shape[-1], device=idx.device) // inp * grid.dim // grid.rows_per_table * grid.entries
+        book = book.flatten(0, 1)
+    return _matrix(book[idx], grid, out, inp)
+
+
+class _NarrowDecode(torch.autograd.Function):
+    """A codebook parameter's stored weight (entries times row scales), given in `dtype`: each matrix decoded in
+    fp32 and rounded once, so the result is the fp32 decode rounded to `dtype`, to the bit. Nothing the size of the
+    weight is kept for the backward. The backward decodes each matrix again in fp32 and sums the gradients of the
+    entries and of the row scales in fp32, a matrix at a time: an entry's gradient is a sum over every weight that
+    reads it, and a narrow float would lose most of it."""
+
+    @staticmethod
+    def forward(ctx, book, row_scales, codes, grid, shape, dtype):
+        out, inp = shape[-2:]
+        lead = len(shape) == 3
+        books, rows, codes_ = (book, row_scales, codes) if lead else (book[None], row_scales[None], codes[None])
+        result = torch.empty(codes_.shape[0], out, inp, dtype=dtype, device=book.device)
+        for e in range(codes_.shape[0]):
+            result[e] = (_codebook_matrix(books[e], codes_[e], grid, out, inp) * rows[e].unsqueeze(-1)).to(dtype)
+        ctx.save_for_backward(book, row_scales, codes)
+        ctx.grid, ctx.shape = grid, shape
+        return result if lead else result[0]
+
+    @staticmethod
+    def backward(ctx, grad):
+        book, row_scales, codes = ctx.saved_tensors
+        grid, shape = ctx.grid, ctx.shape
+        out, inp = shape[-2:]
+        lead = len(shape) == 3
+        books, rows, codes_, grads = ((book, row_scales, codes, grad) if lead
+                                      else (book[None], row_scales[None], codes[None], grad[None]))
+        want_book, want_rows = ctx.needs_input_grad[:2]
+        d_book = torch.zeros(books.shape, dtype=torch.float32, device=book.device) if want_book else None
+        d_rows = torch.zeros(rows.shape, dtype=torch.float32, device=book.device) if want_rows else None
+        for e in range(codes_.shape[0]):
+            g = grads[e].float()
+            if want_rows:
+                d_rows[e] = (g * _codebook_matrix(books[e].float(), codes_[e], grid, out, inp)).sum(-1)
+            if want_book:
+                idx = codes_[e].long()
+                flat = d_book[e].view(-1, grid.dim)
+                if books.dim() == 4:  # a table per block of rows: the same offsets the decode takes
+                    idx = idx + torch.arange(idx.shape[-1], device=idx.device) // inp * grid.dim \
+                        // grid.rows_per_table * grid.entries
+                flat.index_add_(0, idx, _vectors(g * rows[e].float().unsqueeze(-1), grid))
+        if not lead:
+            d_book = None if d_book is None else d_book[0]
+            d_rows = None if d_rows is None else d_rows[0]
+        return (None if d_book is None else d_book.to(book.dtype), None if d_rows is None else d_rows.to(row_scales.dtype),
+                None, None, None, None)
+
+
 class FrozenCodes(nn.Module):
     """One parameter on a frozen-code grid: the codes (a buffer), the trained parts (parameters, fp32), and the
     rotation's signs (a buffer) and angles (a parameter when it trains). `forward()` returns the dense weight in the
-    layer's basis, [out, in] or [E, out, in], in fp32.
+    layer's basis, [out, in] or [E, out, in], in fp32, or for a codebook grid in `decode_dtype` (`decode_in`).
 
     When the site names a `Storage`, the decode reads each trained part as the format keeps it (`kept()`), and the
     part's gradient is the kept value's, passed straight through the rounding. The parameters stay fp32 and are
@@ -426,6 +489,7 @@ class FrozenCodes(nn.Module):
         # The dense weight's gradient, summed over the backward passes since `collect()`: what `reassign` reads.
         # Plain attributes, not buffers: they are no part of the model's state.
         self._collecting, self._gradient, self._backwards = False, None, 0
+        self.decode_dtype = torch.float32  # what forward() gives; a codebook grid may give bfloat16 (`decode_in`)
 
     def collect(self, on: bool = True) -> None:
         """Start summing the gradient of the dense weight over every backward pass from here on (from zero), or
@@ -438,20 +502,20 @@ class FrozenCodes(nn.Module):
         return self._gradient, self._backwards
 
     def _collect(self, gradient: torch.Tensor) -> None:
-        if self._gradient is None:
-            self._gradient = gradient.detach().clone()
+        if self._gradient is None:  # summed in fp32 whatever the decode's dtype
+            self._gradient = gradient.detach().float().clone()
         else:
-            self._gradient += gradient
+            self._gradient += gradient.float()
         self._backwards += 1
 
     # The rotation: x is read as (x · signs) @ B per block, so the dense weight is W' @ Bᵀ · signs, block by block.
     def _rotate_back(self, stored: torch.Tensor) -> torch.Tensor:
         block, angles = self.block, self.angles
         if angles.dim() == 2:
-            b = w2.butterfly(angles, block)  # [block, block]
+            b = w2.butterfly(angles, block).to(stored.dtype)  # [block, block]
             dense = torch.einsum("...okj,ij->...oki", stored.unflatten(-1, (-1, block)), b)
         else:  # one rotation per expert
-            b = torch.stack([w2.butterfly(a, block) for a in angles])  # [E, block, block]
+            b = torch.stack([w2.butterfly(a, block) for a in angles]).to(stored.dtype)  # [E, block, block]
             dense = torch.einsum("eokj,eij->eoki", stored.unflatten(-1, (-1, block)), b)
         return dense.flatten(-2) * self.signs.to(dense.dtype)
 
@@ -483,9 +547,15 @@ class FrozenCodes(nn.Module):
         return {name: p.detach() if storage is None else storage.kept(p.detach(), scale=name in _SCALES)
                 for name, p in self.named_parameters(recurse=False) if name != "angles"}
 
-    def stored(self) -> torch.Tensor:
-        """The weight as the format stores it: in the rotated basis where there is a rotation."""
+    def stored(self, dtype: torch.dtype = torch.float32) -> torch.Tensor:
+        """The weight as the format stores it: in the rotated basis where there is a rotation. In fp32, or for a
+        codebook grid in `dtype`: the fp32 weight rounded to it, decoded by `_NarrowDecode`."""
         grid, (out, inp) = self.site.grid, self.shape[-2:]
+        if dtype != torch.float32:
+            if isinstance(grid, Affine):
+                raise ValueError(f"a narrow decode is built for a codebook grid; this parameter is on {self.site.name}")
+            return _NarrowDecode.apply(self._part("codebook"), self._part("row_scales"), self.codes, grid, self.shape,
+                                       dtype)
         if isinstance(grid, Affine):
             scales, mins = self._part("affine_scales"), self._part("affine_mins")
             q = self.codes.to(scales.dtype).unflatten(-1, (-1, grid.group))
@@ -503,8 +573,10 @@ class FrozenCodes(nn.Module):
             vectors = torch.gather(book, 1, idx.unsqueeze(-1).expand(*idx.shape, grid.dim))
         return _matrix(vectors, grid, out, inp) * self._part("row_scales").unsqueeze(-1)
 
-    def forward(self) -> torch.Tensor:
-        stored = self.stored()
+    def forward(self, dtype: torch.dtype | None = None) -> torch.Tensor:
+        """The dense weight in `dtype` (default `decode_dtype`). With a rotation and a narrow dtype, the rotation is
+        applied in that dtype as well."""
+        stored = self.stored(self.decode_dtype if dtype is None else dtype)
         dense = stored if self.site.rotation is None else self._rotate_back(stored)
         if self._collecting and dense.requires_grad:
             dense.register_hook(self._collect)
@@ -623,6 +695,29 @@ def install(model: nn.Module, sites: SiteMap, *, signs: Mapping[str, torch.Tenso
     return tuple(chosen)
 
 
+_NARROW = (torch.float32, torch.bfloat16)  # what a codebook parameter decodes in
+
+
+def decode_in(model: nn.Module, dtype: torch.dtype, names: Sequence[str] | None = None) -> tuple[str, ...]:
+    """Every held parameter on a codebook grid (or those of `names`) decodes in `dtype` from here on: torch.float32
+    (the default) or torch.bfloat16. In bfloat16 a forward gives the fp32 decode rounded to bfloat16, keeps nothing
+    of it for the backward, and applies a rotation in bfloat16; the gradients of the entries and row scales are
+    summed in fp32. An affine parameter in `names` is refused. Not part of the format or of a checkpoint: a load
+    decodes in fp32 until this is called again. Returns the names it set."""
+    if dtype not in _NARROW:
+        raise ValueError(f"a codebook parameter decodes in one of {list(_NARROW)}, got {dtype}")
+    held = frozen(model)
+    chosen = sorted(n for n, q in held.items() if isinstance(q.site.grid, Codebook)) if names is None else list(names)
+    unknown = sorted(set(chosen) - set(held))
+    affine = sorted(n for n in chosen if n in held and not isinstance(held[n].site.grid, Codebook))
+    if unknown or affine:
+        raise ValueError(f"decode_in sets held parameters on a codebook grid; not held: {unknown[:3]}, "
+                         f"not on a codebook grid: {affine[:3]}")
+    for n in chosen:
+        held[n].decode_dtype = dtype
+    return tuple(chosen)
+
+
 def frozen(model: nn.Module) -> dict[str, FrozenCodes]:
     """Held parameters by the name the parameter had."""
     out = {}
@@ -692,8 +787,8 @@ def to_plain(model: nn.Module) -> tuple[str, ...]:
     for path, owner in list(model.named_modules()):
         held = _held(owner)
         for attr, q in held.items():
-            with torch.no_grad():
-                dense = q().to(owner._frozen_codes_dtype[attr])
+            with torch.no_grad():  # in fp32 whatever the training decoded in (`decode_in`), then the layer's dtype
+                dense = q(torch.float32).to(owner._frozen_codes_dtype[attr])
             delattr(owner, attr + SUFFIX)
             if attr in owner.__dict__:
                 del owner.__dict__[attr]

@@ -3,6 +3,7 @@
     python -m kilearn.cli.vq_memory                               # the release's sizes, one row of 32 tokens
     python -m kilearn.cli.vq_memory --experts 64                  # fewer experts, each of the release's size
     python -m kilearn.cli.vq_memory --record sites.json --json    # another site map; the report as JSON
+    python -m kilearn.cli.vq_memory --dtype bfloat16 --decode bfloat16   # a bf16 layer, its experts decoded in bf16
 
 A held parameter is decoded to a dense fp32 weight in every forward (kilearn/w2/vq.py): for a layer's stacked
 experts that is every expert, whichever the router chose, and the backward keeps what the decode's gradient needs.
@@ -156,14 +157,20 @@ def _bytes(tensors) -> int:
     return sum(t.numel() * t.element_size() for t in tensors)
 
 
+_DTYPES = {"float32": torch.float32, "bfloat16": torch.bfloat16}
+
+
 def measure(release: str, *, sites: vq.SiteMap | None = None, experts: int | None = None, tokens: int = 32,
-            seed: int = 0, shrunk: bool = False) -> dict[str, Any]:
+            seed: int = 0, shrunk: bool = False, dtype: str = "float32", decode: str = "float32") -> dict[str, Any]:
     """One forward and one backward of one mixture-of-experts layer of `release` with its experts held on `sites`
     (DEFAULT_SITES when None; of a site map written for a whole model, the patterns that select in the layer):
-    the report this command prints, as a dict. `experts` and `shrunk` are `moe_layer`'s."""
+    the report this command prints, as a dict. `experts` and `shrunk` are `moe_layer`'s. `dtype` is the layer's
+    own (its plain parameters, the row, and what a held weight is handed to it in); `decode` is the dtype its
+    codebook parameters decode in (`vq.decode_in`)."""
     from torch.profiler import record_function
 
     layer, name, config = moe_layer(release, experts=experts, shrunk=shrunk)
+    layer.to(_DTYPES[dtype])
     dense = {n: p.numel() for n, p in layer.named_parameters()}
     holder = _named(layer, name)
     names = [n for n, p in holder.named_parameters() if p.dim() in (2, 3)]
@@ -172,6 +179,7 @@ def measure(release: str, *, sites: vq.SiteMap | None = None, experts: int | Non
     if not here.sites:
         raise ValueError(f"no pattern of the site map selects a parameter of {name}: {sorted(wanted.sites)}")
     held = vq.install(holder, here, fit=False)
+    vq.decode_in(holder, _DTYPES[decode])
     _fill(holder, layer, seed)
     holder.requires_grad_(False)
     trained = [n for kind in vq.trained_names(holder).values() for n in kind]
@@ -193,7 +201,7 @@ def measure(release: str, *, sites: vq.SiteMap | None = None, experts: int | Non
         kept.clear()
 
     g = torch.Generator().manual_seed(seed + 1)
-    row = torch.randn(1, tokens, config.hidden_size, generator=g).requires_grad_(True)
+    row = torch.randn(1, tokens, config.hidden_size, generator=g).to(_DTYPES[dtype]).requires_grad_(True)
 
     def step():
         with record_function("forward"):
@@ -213,7 +221,7 @@ def measure(release: str, *, sites: vq.SiteMap | None = None, experts: int | Non
     step_peak = spans["all"]["peak_bytes"]
     return {
         "release": release, "layer": name, "class": type(layer).__name__,
-        "experts_implementation": config._experts_implementation,
+        "experts_implementation": config._experts_implementation, "layer_dtype": dtype, "decode_dtype": decode,
         "sizes": {"num_experts": config.num_experts, "release_num_experts": json.loads(
                       (onboard_cli.FIXTURES / release / "release_config.json").read_text(encoding="utf-8"))[
                       onboard.RELEASES[_wrapper(release)].text_config]["num_experts"],
@@ -249,7 +257,8 @@ def _gb(n: int) -> str:
 def _report(r: Mapping[str, Any]) -> str:
     s = r["sizes"]
     lines = [
-        f"{r['release']}: one {r['class']} ({r['layer']}), experts by {r['experts_implementation']}",
+        f"{r['release']}: one {r['class']} ({r['layer']}), experts by {r['experts_implementation']}, the layer in "
+        f"{r['layer_dtype']}, its experts decoded in {r['decode_dtype']}",
         f"  {s['num_experts']} experts (the release has {s['release_num_experts']}), hidden {s['hidden_size']}, "
         f"expert width {s['moe_intermediate_size']}, {s['experts_per_token']} experts a token, {s['tokens']} tokens",
         f"  held at {r['bits_per_weight']:.3f} bits a weight: " + ", ".join(f"{p} -> {n}" for p, n in r["sites"].items()),
@@ -280,6 +289,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--tokens", type=int, default=32, help="the length of the one row the step runs on")
     ap.add_argument("--record", type=Path, default=None,
                     help="a site map as vq.SiteMap.to_record() wrote it (JSON), in place of the default expert sites")
+    ap.add_argument("--dtype", default="float32", choices=sorted(_DTYPES),
+                    help="the layer's own dtype: its plain parameters, the row, and what a held weight is handed in")
+    ap.add_argument("--decode", default="float32", choices=sorted(_DTYPES),
+                    help="the dtype the held codebook parameters decode in (vq.decode_in)")
     ap.add_argument("--threads", type=int, default=None, help="torch's thread count; the bytes do not depend on it")
     ap.add_argument("--json", action="store_true", help="print the report as JSON")
     args = ap.parse_args(argv)
@@ -288,7 +301,8 @@ def main(argv: list[str] | None = None) -> int:
     sites = None
     if args.record is not None:
         sites = vq.SiteMap.from_record(json.loads(args.record.read_text(encoding="utf-8")))
-    report = measure(args.release, sites=sites, experts=args.experts, tokens=args.tokens)
+    report = measure(args.release, sites=sites, experts=args.experts, tokens=args.tokens, dtype=args.dtype,
+                     decode=args.decode)
     print(json.dumps(report, indent=1) if args.json else _report(report))
     return 0
 

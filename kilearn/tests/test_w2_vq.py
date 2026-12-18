@@ -1648,3 +1648,143 @@ def test_a_layer_that_recomputes_collects_the_dense_gradient_a_kept_forward_coll
     for name, (gradient, passes) in seen["kept"].items():
         again, counted = seen["recomputed"][name]
         assert passes == counted == 1 and gradient.abs().sum() > 0 and _same_but_rounding(again, gradient), name
+
+
+# --- a narrow decode: memory in training --------------------------------------------------------------------------
+
+NARROW_SITES = [(vq.Site(VEC), (8, 64)), (vq.Site(VEC), (3, 8, 64)),
+                (vq.Site(vq.Codebook(dim=2, bits=4, rows_per_table=4)), (3, 8, 64)),
+                (vq.Site(vq.Codebook(dim=4, bits=5, axis=1)), (3, 8, 64)),
+                (vq.Site(VEC, storage=F16), (3, 8, 64)),
+                (vq.Site(vq.Codebook(dim=2, bits=9)), (64, 64))]
+NARROW_IDS = ["codebook", "stacked", "stacked-tables", "stacked-axis1", "stacked-f16", "int16-codes"]
+
+
+@pytest.mark.parametrize("site,shape", NARROW_SITES, ids=NARROW_IDS)
+def test_a_bf16_decode_is_the_fp32_decode_rounded_and_its_gradients_are_summed_in_fp32(site, shape):
+    """The weight is the fp32 decode rounded to bfloat16, to the bit. The gradients of the entries and row scales,
+    for the same upstream gradient, are the fp32 decode's up to the order of an fp32 sum, and are fp32."""
+    q = _scattered(site, shape)
+    with torch.no_grad():
+        wide, narrow = q.stored(), q.stored(torch.bfloat16)
+    assert narrow.dtype == torch.bfloat16 and torch.equal(narrow, wide.to(torch.bfloat16))
+    upstream = _w(*shape, seed=9).to(torch.bfloat16).float()  # a value bfloat16 holds: both decodes get it exactly
+
+    def grads(dtype):
+        q.zero_grad(set_to_none=True)
+        (q.stored(dtype).float() * upstream).sum().backward()
+        return {n: p.grad.clone() for n, p in q.named_parameters()}
+
+    wanted, got = grads(torch.float32), grads(torch.bfloat16)
+    assert wanted.keys() == got.keys() == {"codebook", "row_scales"}
+    for n in wanted:
+        assert got[n].dtype == torch.float32 and float(wanted[n].abs().max()) > 0, n
+        torch.testing.assert_close(got[n], wanted[n], rtol=1e-5, atol=1e-6 * float(wanted[n].abs().max()))
+
+
+@pytest.mark.parametrize("site,shape", [(vq.Site(VEC, ROT), (8, 64)),
+                                        (vq.Site(VEC, vq.Rotation(32, per_expert=True)), (3, 8, 64)),
+                                        (vq.Site(VEC, vq.Rotation(32, trainable=False), F16), (3, 8, 64))],
+                         ids=["rotated", "per-expert", "fixed-rotation-f16"])
+def test_a_rotated_bf16_decode_is_the_fp32_decode_to_bf16_precision(site, shape):
+    """With a rotation the stored weight is rounded once and the rotation applied in bfloat16: the weight and the
+    gradients are the fp32 decode's to bfloat16's precision, not to the bit."""
+    q = _scattered(site, shape)
+    with torch.no_grad():
+        wide, narrow = q(), q(torch.bfloat16)
+    assert narrow.dtype == torch.bfloat16
+    assert float((narrow.float() - wide).abs().max()) <= 2 ** -6 * float(wide.abs().max())
+    upstream = _w(*shape, seed=9).to(torch.bfloat16).float()
+
+    def grads(dtype):
+        q.zero_grad(set_to_none=True)
+        (q(dtype).float() * upstream).sum().backward()
+        return {n: p.grad.clone() for n, p in q.named_parameters()}
+
+    wanted, got = grads(torch.float32), grads(torch.bfloat16)
+    assert wanted.keys() == got.keys()
+    for n in wanted:
+        assert got[n].dtype == torch.float32, n
+        torch.testing.assert_close(got[n], wanted[n], rtol=0, atol=2 ** -5 * float(wanted[n].abs().max()))
+
+
+def test_a_bf16_decode_keeps_nothing_for_the_backward_but_the_weight_it_gives():
+    from torch.profiler import record_function
+
+    from kilearn.cli import vq_memory
+
+    shape = (16, 256, 512)
+    weights = 16 * 256 * 512
+    kept = {}
+    for dtype in (torch.float32, torch.bfloat16):
+        q = vq.FrozenCodes(vq.Site(VEC), shape)  # parameters that train: the decode keeps what their gradient needs
+        held = []
+
+        def one():
+            with record_function("decode"):
+                held.append(q(dtype))
+
+        kept[dtype] = vq_memory.traced(one, ("decode",))["decode"]["kept_bytes"]
+        held.clear()
+    assert 2 * weights <= kept[torch.bfloat16] < 2 * weights + 4096  # the bf16 weight, and nothing else
+    assert kept[torch.float32] >= 2.5 * 4 * weights  # the fp32 decode keeps an index and a copy beside its weight
+
+
+def test_a_moe_model_trains_on_bf16_decoded_experts_with_and_without_recompute(tmp_path):
+    """The shrunk release, experts held and decoded in bfloat16: a step's loss and gradients are the fp32 decode's
+    to bfloat16's precision, a layer that recomputes gives the kept forward's gradients up to float32 rounding, the
+    collected dense gradient is fp32, and the setting is no part of a checkpoint or of the export."""
+    from kilearn import checkpoint as ck
+
+    experts = vq.SiteMap({p: s for p, s in QWEN4_SITES.sites.items() if "experts" in p})
+    ids = torch.randint(0, 256, (2, 12), generator=torch.Generator().manual_seed(0))
+    seen, models = {}, {}
+    for mode in ("fp32", "bf16", "bf16-recomputed"):
+        (tmp_path / mode).mkdir()
+        model = _qwen4(tmp_path / mode)
+        vq.install(model, experts)
+        if mode != "fp32":
+            names = vq.decode_in(model, torch.bfloat16)
+            assert names == tuple(sorted(vq.frozen(model))) and names
+        model.requires_grad_(False)
+        for group in vq.trained_names(model).values():
+            for n in group:
+                model.get_parameter(n).requires_grad_(True)
+        model.train()
+        if mode == "bf16-recomputed":
+            assert km.recompute_layers(model) == model.config.num_hidden_layers
+        for q in vq.frozen(model).values():
+            q.collect()
+        logits = model(ids).logits
+        loss = nn.functional.cross_entropy(logits[:, :-1].flatten(0, 1), ids[:, 1:].flatten())
+        loss.backward()
+        seen[mode] = float(loss), {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
+        assert all(q.collected()[0].dtype == torch.float32 and q.collected()[1] == 1 for q in vq.frozen(model).values())
+        models[mode] = model
+    (wide, wanted), (narrow, got), (again, same) = seen["fp32"], seen["bf16"], seen["bf16-recomputed"]
+    assert abs(narrow - wide) <= 1e-2 * abs(wide)
+    assert wanted.keys() == got.keys() == same.keys() and wanted
+    for n in wanted:
+        assert got[n].dtype == torch.float32, n
+        cosine = float(nn.functional.cosine_similarity(got[n].flatten(), wanted[n].flatten(), dim=0))
+        assert cosine > 0.99, (n, cosine)
+        torch.testing.assert_close(same[n], got[n], rtol=1e-5, atol=1e-5 * float(got[n].abs().max()))
+
+    # Refusals: another dtype, an affine parameter, a name not held; an affine decode in bfloat16.
+    bf16 = models["bf16"]
+    with pytest.raises(ValueError, match="decodes in one of"):
+        vq.decode_in(bf16, torch.float16)
+    with pytest.raises(ValueError, match="not held"):
+        vq.decode_in(bf16, torch.bfloat16, names=["model.layers.0.mlp.gate.weight"])
+    with pytest.raises(ValueError, match="built for a codebook grid"):
+        vq.FrozenCodes.fit(_w(8, 64), vq.Site(AFF)).stored(torch.bfloat16)
+
+    # Not part of a checkpoint: a load decodes in fp32. The export decodes in fp32 whatever the training did.
+    bf16.zero_grad(set_to_none=True)
+    ck.save(bf16, tmp_path / "held", precision="fp32", frozen_codes=experts.to_record())
+    loaded, _ = ck.load(tmp_path / "held")
+    assert all(q.decode_dtype == torch.float32 for q in vq.frozen(loaded).values())
+    vq.to_plain(bf16)
+    vq.to_plain(models["fp32"])
+    plain, reference = km.stored_state(bf16), km.stored_state(models["fp32"])
+    assert plain.keys() == reference.keys() and all(torch.equal(plain[n], reference[n]) for n in plain)
