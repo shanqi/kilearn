@@ -1484,6 +1484,11 @@ def test_an_rms_round_does_not_depend_on_the_losses_scale_and_a_raw_one_does():
         return rounds.round(), {n: q.codes.clone() for n, q in vq.frozen(model).items()}
 
     one, codes = run("rms", 1.0)
+    model, _, steps = _moving()
+    usual = vq.Reassignment(model, [["a.weight", "b.weight"]], alpha=0.5, cap=1.0)  # unless said: "rms"
+    usual.open()
+    steps(2, update=False)
+    assert usual.gradient == "rms" and usual.round() == one
     for scale in (64.0, 1 / 4096):  # powers of two: the gradients scale exactly
         other, scaled = run("rms", scale)
         assert other == one and all(torch.equal(scaled[n], codes[n]) for n in codes)

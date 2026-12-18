@@ -840,7 +840,7 @@ class Reassignment:
     """Rounds of `reassign` over groups of held parameters, one group a round, in turn: what a training loop calls
     between optimizer steps.
 
-        rounds = vq.Reassignment(model, groups, alpha=..., cap=..., gradient="rms", measure=held_out, noise=...)
+        rounds = vq.Reassignment(model, groups, alpha=..., cap=..., measure=held_out, noise=...)
         rounds.open()        # the group in turn starts summing its dense gradients
         ...                  # optimizer steps, as before
         record = rounds.round()
@@ -850,7 +850,7 @@ class Reassignment:
     one more tensor of the weight's size for each of its parameters, from `open()` to `round()`.
 
     `round()` re-assigns each parameter of the group from the mean gradient of the backward passes since `open()`
-    and puts the new codes in place. `gradient` says in what unit `reassign` is given it:
+    and puts the new codes in place. `gradient` says in what unit `reassign` is given it ("rms" unless said):
 
     - "rms": the mean gradient over its root mean square across the parameter (every expert of a stacked one). A
       weight whose gradient is the typical one then has its target moved by `alpha` gaps, whatever the loss's
@@ -870,8 +870,9 @@ class Reassignment:
     holds other codes than the rest stops the run. `turn` is the index of the group next in turn: a resumed run
     passes the one it saved."""
 
-    def __init__(self, model: nn.Module, groups: Sequence[Sequence[str]], *, alpha: float, cap: float, gradient: str,
-                 measure: Callable[[], float] | None = None, noise: float = 0.0, mesh=None, turn: int = 0):
+    def __init__(self, model: nn.Module, groups: Sequence[Sequence[str]], *, alpha: float, cap: float,
+                 gradient: str = "rms", measure: Callable[[], float] | None = None, noise: float = 0.0, mesh=None,
+                 turn: int = 0):
         held = frozen(model)
         self.groups = [tuple(group) for group in groups]
         named = [n for group in self.groups for n in group]
