@@ -1,0 +1,206 @@
+"""T0: a step's groups (`kilearn_run.rl.groups`) on a scripted environment: no server, every try decided by a table."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+import threading
+import types
+from dataclasses import dataclass
+
+import pytest
+
+from kilearn_run.envs import Episode, Grade
+from kilearn_run.rl import groups as rg
+from kilearn_run.serve import Call, Policy
+
+pytestmark = pytest.mark.t0
+
+POLICY = Policy(base_url="http://unused/v1", model="pol", version="pol@1", sampling={"temperature": 1.0})
+
+
+@dataclass(frozen=True)
+class T:
+    id: str
+    family: str = "f"
+
+
+def _env(plan, *, outcome=None, calls=None):
+    """plan[(task, slot)] is a list of what each run of that slot does in turn: True/False (passes or not), "infra"
+    (fails for infrastructure), "raise" (the run raises)."""
+    runs: dict = {}
+    lock = threading.Lock()
+    env = types.ModuleType("scripted")
+    env.NAME = "scripted"
+    env.tasks = lambda split: []
+    env.task_key = lambda t: t.id
+    env.task_family = lambda t: t.family
+
+    def run(task, policy, *, attempt, seed, work_dir):
+        with lock:
+            n = runs.get((task.id, attempt), 0)
+            runs[(task.id, attempt)] = n + 1
+        script = plan[(task.id, attempt)]
+        what = script[min(n, len(script) - 1)]
+        if what == "raise":
+            raise OSError("program missing")
+        made = calls(task, attempt) if calls else [Call(prompt_ids=[1, 2], completion_ids=[3 + attempt],
+                                                       logprobs=[-0.5], model=policy.model, version=policy.version,
+                                                       sampling=dict(policy.sampling))]
+        return Episode(task=task.id, attempt=attempt, seed=seed, calls=made, record={"pass": what is True},
+                       error="server down" if what == "infra" else None)
+
+    env.run = run
+    env.grade = lambda task, ep: Grade(passed=ep.record["pass"], reward=1.0 if ep.record["pass"] else 0.0,
+                                       failures=[] if ep.record["pass"] else [f"wrong on {task.id}"])
+    if outcome:
+        env.outcome = outcome
+    env.runs = runs
+    return env
+
+
+class Fixed:
+    """Draws tasks in order, each once; records what it is told."""
+
+    def __init__(self, tasks, evolve=None):
+        self.tasks, self.evolve, self.recorded = list(tasks), evolve, []
+
+    def draw(self, n, *, exclude, step):
+        return [t for t in self.tasks if t.id not in exclude][:n]
+
+    def graduated(self, task_id):
+        return False
+
+    def record(self, task, signal, grades, *, step, failures):
+        self.recorded.append((task.id, signal.status, list(failures)))
+        return self.evolve(task) if self.evolve else None
+
+
+def _plan(table):
+    return {(t, k): v if isinstance(v, list) else [v] for t, row in table.items() for k, v in enumerate(row)}
+
+
+def test_the_seed_of_a_task_is_fixed_everywhere():
+    assert rg.task_seed(7, 3, "abc") == rg.task_seed(7, 3, "abc") == 7 + 3 * 100003 + rg.task_seed(0, 0, "abc")
+    code = "from kilearn_run.rl.groups import task_seed; print(task_seed(5, 2, 'x-1'))"
+    outs = {subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True,
+                           env={"PYTHONHASHSEED": s, "PATH": "/usr/bin:/bin"}).stdout for s in ("1", "2")}
+    assert outs == {f"{rg.task_seed(5, 2, 'x-1')}\n"}
+
+
+def test_drgrpo_centres_mixed_groups_and_leaves_the_others_out():
+    g = lambda p, r: Grade(passed=p, reward=r)
+    sig = rg.drgrpo(None, [g(True, 1.0), g(False, 0.0), g(False, 0.0), g(True, 1.0)])
+    assert sig.status == "mixed" and sig.contributes and sig.advantages == [0.5, -0.5, -0.5, 0.5]
+    assert rg.drgrpo(None, [g(True, 1.0)] * 3).status == "all_pass"
+    assert not rg.drgrpo(None, [g(False, 0.0)] * 3).contributes
+
+
+def test_waves_draw_until_enough_mixed_groups_and_rows_carry_advantages():
+    tasks = [T("a"), T("b"), T("c"), T("d")]
+    env = _env(_plan({"a": [True, True], "b": [True, False], "c": [False, False], "d": [False, True]}))
+    cur = Fixed(tasks)
+    out = rg.GroupSampler(env, cur, group_size=2, groups=2, max_draws=4, workers=3).collect(5, POLICY)
+    assert [g.task for g in out.groups] == ["a", "b", "c", "d"]  # wave 1: a, b (1 mixed); wave 2: c; wave 3: d
+    assert [g.status for g in out.groups] == ["all_pass", "mixed", "all_fail", "mixed"]
+    assert [(r.group, r.episode, r.advantage) for r in out.rows] == [("b", 0, 0.5), ("b", 1, -0.5), ("d", 0, -0.5),
+                                                                     ("d", 1, 0.5)]
+    assert out.rows[0].ids == [1, 2, 3] and out.rows[0].sampled == [False, False, True]
+    assert out.counts["groups_mixed"] == 2 and out.counts["draws"] == 4
+    assert [r[:2] for r in cur.recorded] == [("a", "all_pass"), ("b", "mixed"), ("c", "all_fail"), ("d", "mixed")]
+    assert cur.recorded[2][2] == ["wrong on c"]
+    seed = rg.task_seed(0, 5, "b")
+    assert all(t.seed == seed for t in out.groups[1].tries)
+
+
+def test_the_draw_budget_ends_a_step_short():
+    env = _env(_plan({"a": [True, True], "b": [False, False], "c": [True, False]}))
+    out = rg.GroupSampler(env, Fixed([T("a"), T("b"), T("c")]), group_size=2, groups=2, max_draws=2).collect(0, POLICY)
+    assert [g.task for g in out.groups] == ["a", "b"] and out.rows == []
+
+
+def test_infra_tries_are_run_again_under_the_same_seed_and_a_group_needs_all_of_them():
+    plan = _plan({"a": [["infra", True], False], "b": [["raise", "infra", "infra"], True]})
+    env = _env(plan)
+    out = rg.GroupSampler(env, Fixed([T("a"), T("b")]), group_size=2, groups=2, infra_retries=2).collect(1, POLICY)
+    a, b = out.groups
+    assert a.status == "mixed" and a.tries[0].retried == ["server down"] and a.tries[0].kind == "ok"
+    assert b.status == "skipped_infra" and len(b.tries[0].retried) == 2 and b.rows == []
+    assert env.runs[("b", 0)] == 3 and env.runs[("a", 1)] == 1
+    assert out.counts["infra_retries"] == 3 and out.counts["infra_recovered"] == 1
+    assert out.counts["groups_skipped_infra"] == 1
+
+
+def test_a_policy_failure_stays_in_its_group_as_a_failure():
+    def outcome(task, episode):
+        return "policy_failure" if episode.attempt == 1 else "ok"
+
+    env = _env(_plan({"a": [True, True]}), outcome=outcome)
+    out = rg.GroupSampler(env, Fixed([T("a")]), group_size=2, groups=1).collect(0, POLICY)
+    (g,) = out.groups
+    assert g.status == "mixed" and g.tries[1].kind == "policy_failure" and not g.tries[1].grade.passed
+    assert g.tries[1].grade.failures[-1].startswith("policy failure")
+
+
+def test_calls_that_are_not_exact_make_the_group_corrupt_and_stop_the_step():
+    def calls(task, slot):
+        if task.id == "b" and slot == 1:
+            return [Call(prompt_ids=[1], completion_ids=[2, 3], logprobs=[-0.1], version="pol@1", model="pol")]
+        return [Call(prompt_ids=[1], completion_ids=[2], logprobs=[-0.1], version="pol@1", model="pol")]
+
+    env = _env(_plan({"a": [True, False], "b": [True, False], "c": [True, False]}), calls=calls)
+    out = rg.GroupSampler(env, Fixed([T("a"), T("b"), T("c")]), group_size=2, groups=3).collect(0, POLICY)
+    assert [g.status for g in out.groups] == ["mixed", "corrupt"]  # c is in the same wave but never looked at
+    assert out.corrupt == ["b#1: {'mismatch': 1}"] and out.groups[1].rows == []
+    assert [r.group for r in out.rows] == ["a", "a"]
+
+
+def test_rows_sampled_from_another_version_are_refused():
+    def calls(task, slot):
+        return [Call(prompt_ids=[1], completion_ids=[2], logprobs=[-0.1], version="pol@0", model="pol")]
+
+    env = _env(_plan({"a": [True, False]}), calls=calls)
+    out = rg.GroupSampler(env, Fixed([T("a")]), group_size=2, groups=1).collect(0, POLICY)
+    assert out.groups[0].status == "corrupt" and "version_mismatch" in out.corrupt[0]
+
+
+def test_on_group_sees_each_training_group_and_stop_ends_the_waves():
+    env = _env(_plan({"a": [True, False], "b": [True, False]}))
+    stop, seen = threading.Event(), []
+
+    def on_group(g):
+        seen.append(g.task)
+        stop.set()
+
+    out = rg.GroupSampler(env, Fixed([T("a"), T("b")]), group_size=2, groups=1, max_draws=2).collect(
+        0, POLICY, stop=stop, on_group=on_group)
+    assert seen == ["a"] and [g.task for g in out.groups] == ["a"]
+
+
+def test_evolved_tasks_are_recorded():
+    env = _env(_plan({"a": [True, True]}))
+    out = rg.GroupSampler(env, Fixed([T("a")], evolve=lambda t: T(t.id + "+")), group_size=2,
+                          groups=1).collect(0, POLICY)
+    assert out.groups[0].evolved == "a+" and out.counts["evolved"] == 1
+
+
+def test_bad_settings_are_refused():
+    env = _env({})
+    with pytest.raises(ValueError, match="at least 2 tries"):
+        rg.GroupSampler(env, Fixed([]), group_size=1, groups=1)
+    with pytest.raises(ValueError, match="at least one group"):
+        rg.GroupSampler(env, Fixed([]), group_size=2, groups=0)
+    out = rg.GroupSampler(env, Fixed([]), group_size=2, groups=1).collect(0, POLICY)
+    assert out.groups == [] and out.counts["draws"] == 0
+
+
+def test_failure_sample_is_distinct_cut_and_bounded():
+    grades = [Grade(False, 0.0, failures=["x" * 200, "y"]), Grade(True, 1.0, failures=["z"]),
+              Grade(False, 0.0, failures=["y", "w", "v"])]
+    assert rg.failure_sample(grades) == ["x" * 160, "y", "w"]
+
+
+def test_groups_import_no_torch():
+    code = "import sys, kilearn_run.rl.groups; print('torch' in sys.modules)"
+    assert subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                          check=True).stdout.strip() == "False"
