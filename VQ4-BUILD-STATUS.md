@@ -22,19 +22,20 @@ exporter, data and Jobs belong to a downstream project. This branch is the gener
 | K4 | Frozen-code gradients. The decode is plain autograd, checked against finite differences for every grid and rotation case. Codes and signs are buffers and get no gradient. | `kilearn/w2/vq.py` |
 | K5 | Stacked experts `[E, out, in]`, held as `FrozenCodes` beside the owner (`<attr>_q`). A pre-forward hook puts the decoded weight where the layer reads it, so the transformers class runs unchanged. Between forwards the attribute is a meta placeholder, so no second dense copy is kept. Tested end to end on the shrunk Qwen 4 fixture: forward, backward and an AdamW step on all five kinds. The router stays bit-identical, and the plain export (`vq.to_plain`) is the same function. | `kilearn/w2/vq.py`, `kilearn/onboard.py` |
 | K6 | The trainable rotation `vq.Rotation(block, trainable, per_expert)`. Signs are fixed and supplied as data; butterfly angles train (`w2.butterfly`, the same family as the two-bit trained rotation). With all angles at zero, the read is exactly the two-bit signed Hadamard transform (tested against `w2.signed_fwht`). There is one angle set per parameter, or per expert with `per_expert`. The optimizer kinds are `vq.KINDS` (`vq.param_groups`, and `distill.stage_optimizer(lr_vq=...)` → groups `vq_<kind>`). The checkpoint keys are `<param>_q.{codes, codebook, row_scales, affine_scales, affine_mins, signs, angles}`, and they strict-load into a model installed alike. | `kilearn/w2/vq.py`, `kilearn/w2/distill.py` |
-| C1 | Save and load. `SiteMap.to_record()` / `SiteMap.from_record()` write a site map as JSON (`kiln.frozen_codes/1`) and read it back to an equal map; the reader refuses another schema, an unknown grid kind, and a site whose fields are not exactly its class's in this code. `vq.install(fit=False)` installs the structure alone. `checkpoint.save(frozen_codes=<record>)` checks the record is the model's and writes it as a declared file of the artifact (`kiln_frozen_codes.json`); `checkpoint.load` reads it and calls `vq.install(fit=False)` before the strict load. Head: cbfc9a6. | `kilearn/w2/vq.py`, `kilearn/checkpoint.py` |
+| C1 | Save and load. `SiteMap.to_record()` / `SiteMap.from_record()` write a site map as JSON (`kiln.frozen_codes/2` since K7; `/1` at this commit) and read it back to an equal map; the reader refuses another schema, an unknown grid kind, and a site whose fields are not exactly its class's in this code. `vq.install(fit=False)` installs the structure alone. `checkpoint.save(frozen_codes=<record>)` checks the record is the model's and writes it as a declared file of the artifact (`kiln_frozen_codes.json`); `checkpoint.load` reads it and calls `vq.install(fit=False)` before the strict load. Head: cbfc9a6. | `kilearn/w2/vq.py`, `kilearn/checkpoint.py` |
 | C2 | Memory measurement. `python -m kilearn.cli.vq_memory` builds one mixture-of-experts layer at a release's real sizes, holds its stacked experts on a site map (nothing is fitted), runs one forward and one backward on a short row on the CPU, and reports the allocator's peak bytes beside the layer's dense bf16 size. `--experts N` measures a layer of fewer experts of the release's size. The numbers are below; **they are above the stop line, so C2 ends in a question** ("Open choices"). Head: 6eddb1b. | `kilearn/cli/vq_memory.py` |
 | C3 | Sharding. A model with held parameters is sharded by `mesh.shard` as any model is: the trained parts of a held parameter (tables, scales, minimums, angles) are sharded with the block that owns it, and its codes and signs, which are buffers, are whole on every rank. Two ranks on gloo take the step one process takes. `vq.rotation_moved(model, mesh)` reduces over the ranks; `vq.to_plain` refuses a sharded model. Head: 61c0b8c. | `kilearn/w2/vq.py`, `kilearn/mesh.py` (comments only) |
+| K7 | Storage precision. A site can name the precision its format keeps the grid's trained parts in: `vq.Site(grid, rotation, storage=vq.Storage("float16", flush_below=2**-14, scale_floor=2**-14))`. With one, every forward decodes from the kept values (rounded to the dtype, small values flushed to zero, scales floored), and the gradient passes the rounding straight through to the fp32 parameters. `FrozenCodes.kept()` is what an exporter writes; its decode is the trained decode to the bit. The record carries the storage. Head: 5c60c37. | `kilearn/w2/vq.py` |
 
-Tests: `kilearn/tests/test_w2_vq.py`, 59 tests, ~25 s on CPU (one of them starts ranks as processes). Run them with:
+Tests: `kilearn/tests/test_w2_vq.py`, 84 tests, ~25 s on CPU (one of them starts ranks as processes). Run them with:
 
 ```
 PYTHONPATH=$PWD/kilearn python -m pytest -q kilearn/tests/test_w2_vq.py
 ```
 
 The existing w2, onboard, Qwen 4 and checkpoint suites still pass on this branch (789 passed, 5 skipped, CPU, 8 min 37 s, at ec48b32;
-807 passed, 12 skipped at cbfc9a6 and 813 passed, 12 skipped at 61c0b8c, both on a Linux machine with neither CUDA
-nor MPS, where the device tests skip).
+807 passed, 12 skipped at cbfc9a6, 813 passed, 12 skipped at 61c0b8c and 838 passed, 12 skipped at 5c60c37, all three
+on a Linux machine with neither CUDA nor MPS, where the device tests skip).
 
 **C1, as built:**
 - The record is a file of the artifact, declared and hashed in the manifest's `files` like the resume state. The
@@ -76,6 +77,41 @@ nor MPS, where the device tests skip).
   work only on its own experts' codes.
 - **Not covered:** more than two ranks, a GPU, and a held model inside a stage's own loop (`distill`'s frozen-code
   stage on a mesh). The test drives `loop.start` and `mesh.step` directly.
+
+**K7, as built** (added after C3, at the downstream project's request; it was not in the list below):
+- **The gap it closes.** The trained parts (tables, row scales, affine scales and minimums) train in fp32. A format
+  that keeps them in float16 rounds them when the file is written, so the written weights were not the trained
+  ones: each value moves by up to 2^-11 of itself (4.9e-4), a decoded codebook weight by up to about twice that
+  (a scale times an entry), and a value under the flush line goes to zero. Training never saw any of it.
+- **What a site says.** `vq.Storage(dtype, flush_below, scale_floor)`: `dtype` is "float16" or "bfloat16", rounded
+  to nearest, ties to even. A rounded value smaller in magnitude than `flush_below` is kept as zero. A scale is kept
+  as at least `scale_floor`. A value beyond the dtype's range is kept as its largest finite value. A site without a
+  storage is as before, to the bit. The storage shows in the site's name (`vec2-u6-ax0+rot128t+f16`).
+- **The decode.** Each trained part is read as `kept(p) + (p - p.detach())`: the kept value exactly, with the
+  parameter's gradient. The more usual form, `p + (kept(p) - p).detach()`, is not exact in floating point when the
+  kept value is far from the parameter (a floored scale), and fails the bit-for-bit test below in three cases.
+- **The parameters stay fp32.** A checkpoint holds them, not their kept values, so a resumed run continues from
+  where it was. An exporter writes `FrozenCodes.kept()`. Angles are not covered: they are read as they are.
+- **Tests** (all CPU):
+  - `Storage.kept` against numpy's float16 on 4,110 values, with the flush, the floor, the ties and the range.
+  - The one asked for, on six sites (affine, codebook, rotated, stacked, a table per block of rows, axis 1): after
+    optimizer steps, the decode equals, bit for bit, the decode of the parameters after their trip through the
+    file's precision, done by numpy and read by a module that knows no storage.
+  - Each parameter's gradient equals, to the bit, the gradient at the kept values; a flushed entry and a floored
+    scale get one too.
+  - On the shrunk Qwen 4 fixture with a storage on every site: a step, a save and a load to the same logits to the
+    bit, and an export (`kept()` read by a model whose sites name no storage) to the same logits to the bit.
+  - Run once by hand and not kept in the suite: C3's two-rank test with a storage on every site. It passed.
+- **The record is `kiln.frozen_codes/2`.** A site in a record is now `{grid, rotation, storage}`. A `/1` record is
+  refused, not read as "no storage". No `/1` record exists outside this branch's own tests; if one does by now, a
+  reader that takes `/1` as no storage is a few lines.
+- **For the downstream format to confirm** (the code takes these as parameters, so none is fixed here):
+  - the flush is applied after the rounding, so a value just under the line that rounds up to it is kept;
+  - a negative or zero scale is kept as the floor;
+  - an out-of-range value saturates and is never an infinity;
+  - the affine minimums are flushed like table entries and are not floored.
+- **Memory:** the rounding makes three temporaries the size of the trained part, not of the weight. C2's numbers
+  do not move (not measured again).
 
 ## C2: what one mixture-of-experts layer costs in memory
 
@@ -174,12 +210,12 @@ first fact wanted with it? Options 1 and 3 can be combined; 3 needs no new code 
   the options, commit, and push.
 - Update this file at the end of every piece: what is done, the head commit, and what is next.
 
-**Already written (K1-K6, C1, C2, C3):** the table above. The interfaces are in `kilearn/w2/vq.py`:
+**Already written (K1-K7, C1, C2, C3):** the table above. The interfaces are in `kilearn/w2/vq.py`:
 
 | Interface | What it is |
 |---|---|
-| `Affine`, `Codebook`, `Rotation`, `Site`, `SiteMap` (`.to_record()`, `.from_record()`) | the formats, the site map, and its JSON record |
-| `FrozenCodes` (`.fit`, `.from_codes`, `.stored()`, `forward()`) | one held parameter |
+| `Affine`, `Codebook`, `Rotation`, `Storage`, `Site`, `SiteMap` (`.to_record()`, `.from_record()`) | the formats, the precision a format keeps the trained parts in, the site map, and its JSON record |
+| `FrozenCodes` (`.fit`, `.from_codes`, `.stored()`, `.kept()`, `forward()`) | one held parameter; `.kept()` is the trained parts as the file holds them |
 | `install` (`fit=False`: the structure alone), `frozen`, `check`, `to_plain` | holding a model's parameters, and undoing it |
 | `checkpoint.save(frozen_codes=...)`, `checkpoint.load`, `checkpoint.read_frozen_codes` | an artifact of a held model, and its record |
 | `trained_names`, `param_groups`, `KINDS` | the trainable parts, by optimizer group |
@@ -197,19 +233,38 @@ first fact wanted with it? Options 1 and 3 can be combined; 3 needs no new code 
 3. **C3: sharding.** Done (61c0b8c); see the table and "C3, as built" above.
 4. **Re-assignment (later, after a pilot: do not start it on this branch without a decision).** The codes stay as the start put them. A latent straight-through
    stage, or periodic nearest-entry re-assignment (`vq.nearest` exists), is the step after the frozen-code pilot.
+   - **Not started.** After K7, a request arrived by relay from the downstream side to build periodic
+     re-assignment for the pilot (it calls the piece K8), with the decision said to be made. The session building
+     this branch was told not to start item 4 without a decision and could not check that one, so it waits for the
+     branch owner's word. The request, for whoever builds it:
+     - `reassign(q, grad, *, alpha, cap)` on a codebook grid: for each code vector with decode d and dense gradient g
+       (in the stored basis), pick the entry nearest to d − η·g, η = alpha × the median gap between neighbouring
+       entries × the row scale; keep the largest first-order gains, at most cap × the vector count a matrix. The
+       target is the gradient, never the base weight.
+     - A schedule hook: rounds over groups of layers in turn, the dense gradient accumulated for the group in turn
+       only and reduced over the ranks before the pick, a checksum of the codes compared across ranks after a round,
+       a round reverted when the divergence on a fixed held-out batch got worse by more than a given noise, and the
+       optimizer state of the entries and scales carried through a switch.
+     - Tests asked for: alpha 0 changes no code; a planted gradient switches exactly the expected vectors; the cap
+       and the gate hold; one rank equals two on gloo.
+   - **Questions it leaves, to settle with the decision:** what "the gap between neighbouring entries" is for
+     vectors of two or more entries (the distance to the nearest other entry?); what "the move's size" subtracted
+     from the gain is; whether the dense gradient of one group at the release's sizes fits beside C2's decode (it is
+     one more dense copy of every held weight in the group); and whether K7's kept values are what d is taken from.
 5. **Downstream (not in this repo):** the downstream format's codec and test vectors, a start builder that
    supplies codes through `vq.install(codes=...)` (`FrozenCodes.from_codes`), the exporter to the downstream
    format, data, and the Job.
 
 **What is next:** the answer to C2's question ("Open choices"), then the decode change it names. C1 and C3 do not
-wait on it. Re-assignment (item 4) is not started and waits for its own decision.
+wait on it, and neither does K7. Re-assignment (item 4) is not started: a request for it arrived by relay and waits
+for the branch owner's word (see item 4).
 
 ## Before a merge
 
 - `docs/public-api.txt` was last written before this branch, so `tools/tests/test_public_api.py` fails its
   snapshot comparison (its other 20 tests pass). It failed the same way before C1. The branch's additions to the
-  public API, as `tools/public_api.py` prints them: the module `kilearn.w2.vq`, `onboard.FROZEN_CODES` and
-  `onboard.frozen_code_sites`, `distill.stage_optimizer(lr_vq=...)`, `checkpoint.save(frozen_codes=...)`, and the
+  public API, as `tools/public_api.py` prints them: the module `kilearn.w2.vq` (with K7's `Storage`),
+  `onboard.FROZEN_CODES` and `onboard.frozen_code_sites`, `distill.stage_optimizer(lr_vq=...)`, `checkpoint.save(frozen_codes=...)`, and the
   module `kilearn.cli.vq_memory`. The snapshot was not regenerated here: docs/PUBLIC-API.md makes that a reviewed
   change, which belongs to the merge (`make api`).
 - Not in any `__all__`, so private by that rule, though this file names them as interfaces: `vq.rotation_moved`,
