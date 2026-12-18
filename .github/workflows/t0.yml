@@ -123,7 +123,11 @@ jobs:
   packages:
     name: Built wheels · Python 3.12 · neutral directory · part ${{ matrix.half }} of 5
     needs: ships
-    if: needs.ships.outputs.ships == 'true'  # every push and manual run; a pull request when what ships changes
+    # Every part starts, and builds and tests the wheels when `ships` says so: every push and manual run, a pull
+    # request when what ships changes. On any other pull request each part passes at once. The five parts are
+    # required checks, and a matrix job skipped as a whole reports none of them by name (only the unexpanded
+    # `part ${{ matrix.half }}`), which leaves such a pull request blocked with every check green. A failed `ships`
+    # still skips this job, so its parts stay missing and the pull request stays blocked.
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
@@ -131,8 +135,13 @@ jobs:
       matrix:
         half: [1, 2, 3, 4, 5]
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - name: Nothing that ships changed, so this part passes without building (the wheels run on the push to main)
+        if: needs.ships.outputs.ships != 'true'
+        run: echo "tools/what_ships.py found no change to what the packages ship"
+      - if: needs.ships.outputs.ships == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - if: needs.ships.outputs.ships == 'true'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
           cache: pip
@@ -141,10 +150,12 @@ jobs:
             cloud/pyproject.toml
             run/pyproject.toml
       - name: Build the wheels
+        if: needs.ships.outputs.ships == 'true'
         run: |
           make wheels PYTHON=python
           ls -l dist
       - name: Install the wheels with their development extras
+        if: needs.ships.outputs.ships == 'true'
         run: |
           python -m pip install "torch==2.14.0" --index-url "$TORCH_CPU_INDEX"
           wheels=()
@@ -153,6 +164,7 @@ jobs:
           python -m pip check
           python -c "import kilearn, kilearn_cloud, kilearn_run; print(kilearn.__file__); print(kilearn_cloud.__file__); print(kilearn_run.__file__)"
       - name: The three suites from a neutral directory, this part, imports required from the wheels
+        if: needs.ships.outputs.ships == 'true'
         timeout-minutes: 20
         run: python tools/verify_installation.py --require-wheels --part ${{ matrix.half }}/5
 
