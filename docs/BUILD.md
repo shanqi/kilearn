@@ -67,10 +67,13 @@ The unit suites use tiny models and synthetic records. They do not need a datase
 on GitHub Actions for every push to `main`, every pull request, and on request. Two jobs run in parallel on
 Linux without a GPU, so between them the two supported Python versions and the two ways of installing the packages
 are both covered at the cost of one, and each of the two runs as five parts, so ten jobs in all, beside `ships`, which decides
-what runs, and `tests` (both below). `packages` runs on
-every push to `main`, on a manual run, and on a pull request that changes what the packages ship; any other pull
-request runs only `suite` (with the support records, `records.yml`), to halve its share of the account's concurrent
-jobs. A first job, `ships`, decides: for a pull request it reads `git diff --name-status --find-renames` of the merge
+what runs, and `tests` (both below). `packages` builds and tests the wheels on
+every push to `main`, on a manual run, and on a pull request that changes what the packages ship; on any other pull
+request its five parts start and pass at once without building, so that pull request's work is `suite` (with the
+support records, `records.yml`), to halve its share of the account's concurrent jobs. The parts start all the same
+because they are required checks: a matrix job skipped as a whole reports none of them by name, and the pull request
+would stay blocked with every check green.
+A first job, `ships`, decides: for a pull request it reads `git diff --name-status --find-renames` of the merge
 commit against the base, and [`tools/what_ships.py`](../tools/what_ships.py) says true when a `pyproject.toml`,
 `MANIFEST.in` or `LICENSE` changed, or `tools/verify_installation.py`, `tools/t0_halves.py`, the `Makefile` or
 `t0.yml`, or a file was added, deleted,
