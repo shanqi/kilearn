@@ -173,8 +173,8 @@ def save(
         if state is not None:
             files[TRAIN_STATE_FILE] = write_train_state(tmp, state)
         if sites is not None:
-            (tmp / FROZEN_CODES_FILE).write_text(json.dumps(sites.to_record(), indent=1, sort_keys=True),
-                                                 encoding="utf-8")
+            record = json.dumps(sites.to_record(), indent=1, sort_keys=True)
+            (tmp / FROZEN_CODES_FILE).write_text(record, encoding="utf-8")
             files[FROZEN_CODES_FILE] = mf.file_entry(tmp / FROZEN_CODES_FILE)
         config = json.loads((tmp / "config.json").read_text(encoding="utf-8"))
         written = load_file(str(tmp / WEIGHTS_FILE))  # hash the tensors as written, not as held in memory

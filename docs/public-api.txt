@@ -546,8 +546,8 @@ module kilearn.w2.vq
     .stored(self, dtype: 'torch.dtype' = torch.float32) -> 'torch.Tensor'
   KINDS: tuple = ('affine_scales', 'affine_mins', 'codebook', 'row_scales', 'rotation')
   Reassignment: class kilearn.w2.vq.Reassignment(object)(model: 'nn.Module', groups: 'Sequence[Sequence[str]]', *, alpha: 'float', cap: 'float', gradient: 'str' = 'rms', measure: 'Callable[[], float] | None' = None, noise: 'float' = 0.0, mesh=None, turn: 'int' = 0)
-    .close(self) -> 'None'
-    .open(self) -> 'None'
+    .collect(self) -> 'None'
+    .discard(self) -> 'None'
     .round(self) -> 'dict[str, Any]'
   Rotation: class kilearn.w2.vq.Rotation(object)(block: 'int', trainable: 'bool' = True, per_expert: 'bool' = False) -> None
     .width(self, in_features: 'int') -> 'int'

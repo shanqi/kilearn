@@ -835,14 +835,14 @@ if moving is not None:
     layers = sorted({n.split(".")[2] for n in experts})
     groups = [[n for n in experts if n.split(".")[2] in part] for part in (layers[::2], layers[1::2])]
     rounds = vq.Reassignment(model, groups, measure=measure, mesh=mesh, **moving)
-    rounds.open()
+    rounds.collect()
 for _ in range(2):
     metrics = step()
 if moving is not None:
     before = {n: q.codes.clone() for n, q in vq.frozen(model).items()}
     first = rounds.round()
     changed = {n: int((q.codes != before[n]).sum()) for n, q in vq.frozen(model).items()}
-    rounds.open()
+    rounds.collect()
     metrics = step()  # training goes on from the new codes, and the other group collects
     facts.update(rounds=[first, rounds.round()], groups=groups, changed={n: c for n, c in changed.items() if c})
 facts.update(losses=losses, grad_norm=metrics.grad_norm, moved=vq.rotation_moved(model, mesh), bits=vq.grid_bits(model))
@@ -1436,8 +1436,8 @@ def test_a_round_reassigns_the_group_in_turn_and_nothing_else_moves():
     a, b = model.a.weight_q, model.b.weight_q
     rounds = vq.Reassignment(model, [["a.weight"], ["b.weight"]], alpha=0.5, cap=0.05, gradient="rms")
     steps(1)
-    assert a.collected() == b.collected() == (None, 0)  # before open(): nothing is kept
-    rounds.open()
+    assert a.collected() == b.collected() == (None, 0)  # before collect(): nothing is kept
+    rounds.collect()
     steps(2)
     assert a.collected()[1] == 2 and a.collected()[0].shape == a.shape and b.collected() == (None, 0)
     state = {n: t.clone() for n, t in model.state_dict().items()}
@@ -1454,7 +1454,7 @@ def test_a_round_reassigns_the_group_in_turn_and_nothing_else_moves():
     assert rounds.turn == 1 and a.collected() == (None, 0)
     steps(1)  # the optimizer goes on from the same moments, on the new codes
     assert torch.isfinite(model(_w(3, 32))).all() and b.collected() == (None, 0)  # between rounds nothing collects
-    rounds.open()
+    rounds.collect()
     steps(3)
     assert b.collected()[1] == 3 and a.collected() == (None, 0)
     second = rounds.round()
@@ -1469,7 +1469,7 @@ def test_the_gate_takes_a_round_back_when_the_measure_got_worse_by_more_than_the
         said = iter(readings)
         rounds = vq.Reassignment(model, [["a.weight", "b.weight"]], alpha=0.5, cap=0.05, gradient="rms",
                                  measure=lambda: next(said), noise=noise)
-        rounds.open()
+        rounds.collect()
         steps(2)
         before = {n: q.codes.clone() for n, q in vq.frozen(model).items()}
         record = rounds.round()
@@ -1498,7 +1498,7 @@ def test_the_gate_takes_a_round_back_when_the_measure_got_worse_by_more_than_the
 
     rounds = vq.Reassignment(model, [["a.weight", "b.weight"]], alpha=0.5, cap=0.05, gradient="rms", measure=measure,
                              noise=1e9)
-    rounds.open()
+    rounds.collect()
     steps(2)
     record = rounds.round()
     assert len(seen) == 2 and record["before"] != record["after"] and record["kept"]
@@ -1510,14 +1510,14 @@ def test_an_rms_round_does_not_depend_on_the_losses_scale_and_a_raw_one_does():
     def run(gradient, scale, alpha=0.5):
         model, _, steps = _moving(scale)
         rounds = vq.Reassignment(model, [["a.weight", "b.weight"]], alpha=alpha, cap=1.0, gradient=gradient)
-        rounds.open()
+        rounds.collect()
         steps(2, update=False)
         return rounds.round(), {n: q.codes.clone() for n, q in vq.frozen(model).items()}
 
     one, codes = run("rms", 1.0)
     model, _, steps = _moving()
     usual = vq.Reassignment(model, [["a.weight", "b.weight"]], alpha=0.5, cap=1.0)  # unless said: "rms"
-    usual.open()
+    usual.collect()
     steps(2, update=False)
     assert usual.gradient == "rms" and usual.round() == one
     for scale in (64.0, 1 / 4096):  # powers of two: the gradients scale exactly
@@ -1548,12 +1548,12 @@ def test_a_round_refuses_what_it_cannot_reassign():
     with pytest.raises(ValueError, match="built for a codebook grid.*a.weight"):
         vq.Reassignment(affine, [["a.weight", "b.weight"]], alpha=0.5, cap=0.05, gradient="rms")
     rounds = make([["a.weight"], ["b.weight"]])
-    with pytest.raises(RuntimeError, match="open\\(\\) was not called"):
+    with pytest.raises(RuntimeError, match="collect\\(\\) was not called"):
         rounds.round()
-    rounds.open()
+    rounds.collect()
     with pytest.raises(RuntimeError, match="no backward pass reached a.weight"):
         rounds.round()
-    rounds.close()
+    rounds.discard()
     steps(1)
     assert model.a.weight_q.collected() == (None, 0) and rounds.turn == 0
 
@@ -1572,7 +1572,7 @@ def test_ranks_that_hold_different_codes_after_a_round_stop_the_run(monkeypatch)
         model, _, steps = _moving()
         rounds = vq.Reassignment(model, [["a.weight", "b.weight"]], alpha=2.0 ** 14, cap=0.05, gradient="raw",
                                  mesh=mesh)
-        rounds.open()
+        rounds.collect()
         steps(2)
         return rounds
 

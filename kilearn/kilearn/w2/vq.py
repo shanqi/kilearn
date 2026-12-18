@@ -953,15 +953,15 @@ class Reassignment:
     between optimizer steps.
 
         rounds = vq.Reassignment(model, groups, alpha=..., cap=..., measure=held_out, noise=...)
-        rounds.open()        # the group in turn starts summing its dense gradients
+        rounds.collect()     # the group in turn starts summing its dense gradients
         ...                  # optimizer steps, as before
         record = rounds.round()
 
     `groups` are lists of held parameters' names (`frozen(model)`), each on a codebook grid: the layers of a model
     in a few groups, the experts alone, whatever the run re-assigns. Only the group in turn collects a gradient,
-    one more tensor of the weight's size for each of its parameters, from `open()` to `round()`.
+    one more tensor of the weight's size for each of its parameters, from `collect()` to `round()`.
 
-    `round()` re-assigns each parameter of the group from the mean gradient of the backward passes since `open()`
+    `round()` re-assigns each parameter of the group from the mean gradient of the backward passes since `collect()`
     and puts the new codes in place. `gradient` says in what unit `reassign` is given it ("rms" unless said):
 
     - "rms": the mean gradient over its root mean square across the parameter (every expert of a stacked one). A
@@ -976,7 +976,7 @@ class Reassignment:
     puts the old codes back when it rose by more than `noise`. Nothing else is touched: the trained parts and the
     optimizer's state for them carry on through a switch. It returns the round's record and moves the turn on.
 
-    On a mesh (`mesh`: the run's) every rank calls `open()` and `round()` at the same points. The gradient is the
+    On a mesh (`mesh`: the run's) every rank calls `collect()` and `round()` at the same points. The gradient is the
     mean over every rank's backward passes, the trained parts are read whole, and `measure` must itself return the
     same number on every rank. After the round the ranks compare a checksum of the group's codes, and a rank that
     holds other codes than the rest stops the run. `turn` is the index of the group next in turn: a resumed run
@@ -1008,13 +1008,13 @@ class Reassignment:
         held = frozen(self.model)
         return {name: held[name] for name in self.groups[self.turn]}
 
-    def open(self) -> None:
+    def collect(self) -> None:
         """The group in turn starts summing its dense gradients, from zero."""
         for q in self._group().values():
             q.collect()
         self._open = True
 
-    def close(self) -> None:
+    def discard(self) -> None:
         """Stop collecting and drop what was collected, without a round."""
         for q in self._group().values():
             q.collect(False)
@@ -1029,7 +1029,7 @@ class Reassignment:
         from kilearn import mesh as kmesh  # imported here: see `_sharded`
 
         if not self._open:
-            raise RuntimeError("a round re-assigns from the gradients collected since open(); open() was not called")
+            raise RuntimeError("a round re-assigns from the gradients collected since collect(); collect() was not called")
         mesh, group = self.mesh, self._group()
         whole = lambda t: t.full_tensor() if kmesh.sharded(t) else t
         gradients, backwards = {}, None
@@ -1040,7 +1040,7 @@ class Reassignment:
                 kmesh.total_(gradient, mesh)
                 passes = int(kmesh.total([passes], mesh)[0])
             if not passes:
-                raise RuntimeError(f"no backward pass reached {name} since open(): there is no gradient to move along")
+                raise RuntimeError(f"no backward pass reached {name} since collect(): there is no gradient to move along")
             if backwards not in (None, passes):
                 raise RuntimeError(f"the group's parameters saw different numbers of backward passes ({backwards} "
                                    f"and {passes}): one gradient would weigh more than another")
