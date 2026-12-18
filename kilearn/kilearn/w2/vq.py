@@ -851,12 +851,21 @@ def _check_move(alpha, cap) -> None:
 
 
 def _neighbour_gap(book: torch.Tensor) -> float:
-    """The median, over a table's entries, of the distance from an entry to its nearest other entry."""
-    if book.shape[0] < 2:
+    """The median, over a table's entries, of the distance from an entry to its nearest other entry. Taken a block
+    of entries at a time (`_PICK_ELEMENTS`): the whole matrix of distances of a 16-bit table is 2^32 of them. Each
+    distance is computed on its own, never through a product of matrices, so the blocks do not change it."""
+    n = book.shape[0]
+    if n < 2:
         return 0.0
-    apart = torch.cdist(book, book)
-    apart.fill_diagonal_(math.inf)
-    return float(apart.amin(-1).median())
+    nearest_ = torch.empty(n, dtype=book.dtype, device=book.device)
+    rows = max(1, _PICK_ELEMENTS // n)
+    for start in range(0, n, rows):
+        block = book[start:start + rows]
+        apart = torch.cdist(block, book, compute_mode="donot_use_mm_for_euclid_dist")
+        own = torch.arange(block.shape[0], device=book.device)
+        apart[own, own + start] = math.inf
+        nearest_[start:start + rows] = apart.amin(-1)
+    return float(nearest_.median())
 
 
 @torch.no_grad()

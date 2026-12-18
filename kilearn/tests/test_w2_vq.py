@@ -1731,7 +1731,7 @@ def _sixteen_bit_decode(q, unsigned):
 def test_sixteen_bit_codes_from_32768_up_decode_and_train_as_the_unsigned_codes_they_are():
     """int16 keeps a 16-bit code from 32768 up as a negative number; read as it is stored it would index the table
     before its own. The fp32 decode, the bf16 decode and both backwards read the unsigned code, and re-assignment
-    moves codes in that range."""
+    moves codes in that range (a 16-bit table's neighbour gap is taken in blocks: whole, it is 17 GB)."""
     q, unsigned = _sixteen_bit()
     assert q.codes.dtype == torch.int16 and int(q.codes.max()) < 0  # every code stored negative
     wanted = _sixteen_bit_decode(q, unsigned)
@@ -1747,11 +1747,24 @@ def test_sixteen_bit_codes_from_32768_up_decode_and_train_as_the_unsigned_codes_
         (w.float() * upstream).sum().backward()
         for n, p in q.named_parameters():
             torch.testing.assert_close(p.grad, reference[n], rtol=1e-5, atol=1e-6), (dtype, n)
-    codes, counts = vq.reassign(q, torch.randn(2, 8, 4, generator=torch.Generator().manual_seed(3)), alpha=50.0,
-                                cap=1.0)
+    # Re-assignment on one 16-bit table (each table's neighbour gap is 2^32 distances: one is enough here).
+    g = torch.Generator().manual_seed(4)
+    one = vq.FrozenCodes.from_codes(vq.Site(vq.Codebook(dim=2, bits=16)), (8, 4),
+                                    {"codes": torch.randint(32768, 65536, (16,), generator=g),
+                                     "codebook": torch.randn(65536, 2, generator=g), "row_scales": torch.ones(8)})
+    codes, counts = vq.reassign(one, torch.randn(8, 4, generator=g), alpha=50.0, cap=1.0)
     assert codes.dtype == torch.int16 and sum(counts["switched"]) > 0
     moved = vq._index(codes)
     assert int(moved.min()) >= 0 and int(moved.max()) < 65536
+
+
+def test_a_tables_neighbour_gap_taken_in_blocks_is_the_gap_taken_whole(monkeypatch):
+    book = torch.randn(300, 3, generator=torch.Generator().manual_seed(5))
+    apart = (book[:, None] - book[None]).norm(dim=-1) + torch.eye(300) * 1e9
+    whole = float(apart.min(-1).values.median())
+    for elements in (1 << 24, 300 * 7, 1):  # one block, blocks of seven rows with a short last one, a row a block
+        monkeypatch.setattr(vq, "_PICK_ELEMENTS", elements)
+        assert vq._neighbour_gap(book) == pytest.approx(whole, rel=1e-6)
 
 
 def test_codes_outside_the_grid_are_refused_when_given():
