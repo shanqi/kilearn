@@ -182,6 +182,17 @@ def test_an_episode_records_every_call_exactly_and_passes(server, tmp_path):
     assert again == episode
 
 
+def test_a_groups_tries_are_sampled_under_seeds_of_their_own(server, tmp_path):
+    # every try of a group gets the group's seed; the slot moves the seed its calls are sampled under
+    handler, url = server
+    task = toy_tools.tasks("test")[0]
+    for slot in (0, 1, 2):
+        envs.play(toy_tools, task, _policy(url), attempt=slot, seed=11, work_dir=tmp_path)
+    sent = {r["seed"] for r in handler.requests}
+    assert sent == {11, 11 + envs.SEED_STRIDE, 11 + 2 * envs.SEED_STRIDE}
+    assert envs.sampling_seed(11, 2) == 11 + 2 * 9973
+
+
 def test_a_wrong_answer_fails_with_its_reason(server, tmp_path):
     handler, url = server
     handler.wrong = 1

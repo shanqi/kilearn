@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
 
-from kilearn_run.envs import Episode, Grade
+from kilearn_run.envs import Episode, Grade, sampling_seed
 from kilearn_run.serve import Policy, ServeError, chat
 
 __all__ = ["FAMILIES", "MAX_TURNS", "NAME", "SPLITS", "TOOLS", "Task", "cluster", "controls", "evaluate", "evolve", "grade",
@@ -111,7 +111,7 @@ def run(task: Task, policy: Policy, *, attempt: int, seed: int, work_dir: Path) 
     episode = Episode(task=task.id, attempt=attempt, seed=seed, record={"tool_calls": 0, "answer": None})
     try:
         for _ in range(MAX_TURNS):
-            reply, call = chat(policy, messages, tools=TOOLS, extra={"seed": seed})
+            reply, call = chat(policy, messages, tools=TOOLS, extra={"seed": sampling_seed(seed, attempt)})
             episode.calls.append(call)
             messages.append({k: v for k, v in reply.items() if k in ("role", "content", "tool_calls")})
             tool_calls = reply.get("tool_calls") or []

@@ -808,10 +808,12 @@ module kilearn_run.envs
     .to_json(self) -> 'dict[str, Any]'
   OPTIONAL: tuple = ('cluster', 'preflight', 'evolve', 'controls', 'task_errors', 'episode_errors', 'mutations', 'script_options')
   REQUIRED: tuple = ('NAME', 'tasks', 'task_key', 'task_family', 'run', 'grade')
+  SEED_STRIDE: int = 9973
   environment: def kilearn_run.envs.environment(name: 'str') -> 'Environment'
   play: def kilearn_run.envs.play(env: 'Environment', task: 'Any', policy: 'Policy', *, attempt: 'int', seed: 'int', work_dir: 'str | Path') -> 'tuple[Episode, Grade | None]'
   register: def kilearn_run.envs.register(module: 'Environment', *, by: 'str') -> 'None'
   registered: def kilearn_run.envs.registered() -> 'dict[str, str]'
+  sampling_seed: def kilearn_run.envs.sampling_seed(seed: 'int', attempt: 'int') -> 'int'
 
 module kilearn_run.envs.toy_tools
   FAMILIES: tuple = ('add', 'mul', 'nested')
