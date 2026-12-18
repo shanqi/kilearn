@@ -166,7 +166,8 @@ is not built):
   - on a squared loss whose minimum is another set of codes, one call lands on those codes and a capped call
     lowers the loss;
   - a round changes its group's codes and nothing else; the gate takes a round back; refusals;
-  - a layer under `model.recompute_layers` collects the dense gradient a kept forward collects, to the bit;
+  - a layer under `model.recompute_layers` collects the dense gradient a kept forward collects, up to float32
+    rounding (bit for bit on the Linux CPU it was built on; 1-2 ulps apart on an Apple CPU, one thread or more);
   - the mesh's part with a mocked mesh (a rank reporting other codes stops the run);
   - one rank equals two on gloo: the shrunk Qwen 4 fixture, experts in two groups of layers, two rounds with a
     held-out measure. Alone, one rank and two ranks switch the same vectors (960, then 420), report the same
@@ -239,7 +240,7 @@ decode. The options from this file, with what the measurement says about each:
    stacked parameter. transformers has a registry of experts' forwards (`ExpertsInterface`,
    `config._experts_implementation`), which is one way to do it without editing the class.
 3. **Recompute.** `model.recompute_layers` works with held experts as the code is now: a test on the shrunk fixture
-   shows the same gradients to the bit, a forward that keeps under a quarter of what it kept (there, 0.25 MB in place
+   shows the same gradients up to float32 rounding (to the bit on one CPU, 1-2 ulps apart on another), a forward that keeps under a quarter of what it kept (there, 0.25 MB in place
    of 5.4 MB), and a backward that decodes one layer at a time. It does not lower one layer's peak (14.4 GiB at 256
    experts). It removes the 40-layer sum: the model then needs one layer's peak at a time, not 400 GiB. The cost
    is a second forward of every layer in each step, so a second decode.

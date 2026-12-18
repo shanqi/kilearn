@@ -713,10 +713,17 @@ def test_the_memory_report_takes_a_site_map_written_for_the_whole_model(tmp_path
         vq_memory.measure(RELEASE, sites=vq.SiteMap({r".*\.self_attn\.q_proj\.weight": vq.Site(AFF)}), shrunk=True)
 
 
+def _same_but_rounding(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Equal up to float32 rounding: a forward that recomputes in the backward pass sums in another order on some
+    CPUs (bit for bit on one, 1-2 ulps apart on another); a wrong decode is far outside this."""
+    return a.shape == b.shape and torch.allclose(a, b, rtol=1e-5, atol=1e-5 * float(b.abs().max()))
+
+
 def test_a_recomputed_layer_decodes_again_in_the_backward_and_gives_the_same_gradients(tmp_path):
     """`model.recompute_layers` and held experts together, as they are: a layer that recomputes keeps almost nothing
     of its decode through the forward and decodes once more in the backward pass, one layer at a time. The
-    gradients are the kept forward's to the bit; what the forward keeps for the backward is a fraction of it."""
+    gradients are the kept forward's up to float32 rounding; what the forward keeps for the backward is a fraction
+    of it."""
     from torch.profiler import record_function
 
     from kilearn.cli import vq_memory
@@ -746,7 +753,7 @@ def test_a_recomputed_layer_decodes_again_in_the_backward_and_gives_the_same_gra
         spans = vq_memory.traced(step, ("forward", "backward"))
         seen[mode] = spans, {n: p.grad for n, p in model.named_parameters() if p.grad is not None}
     (kept, grads), (again, same) = seen["kept"], seen["recomputed"]
-    assert grads.keys() == same.keys() and grads and all(torch.equal(grads[n], same[n]) for n in grads)
+    assert grads.keys() == same.keys() and grads and all(_same_but_rounding(same[n], grads[n]) for n in grads)
     assert again["forward"]["kept_bytes"] < kept["forward"]["kept_bytes"] / 4
     assert again["all"]["peak_bytes"] < kept["all"]["peak_bytes"]
 
@@ -1617,7 +1624,7 @@ def test_a_round_on_two_ranks_leaves_the_codes_a_round_in_one_process_leaves(tmp
 
 def test_a_layer_that_recomputes_collects_the_dense_gradient_a_kept_forward_collects(tmp_path):
     """With `model.recompute_layers` the decode runs again inside the backward pass, and it is that decode the
-    gradient reaches: one pass counted, the same gradient to the bit."""
+    gradient reaches: one pass counted, the same gradient up to float32 rounding."""
     experts = vq.SiteMap({p: s for p, s in QWEN4_SITES.sites.items() if "experts" in p})
     ids = torch.randint(0, 256, (2, 12), generator=torch.Generator().manual_seed(0))
     seen = {}
@@ -1640,4 +1647,4 @@ def test_a_layer_that_recomputes_collects_the_dense_gradient_a_kept_forward_coll
     assert seen["kept"].keys() == seen["recomputed"].keys() and seen["kept"]
     for name, (gradient, passes) in seen["kept"].items():
         again, counted = seen["recomputed"][name]
-        assert passes == counted == 1 and gradient.abs().sum() > 0 and torch.equal(again, gradient), name
+        assert passes == counted == 1 and gradient.abs().sum() > 0 and _same_but_rounding(again, gradient), name
