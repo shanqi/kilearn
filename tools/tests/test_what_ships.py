@@ -206,11 +206,19 @@ def test_verify_installation_runs_just_the_chosen_file_and_refuses_part_with_fil
 
 
 def test_the_workflow_asks_this_tool_and_gives_each_push_to_main_its_own_run():
-    """t0.yml is wired as decided: `packages` needs the first job and runs on its answer, which is true for every
-    event but a pull request; a push to main is grouped by its commit, so a later merge never replaces its run."""
+    """t0.yml is wired as decided: `packages` needs the first job and builds on its answer, which is true for every
+    event but a pull request; its parts always start (they are required checks, and a matrix job skipped whole reports
+    none of them by name), so every step but the one that passes at once waits on the answer; a push to main is
+    grouped by its commit, so a later merge never replaces its run."""
+    import yaml
+
     workflow = (ROOT / ".github" / "workflows" / "t0.yml").read_text(encoding="utf-8")
     assert "python3 tools/what_ships.py" in workflow
-    assert "    needs: ships\n    if: needs.ships.outputs.ships == 'true'" in workflow
+    packages = yaml.safe_load(workflow)["jobs"]["packages"]
+    assert packages["needs"] == "ships" and "if" not in packages
+    first, *building = packages["steps"]
+    assert first["if"] == "needs.ships.outputs.ships != 'true'" and set(first) == {"name", "if", "run"}
+    assert building and all(step.get("if") == "needs.ships.outputs.ships == 'true'" for step in building)
     assert "github.event_name != 'pull_request'" not in workflow.split("packages:")[1].split("steps:")[0]
     assert "group: t0-${{ github.event_name == 'push' && github.sha || github.ref }}" in workflow
     tests = workflow.split("\n  tests:\n")[1]  # option F: the changed test files, against the wheels
