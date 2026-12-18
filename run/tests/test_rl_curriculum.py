@@ -1,0 +1,223 @@
+"""T0: the curriculum (`kilearn_run.rl.curriculum`) on toy tasks, with a scripted evolver."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+from dataclasses import dataclass
+
+import pytest
+
+from kilearn_run.envs import Grade
+from kilearn_run.rl.curriculum import Curriculum
+from kilearn_run.rl.groups import Signal
+
+pytestmark = pytest.mark.t0
+
+
+@dataclass(frozen=True)
+class T:
+    id: str
+    family: str = "f"
+    behavior: str = "b"
+    difficulty: str = "easy"
+
+
+def tasks(n, families=("f", "g")):
+    return [T(f"t{i}", family=families[i % len(families)]) for i in range(n)]
+
+
+def outcome(cur, task, status, step, failures=()):
+    passed = {"all_pass": 6, "all_fail": 0, "mixed": 3}[status]
+    return cur.record(task, Signal(status, [], [], status == "mixed"), [Grade(k < passed, 0.0) for k in range(6)],
+                      step=step, failures=failures)
+
+
+class Evolver:
+    def __init__(self, broken=()):
+        self.seen_ids, self.made, self.broken = [], 0, set(broken)
+
+    def seen(self, task):
+        self.seen_ids.append(task.id)
+
+    def harder(self, cur, parent):
+        self.made += 1
+        return T(f"{parent.id}+h", family=parent.family, difficulty="hard"), "strictly_harder"
+
+    def replace(self, cur, retired):
+        self.made += 1
+        return T(f"{retired.id}+r", family=retired.family), "same_tier_fallback"
+
+    def diagnose(self, cur, state, *, step):
+        return {"task_id": state.task.id, "step": step, "validation_ok": state.task.id not in self.broken,
+                "top": state.top_failures(3)}
+
+    def summary(self):
+        return {"made": self.made}
+
+
+def test_round_robin_goes_round_skips_graduated_and_recycles_when_all_graduated():
+    ts = tasks(5)
+    cur = Curriculum(ts)
+    assert [t.id for t in cur.draw(3, step=1)] == ["t0", "t1", "t2"]
+    assert [t.id for t in cur.draw(3, step=2)] == ["t3", "t4", "t0"]
+    for step in (3, 4):
+        outcome(cur, ts[1], "all_pass", step)
+    assert cur.graduated("t1") and cur.last_mode("t1") == "round_robin"
+    assert "t1" not in [t.id for t in cur.draw(4, step=5)]
+    for t in ts:
+        for step in (6, 7):
+            outcome(cur, t, "all_pass", step)
+    assert len(cur.active_ids) == 0 and len(cur.draw(5, step=8)) == 5  # every task graduated: all come round again
+    assert [t.id for t in cur.draw(3, exclude={"t0", "t1"}, step=9)] == ["t3", "t4", "t2"]  # the cursor carries on
+
+
+def test_graduation_asks_the_evolver_for_a_harder_task_once():
+    ts = tasks(3)
+    ev = Evolver()
+    cur = Curriculum(ts, evolver=ev)
+    assert ev.seen_ids == ["t0", "t1", "t2"]
+    assert outcome(cur, ts[0], "all_pass", 1) is None
+    made = outcome(cur, ts[0], "all_pass", 2)
+    assert made.id == "t0+h" and cur.states["t0+h"].evolved and not cur.states["t0+h"].fallback
+    assert ev.seen_ids[-1] == "t0+h" and cur.order[-1] == "t0+h"
+    assert ("f", "b", "easy") in cur.mastered
+    assert outcome(cur, ts[0], "all_pass", 3) is None  # already graduated: nothing more
+    assert cur.summary()["evolved_kinds"] == {"strictly_harder": 1} and cur.summary()["made"] == 1
+
+
+def test_a_mixed_group_breaks_the_streak():
+    ts = tasks(2)
+    cur = Curriculum(ts)
+    outcome(cur, ts[0], "all_pass", 1)
+    outcome(cur, ts[0], "mixed", 2)
+    outcome(cur, ts[0], "all_pass", 3)
+    assert not cur.graduated("t0")
+
+
+def test_adaptive_sets_aside_retests_and_retires_a_task_that_never_passes():
+    ts = tasks(4)
+    ev = Evolver()
+    cur = Curriculum(ts, adaptive=True, evolver=ev, quarantine_after=2, retest_every=3, max_retests=2)
+    outcome(cur, ts[0], "all_fail", 1, ["no answer"])
+    assert not cur.states["t0"].quarantined
+    outcome(cur, ts[0], "all_fail", 2, ["no answer", "wrong tool"])
+    st = cur.states["t0"]
+    assert st.quarantined and st.next_retest_step == 5 and "t0" in cur.quarantined_ids
+    assert st.top_failures(1) == ["no answer"] and cur.priority("t0") == 0.02
+    assert "t0" not in cur.active_ids
+    outcome(cur, ts[0], "all_fail", 5)  # first retest fails: tried again after 3 * 2 steps
+    assert st.quarantined and st.retest_count == 1 and st.next_retest_step == 11
+    made = outcome(cur, ts[0], "all_fail", 11)  # second: retired, and replaced
+    assert st.retired and not st.quarantined and made.id == "t0+r" and cur.states["t0+r"].fallback
+    assert [d["action"] for d in cur.zero_diagnostics] == ["quarantined", "retest_failed", "retired_after_retests"]
+    s = cur.summary()
+    assert s["zero_retired_events"] == 1 and s["evolved_zero_replacements"] == 1 and s["retired_zero_tasks"] == 1
+
+
+def test_a_broken_task_is_retired_at_once_and_a_set_aside_task_can_recover():
+    ts = tasks(4)
+    cur = Curriculum(ts, adaptive=True, evolver=Evolver(broken={"t1"}), quarantine_after=1)
+    outcome(cur, ts[1], "all_fail", 1)
+    assert cur.states["t1"].retired and cur.zero_diagnostics[-1]["action"] == "retired_defect"
+    outcome(cur, ts[2], "all_fail", 1)
+    assert cur.states["t2"].quarantined
+    outcome(cur, ts[2], "mixed", 4)
+    assert not cur.states["t2"].quarantined and cur.zero_diagnostics[-1]["action"] == "recovered"
+
+
+def test_max_retests_zero_retires_without_setting_aside():
+    ts = tasks(2)
+    cur = Curriculum(ts, adaptive=True, quarantine_after=1, max_retests=0)
+    assert outcome(cur, ts[0], "all_fail", 1) is None  # no evolver: no replacement
+    assert cur.states["t0"].retired and cur.zero_diagnostics[-1]["action"] == "retired_zero"
+
+
+def test_a_graduated_task_that_fails_again_is_learned_again():
+    ts = tasks(3)
+    cur = Curriculum(ts, adaptive=True)
+    for step in (1, 2):
+        outcome(cur, ts[0], "all_pass", step)
+    assert cur.graduated("t0") and cur.priority("t0") == 0.0
+    outcome(cur, ts[0], "mixed", 3)
+    assert not cur.graduated("t0") and cur.summary()["ungraduated_tasks"] == 1 and not cur.mastered
+
+
+def test_adaptive_draws_are_distinct_repeatable_and_spread_over_modes():
+    def run():
+        ts = tasks(30, families=("a", "b", "c"))
+        cur = Curriculum(ts, adaptive=True, explore=0.25, seed=7)
+        seen = []
+        for step in range(1, 25):
+            drawn = cur.draw(8, step=step)
+            ids = [t.id for t in drawn]
+            assert len(set(ids)) == len(ids)
+            seen.append(ids)
+            for i, t in enumerate(drawn):
+                outcome(cur, t, ("all_pass", "mixed", "all_fail")[(step + i) % 3], step)
+        return seen, cur.summary()
+
+    first, summary = run()
+    assert run()[0] == first
+    assert summary["explore_draws"] > 0 and summary["exploit_draws"] > 0
+    assert summary["observed_explore_fraction"] > 0.15
+
+
+def test_the_same_draws_in_another_process():
+    code = ("from dataclasses import dataclass\nfrom kilearn_run.rl.curriculum import Curriculum\n"
+            "@dataclass(frozen=True)\nclass T:\n id: str\n family: str\n behavior: str = 'b'\n difficulty: str = 'easy'\n"
+            "c = Curriculum([T(f't{i}', 'abc'[i % 3]) for i in range(20)], adaptive=True, seed=3)\n"
+            "print([t.id for s in range(1, 6) for t in c.draw(6, step=s)])")
+    outs = {subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True,
+                           env={"PYTHONHASHSEED": h, "PATH": "/usr/bin:/bin"}).stdout for h in ("1", "99")}
+    assert len(outs) == 1
+
+
+def test_priors_seed_priority_and_bad_ones_are_counted():
+    ts = tasks(4)
+    priors = {"t0": (3, 6), "t1": (0, 6), "t2": "task_hash_mismatch", "t3": (7, 6)}
+    cur = Curriculum(ts, adaptive=True, prior=lambda t: priors.get(t.id), quarantine_after=2)
+    assert cur.priority("t0") == 1.0 and cur.states["t0"].ema_mixed == 0.85
+    assert cur.priority("t1") == 0.12 and cur.states["t1"].ema_mixed == 0.15
+    assert cur.states["t2"].prior_ignored == "task_hash_mismatch"
+    assert cur.states["t3"].prior_ignored == "invalid_counts" and cur.summary()["priors_ignored"] == 2
+    outcome(cur, ts[1], "all_fail", 1)  # never passed before: set aside one group sooner
+    assert cur.states["t1"].quarantined
+
+
+def test_health_floors():
+    ts = tasks(6)
+    cur = Curriculum(ts, adaptive=True)
+    assert cur.health(min_tasks=4) == (True, None)
+    for t in ts[:3]:
+        for step in (1, 2):
+            outcome(cur, t, "all_pass", step)
+    ok, reason = cur.health(min_tasks=4)
+    assert not ok and reason == "active_tasks=3 < floor 4"
+    for t in ts[3:]:
+        if t.family == "g":
+            for step in (1, 2):
+                outcome(cur, t, "all_pass", step)
+    assert cur.health(min_tasks=0) == (False, "active_families=1 < floor 2")
+
+
+def test_an_unknown_task_joins_when_recorded():
+    cur = Curriculum(tasks(2))
+    outcome(cur, T("new"), "mixed", 1)
+    assert cur.order[-1] == "new" and cur.states["new"].groups_seen == 1
+
+
+def test_bad_settings_are_refused():
+    with pytest.raises(ValueError, match="at least one task"):
+        Curriculum([])
+    for kw, match in (({"explore": 0.0}, "explore"), ({"graduated_explore": 1.5}, "graduated_explore"),
+                      ({"quarantine_after": 0}, "quarantine_after"), ({"retest_every": 0}, "retest_every"),
+                      ({"max_retests": -1}, "max_retests")):
+        with pytest.raises(ValueError, match=match):
+            Curriculum(tasks(1), **kw)
+
+
+def test_curriculum_imports_no_torch():
+    code = "import sys, kilearn_run.rl.curriculum; print('torch' in sys.modules)"
+    assert subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                          check=True).stdout.strip() == "False"
