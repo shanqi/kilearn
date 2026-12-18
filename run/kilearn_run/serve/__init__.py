@@ -22,7 +22,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
 
-__all__ = ["Call", "Policy", "ServeError", "chat", "read_completion"]
+__all__ = ["Call", "Policy", "SAMPLING_KEYS", "ServeError", "chat", "complete", "read_completion"]
 
 
 class ServeError(RuntimeError):
@@ -103,42 +103,77 @@ def read_completion(reply: Mapping[str, Any]) -> tuple[list[int] | None, list[in
     return prompt, completion, logprobs, routed
 
 
-def chat(policy: Policy, messages: Sequence[Mapping[str, Any]], *, tools: Sequence[Mapping[str, Any]] | None = None,
-         role: str = "policy", trains: bool | None = None, model: str | None = None,
-         extra: Mapping[str, Any] | None = None) -> tuple[dict[str, Any], Call]:
-    """One chat call to `policy`'s server, with token ids and log-probabilities asked for; the reply's first choice's
-    message and the `Call` it recorded. `model` calls another name on the same server (a helper adapter): such a
-    call records `role` as given and trains only if `trains` says so (default: only the policy's own calls train).
-    Policy calls carry the policy's sampling settings; `extra` adds request fields."""
-    name = model or policy.model
-    own = name == policy.model and role == "policy"
-    body: dict[str, Any] = {"model": name, "messages": list(messages), "logprobs": True, "return_token_ids": True}
-    if own:
-        body.update(policy.sampling)
-    if tools:
-        body["tools"] = list(tools)
-    body.update(extra or {})
-    request = urllib.request.Request(policy.base_url.rstrip("/") + "/chat/completions",
-                                     data=json.dumps(body).encode(), method="POST",
-                                     headers={"Content-Type": "application/json",
-                                              **({"Authorization": f"Bearer {policy.api_key}"} if policy.api_key
-                                                 else {})})
+SAMPLING_KEYS = ("temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty",
+                 "repetition_penalty", "seed", "max_tokens")
+RETRIED = (429, 500, 502, 503, 504)
+_sleep = time.sleep  # tests replace it
+
+
+def _post(target: Policy, body: Mapping[str, Any], *, retries: int) -> dict[str, Any]:
+    """POST a chat request to `target`'s server; a busy or failing server (HTTP 429 or 5xx, a dropped connection)
+    is tried again up to `retries` more times, each later than the last (at most 12 s apart)."""
+    url = target.base_url.rstrip("/")
+    url = url if url.endswith("/chat/completions") else url + "/chat/completions"
+    headers = {"Content-Type": "application/json"}
+    if target.api_key:
+        headers["Authorization"] = f"Bearer {target.api_key}"
+    data = json.dumps(body).encode()
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    for attempt in range(retries + 1):
+        last = attempt == retries
+        try:
+            with opener.open(urllib.request.Request(url, data=data, method="POST", headers=headers),
+                             timeout=target.timeout) as response:
+                return json.loads(response.read())
+        except urllib.error.HTTPError as exc:
+            if last or exc.code not in RETRIED:
+                raise ServeError(f"{body.get('model')}: HTTP {exc.code} {exc.read()[:300]!r}") from exc
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            if last:
+                raise ServeError(f"{body.get('model')}: {exc}") from exc
+        _sleep(min(12.0, 1.5 * 2**attempt))
+    raise AssertionError("unreachable")
+
+
+def complete(target: Policy, body: Mapping[str, Any], *, role: str = "policy", trains: bool = True,
+             capture: bool = True, retries: int = 0) -> tuple[dict[str, Any], Call]:
+    """One non-streaming chat request to `target`'s server, and the `Call` it recorded. The body is sent as given,
+    with `target.model` where it names none, except: `capture` asks for token ids and log-probabilities, and a call
+    that `trains` carries `target.sampling` over anything the body says (a policy step needs the sampler's own
+    distribution) and records `target.version`. A training call must capture."""
+    if trains and not capture:
+        raise ValueError("a call that trains must capture its tokens")
+    sent = {**body, "stream": False}
+    sent.pop("stream_options", None)
+    sent.setdefault("model", target.model)
+    if capture:
+        sent.update(logprobs=True, return_token_ids=True, return_tokens_as_token_ids=True)
+    if trains:
+        sent.update(target.sampling)
     t0 = time.monotonic()
-    try:
-        with urllib.request.urlopen(request, timeout=policy.timeout) as response:
-            reply = json.loads(response.read())
-    except urllib.error.HTTPError as exc:
-        raise ServeError(f"{name}: HTTP {exc.code} {exc.read()[:300]!r}") from exc
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        raise ServeError(f"{name}: {exc}") from exc
-    seconds = time.monotonic() - t0
+    reply = _post(target, sent, retries=retries)
     choices = reply.get("choices") or []
     if not choices:
-        raise ServeError(f"{name}: a reply without choices")
+        raise ServeError(f"{sent['model']}: a reply without choices")
     prompt, completion, logprobs, routed = read_completion(reply)
-    call = Call(prompt_ids=prompt, completion_ids=completion, logprobs=logprobs, role=role,
-                trains=own if trains is None else bool(trains), model=name,
-                served_model=str(reply.get("model", "")), version=policy.version if own else "",
-                finish=choices[0].get("finish_reason"), sampling=dict(policy.sampling) if own else {},
-                routed_experts=routed, usage=dict(reply.get("usage") or {}), seconds=round(seconds, 3))
-    return dict(choices[0].get("message") or {}), call
+    call = Call(prompt_ids=prompt, completion_ids=completion, logprobs=logprobs, role=role, trains=trains,
+                model=str(sent["model"]), served_model=str(reply.get("model", "")),
+                version=target.version if trains else "", finish=choices[0].get("finish_reason"),
+                sampling={k: sent[k] for k in SAMPLING_KEYS if k in sent}, routed_experts=routed,
+                usage=dict(reply.get("usage") or {}), seconds=round(time.monotonic() - t0, 3))
+    return reply, call
+
+
+def chat(policy: Policy, messages: Sequence[Mapping[str, Any]], *, tools: Sequence[Mapping[str, Any]] | None = None,
+         role: str = "policy", trains: bool | None = None, model: str | None = None,
+         extra: Mapping[str, Any] | None = None, retries: int = 0) -> tuple[dict[str, Any], Call]:
+    """One chat call to `policy`'s server, its tokens captured; the reply's first message and its `Call`. `model`
+    calls another name on the same server (a helper adapter): such a call records `role` as given and trains only if
+    `trains` says so (by default only the policy's own calls train, under the policy's sampling). `extra` adds
+    request fields."""
+    name = model or policy.model
+    own = name == policy.model and role == "policy"
+    body: dict[str, Any] = {"model": name, "messages": list(messages), **({"tools": list(tools)} if tools else {}),
+                            **dict(extra or {})}
+    reply, call = complete(policy, body, role=role, trains=own if trains is None else bool(trains), retries=retries)
+    return dict(reply["choices"][0].get("message") or {}), call

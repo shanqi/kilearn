@@ -173,7 +173,7 @@ def test_an_episode_records_every_call_exactly_and_passes(server, tmp_path):
     assert first.logprobs == [-0.25, -0.5, -0.75] and first.finish == "tool_calls"
     assert second.completion_ids == [10, 11] and second.finish == "stop"
     assert all(c.role == "policy" and c.trains and c.version == "policy-a@abc" for c in episode.calls)
-    assert first.sampling == {"temperature": 1.0, "top_p": 1.0}
+    assert first.sampling == {"temperature": 1.0, "top_p": 1.0, "seed": 11}  # what was sent, the seed included
     sent = handler.requests[0]
     assert sent["logprobs"] is True and sent["return_token_ids"] is True and sent["temperature"] == 1.0
     assert sent["seed"] == 11 and sent["model"] == "policy-a"
@@ -228,7 +228,8 @@ def test_reading_a_reply_without_token_ids_gives_none():
 
 
 def test_environments_and_serving_import_no_torch():
-    code = ("import sys, kilearn_run.envs, kilearn_run.serve, kilearn_run.serve.vllm, kilearn_run.serve.routed; "
+    code = ("import sys, kilearn_run.envs, kilearn_run.serve, kilearn_run.serve.vllm, kilearn_run.serve.routed, "
+            "kilearn_run.serve.relay; "
             "print('torch' in sys.modules)")
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True).stdout
     assert out.strip() == "False"
