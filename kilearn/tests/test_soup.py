@@ -215,6 +215,63 @@ def test_on_a_held_base_the_soup_is_written_as_it_serves(tmp_path):
     assert torch.equal(fp.compute(served, ids, precision="bf16"), fp.verify(tmp_path / "soup", written["fingerprint"]))
 
 
+def test_the_factors_soup_keeps_the_rank_and_averages_each_factor(base, tmp_path):
+    """form="factors": A = sum_i w_i A_i and B = sum_i w_i B_i, summed in fp32 in the sources' order, the rank and
+    alpha the sources'. It is the A/B-averaging soup the negative control above tells apart from the exact one."""
+    sources = _sources(base, tmp_path)
+    written, souped = _souped(base, tmp_path, sources, form="factors")
+    assert (written["adapter"]["rank"], written["adapter"]["alpha"]) == (4, 8.0)
+    assert written["lineage"]["soup_form"] == "factors" and len(written["lineage"]["soup"]) == 3
+    stored = load_file(str(tmp_path / "soup" / ka.WEIGHTS_FILE))
+    parts = [load_file(str(s / ka.WEIGHTS_FILE)) for s in sources]
+    for key, t in stored.items():
+        want = parts[0][key].float() * WEIGHTS[0]
+        for w, p in zip(WEIGHTS[1:], parts[1:]):
+            want.add_(p[key].float(), alpha=w)
+        assert torch.equal(t, want)
+    torch.testing.assert_close(_logits(souped), _logits(_ab_averaged(base, sources, WEIGHTS)), rtol=0, atol=2e-5)
+    (tmp_path / "x").mkdir()
+    exact, _ = _souped(base, tmp_path / "x", sources)
+    assert exact["lineage"]["soup_form"] == "exact"
+
+
+def test_on_a_held_base_the_factors_soup_rounds_each_factor_once(tmp_path):
+    """On a bf16 base held in its dtype, each averaged A and B is the fp32 sum of the sources' as they serve, rounded
+    once to bf16: a soup of PEFT folders made the same way gives the same bytes."""
+    model = km.build(tiny_config(), dtype=torch.bfloat16, seed=0)
+    for module in model.modules():
+        if type(module).__name__ in onboard.fp32_modules(model, "bf16"):
+            module.float()
+    kp.hold_base(model.requires_grad_(False), torch.bfloat16)
+    ck.save(model, tmp_path / "base", precision="bf16")
+    sources = []
+    for i in range(3):
+        m, manifest = ck.load(tmp_path / "base", stored_dtypes=True)
+        torch.manual_seed(i + 1)
+        ka.LoRA(("q_proj", "v_proj"), rank=4, alpha=8.0).apply(m)
+        g = torch.Generator().manual_seed(i + 100)
+        with torch.no_grad():
+            for module in ka.adapted_modules(m).values():
+                module.lora_B.weight.copy_(torch.randn(module.lora_B.weight.shape, generator=g) * 0.2)
+        m.requires_grad_(False)
+        ka.save(m, tmp_path / f"a{i}", base_manifest=manifest, precision="bf16")
+        sources.append(tmp_path / f"a{i}")
+    held, manifest = ck.load(tmp_path / "base", stored_dtypes=True)
+    ka.soup(held, sources, WEIGHTS, tmp_path / "soup", base_manifest=manifest, precision="bf16", form="factors")
+    stored = load_file(str(tmp_path / "soup" / ka.WEIGHTS_FILE))
+    parts = [load_file(str(s / ka.WEIGHTS_FILE)) for s in sources]
+    for key, t in stored.items():
+        want = parts[0][key].float() * WEIGHTS[0]
+        for w, p in zip(WEIGHTS[1:], parts[1:]):
+            want.add_(p[key].float(), alpha=w)
+        assert t.dtype == torch.bfloat16 and torch.equal(t, want.bfloat16())
+
+
+def test_an_unknown_soup_form_is_refused(base, tmp_path):
+    with pytest.raises(ValueError, match="form"):
+        _souped(base, tmp_path, _sources(base, tmp_path), form="svd")
+
+
 @pytest.mark.parametrize("weights, match", [
     ((0.5, 0.3, 0.1), "sum to 1"),
     ((0.5, 0.6, -0.1), "positive"),

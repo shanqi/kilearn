@@ -9,7 +9,7 @@ task the same way: whether one recipe beats another is a narrower question than 
 two adapters of one base are right and wrong on many of the same questions.
 
 A base is found by digest: the record of an adapted model's answers names the base its adapter was attached to.
-The interval of a paired gain is a bootstrap over questions, 10,000 resamples. Where a task's questions come in
+The interval of a paired gain is a bootstrap over questions (evals.stats), 10,000 resamples. Where a task's questions come in
 clusters (GSM-Plus: eight rewrites of one question) whole clusters are resampled, since the rewrites of a question
 are right or wrong together more often than not and an interval over single questions would be too narrow.
 """
@@ -22,6 +22,7 @@ from pathlib import Path
 import numpy as np
 from kilearn_run import sources
 from kilearn_run.data.compiled import DatasetError
+from kilearn_run.evals import stats
 from kilearn_run.sources import gsm8k, teacher_answers
 
 __all__ = ["render", "table"]
@@ -69,14 +70,7 @@ def paired(model: dict[str, dict], base: dict[str, dict], task, *, resamples: in
     names = [cluster(i) for i in ids] if cluster else ids
     index = {name: k for k, name in enumerate(dict.fromkeys(names))}
     at = np.array([index[name] for name in names])
-    sums = np.bincount(at, weights=diff, minlength=len(index))
-    sizes = np.bincount(at, minlength=len(index)).astype(np.float64)
-    rng = np.random.default_rng(seed)
-    means = []
-    for start in range(0, resamples, 250):
-        drawn = rng.multinomial(len(index), np.full(len(index), 1 / len(index)), size=min(250, resamples - start))
-        means.append((drawn @ sums) / (drawn @ sizes))
-    low, high = np.quantile(np.concatenate(means), [0.025, 0.975])
+    _, low, high = stats.bootstrap(diff.tolist(), clusters=at.tolist(), resamples=resamples, seed=seed)
     return {"n": len(ids), "clusters": len(index), "gain": float(diff.mean()), "low": float(low), "high": float(high),
             "better": int((diff > 0).sum()), "worse": int((diff < 0).sum())}
 

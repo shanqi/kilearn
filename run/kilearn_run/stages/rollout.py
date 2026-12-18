@@ -3,9 +3,8 @@ and a reward each, collated and packed into kilearn batches, and a trainer that 
 and its optimizer state across rounds, and makes one update a round.
 
 A row is a prompt and what a model sampled after it (`sampled` marks the sampled tokens, which carry loss), with the
-sampler's log-probability of each sampled token and the advantage of its episode. How rows come out of a rollout
-system's own records (its episodes, its tool calls, which tokens it wrote itself) is the caller's: this module
-starts from `Row`s.
+sampler's log-probability of each sampled token and the advantage of its episode. Rows and how an episode's recorded
+calls become them are `kilearn_run.stages.rows` (no torch); this module starts from `Row`s.
 """
 
 from __future__ import annotations
@@ -14,9 +13,8 @@ import dataclasses
 import math
 import random
 import time
-from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Mapping, Sequence
 
 import torch
 from kilearn import advantages as kadv
@@ -24,32 +22,12 @@ from kilearn import signals as ks
 from kilearn.routing import ROUTED
 from kilearn.signals import Batch
 
+from kilearn_run.stages.rows import RoundRows, Row
+
 __all__ = ["ADV", "RLTrainer", "RoundRows", "Row", "SLP", "collate", "load_init_adapter", "pack"]
 
 
 ADV, SLP = "advantages", "sampler_logprobs"
-
-
-@dataclass
-class Row:
-    """One training row: ids, which of them the model sampled, and per sampled token the server's log-probability."""
-
-    ids: list[int]
-    sampled: list[bool]
-    sampler_logprobs: list[float]  # one per sampled token, in order
-    group: str  # the task
-    reward: float
-    episode: int
-    advantage: float = 0.0
-    # The experts a mixture-of-experts sampler chose (kilearn.routing): an integer [len(ids) - 1, layers, k], one entry
-    # per position it ran forward (all but the last), or None. A step replays it, all of its rows or none of them.
-    routing: Any = None
-
-
-@dataclass
-class RoundRows:
-    rows: list[Row]
-    counts: dict = field(default_factory=dict)
 
 
 def collate(rows: Sequence[Row], *, seq_len: int | None = None) -> Batch:
@@ -306,12 +284,24 @@ class RLTrainer:
                                  codec=codec)
 
     def soup(self, sources: Sequence[str | Path], weights: Sequence[float], out_dir: str | Path, *,
-             codec: Mapping | None = None) -> dict:
-        """One adapter whose update is the weighted mean of the `sources`' updates, exactly (kilearn.adapters.soup):
-        adapters on this trainer's base of its adapter's specification, such as its own rounds. Written from the
-        model this trainer holds, whose adapter, optimizer and what trains go on as they were. Returns its manifest."""
+             codec: Mapping | None = None, form: str = "exact") -> dict:
+        """One adapter whose update is the weighted mean of the `sources`' updates, exactly, or of their A and B at
+        their rank (`form`, kilearn.adapters.soup): adapters on this trainer's base of its adapter's specification,
+        such as its own rounds. Written from the model this trainer holds, whose adapter, optimizer and what trains go
+        on as they were. Returns its manifest."""
         from kilearn import adapters as ka
 
         return ka.soup(self.loaded.model, sources, weights, out_dir, base_manifest=self.loaded.manifest,
-                       precision=self.session.precision, codec=codec)
+                       precision=self.session.precision, codec=codec, form=form)
+
+    def load_peft(self, peft_dir: str | Path, *, names=None, targets: str | None = None) -> dict:
+        """Start from a PEFT folder (a server's adapter, under its `names`): copied into this trainer's adapter in
+        place (kilearn.peft.load, refused unless it is exactly that adapter's shape); with a KL against the start,
+        it becomes the reference. Returns load's record."""
+        from kilearn import peft
+
+        record = peft.load(self.loaded.model, peft_dir, names=names or peft.Names(), targets=targets)
+        if self.kl is not None and self.kl.against == "start":
+            self.hold_reference_here()
+        return record
 

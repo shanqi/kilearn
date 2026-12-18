@@ -341,8 +341,8 @@ def save(model: nn.Module, out_dir: str | Path, *, base_manifest: Mapping, preci
 
 def _save(model: nn.Module, out_dir: str | Path, *, base_manifest: Mapping, precision: str, step: int,
           data_sha256: str | None, parent: str | None, codec: Mapping[str, str] | None, train_state: Mapping | None,
-          soup: list[dict] | None = None) -> dict:
-    """save(); for soup(), also the record of the adapters the soup holds (lineage "soup")."""
+          soup: list[dict] | None = None, soup_form: str | None = None) -> dict:
+    """save(); for soup(), also the record of the adapters the soup holds (lineage "soup") and how ("soup_form")."""
     if parent is not None and not isinstance(parent, str):
         raise ValueError("an adapter's parent is the digest of the adapter it continued from, or None")
     codec = ck._codec_identity(codec)
@@ -380,7 +380,7 @@ def _save(model: nn.Module, out_dir: str | Path, *, base_manifest: Mapping, prec
             config=json.loads((tmp / CONFIG_FILE).read_text(encoding="utf-8")), precision=precision,
             lineage={"parent": parent, "base": base_manifest["digest"], "code_sha256": mf.code_sha256(),
                      "data_sha256": data_sha256, "step": step, "trainable": sorted(adapter_state(model)),
-                     **({"soup": soup} if soup is not None else {}),
+                     **({"soup": soup, "soup_form": soup_form} if soup is not None else {}),
                      **({"trained": trained} if resumes_held else {})},
             adapter={"rank": rank, "alpha": alpha, "targets": targets, "moe_layout": "none",
                      "base_compat_key": base_manifest["digest"], **_overrides_info(overrides)},
@@ -889,9 +889,11 @@ def export(model: nn.Module, slot: int, out_dir: str | Path, *, base_manifest: M
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# The soup: one adapter whose update is the weighted mean of several adapters' updates, exactly.
+# The soup: one adapter whose update is the weighted mean of several adapters' updates, exactly, or (at the rank they
+# have) the weighted mean of their factors.
 
 SOUP_WEIGHT_SUM = 1e-6  # how far from 1 the weights may sum
+SOUP_FORMS = ("exact", "factors")
 
 
 def _soup_source(adapter_dir: Path, base_manifest: Mapping) -> tuple[dict, dict[str, torch.Tensor], tuple]:
@@ -915,25 +917,41 @@ def _soup_source(adapter_dir: Path, base_manifest: Mapping) -> tuple[dict, dict[
     return manifest, stored, (tuple(info["targets"]), info["rank"], info["alpha"], overrides)
 
 
+def _weighted(tensors, weights) -> torch.Tensor:
+    """sum_i w_i t_i in fp32, added in the sources' order: the first times its weight, then each next added at its
+    weight (one fused add each), the arithmetic every A and B of a "factors" soup is made by."""
+    total = tensors[0].float() * weights[0]
+    for t, w in zip(tensors[1:], weights[1:]):
+        total.add_(t.float(), alpha=w)
+    return total
+
+
 def soup(model: nn.Module, sources, weights, out_dir: str | Path, *, base_manifest: Mapping, precision: str,
-         codec: Mapping[str, str] | None = None) -> dict:
+         codec: Mapping[str, str] | None = None, form: str = "exact") -> dict:
     """Write one adapter whose update is the weighted mean of the sources' updates, exactly: sum_i w_i B_i A_i.
 
     The sources are adapter artifacts on this base, all of one specification (targets, rank, alpha, overrides), each
     read as it serves (its adapter file, not a resume state's masters). At a module of rank r the soup holds them side
     by side: its A is the sources' A stacked (k r rows), its B the sources' B each times its weight, side by side
     (k r columns), and its alpha k times theirs, so the scale alpha / rank is theirs. Then B A = sum_i w_i B_i A_i, for
-    any sources: checkpoints of one run or separate runs. The price is the rank, k times the sources'. Averaging A and
-    B each on its own keeps the rank but adds the cross terms w_i w_j B_i A_j, so it is the mean of the updates only
-    for checkpoints close together on one run.
+    any sources: checkpoints of one run or separate runs. The price is the rank, k times the sources'.
+
+    `form` "factors" keeps the rank instead: A = sum_i w_i A_i and B = sum_i w_i B_i, each summed in fp32 in the
+    sources' order (_weighted), alpha theirs. Its update (sum_i w_i B_i)(sum_j w_j A_j) is the mean of theirs less
+    (1/2) sum_{i<j} w_i w_j (B_i - B_j)(A_i - A_j): close to it only for checkpoints close together on one run, whose
+    factors share a basis. For separate runs it is not a mean of anything (a LoRA's factors are defined only up to an
+    invertible r x r change of basis); use "exact".
 
     `weights`, one per source, are finite and positive and sum to 1. Each source is verified in full and must be on
     this base; no adapter may appear twice. The model must be exactly that base (save checks it), with no adapter bank
     and no LoRA outside the sources' targets; an adapter it carries on them is back in place once the soup is written.
     The soup is written as save() writes an adapter (step 0, no parent), its lineage naming each source's digest, step
-    and weight ("soup"), and attaches like any adapter. On a base held in its stored dtype it is written in that dtype,
-    as every adapter on it is: each weighted B is rounded once. Returns its manifest.
+    and weight ("soup") and its form ("soup_form"), and attaches like any adapter. On a base held in its stored dtype it
+    is written in that dtype, as every adapter on it is: each weighted B (each A and B of "factors") is rounded once.
+    Returns its manifest.
     """
+    if form not in SOUP_FORMS:
+        raise ValueError(f"a soup's form is one of {SOUP_FORMS}, not {form!r}")
     sources, weights = [Path(s) for s in sources], list(weights)
     if any(isinstance(w, bool) or not isinstance(w, (int, float)) for w in weights):
         raise ValueError("soup weights are numbers")
@@ -975,11 +993,16 @@ def soup(model: nn.Module, sources, weights, out_dir: str | Path, *, base_manife
                     if key not in stored or tuple(stored[key].shape) != shape:
                         raise ValueError(f"{s}: {key} is not a {shape} tensor")
                 parts[ab] = [stored[key] for _, stored, _ in read]
-            lora = LoRALinear(module, k * r, k * a)
+            lora = LoRALinear(module, k * r, k * a) if form == "exact" else LoRALinear(module, r, a)
             lora.train(module.training)
             with torch.no_grad():
-                lora.lora_A.weight.copy_(torch.cat([t.float() for t in parts["lora_A"]], dim=0))
-                lora.lora_B.weight.copy_(torch.cat([w * t.float() for w, t in zip(weights, parts["lora_B"])], dim=1))
+                if form == "exact":
+                    lora.lora_A.weight.copy_(torch.cat([t.float() for t in parts["lora_A"]], dim=0))
+                    lora.lora_B.weight.copy_(torch.cat([w * t.float() for w, t in zip(weights, parts["lora_B"])],
+                                                       dim=1))
+                else:
+                    lora.lora_A.weight.copy_(_weighted(parts["lora_A"], weights))
+                    lora.lora_B.weight.copy_(_weighted(parts["lora_B"], weights))
             for ab in ("lora_A", "lora_B"):
                 getattr(lora, ab).weight.requires_grad_(False)  # nothing trains a soup; written as it serves
             prepared[name] = lora
@@ -990,6 +1013,6 @@ def soup(model: nn.Module, sources, weights, out_dir: str | Path, *, base_manife
             for name, module in prepared.items():
                 _set_module(model, name, module)
             return _save(model, out_dir, base_manifest=base_manifest, precision=precision, step=0, data_sha256=None,
-                         parent=None, codec=codec, train_state=None, soup=record)
+                         parent=None, codec=codec, train_state=None, soup=record, soup_form=form)
         finally:
             _restore_registrations(registrations)
