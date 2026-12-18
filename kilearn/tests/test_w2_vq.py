@@ -415,6 +415,26 @@ def test_stage_optimizer_trains_the_frozen_code_kinds_it_is_given_at_their_rates
         distill.stage_optimizer(model, False, 1e-2, 1e-3, lr_vq={"latents": 1e-3})
 
 
+
+def test_the_parts_of_a_frozen_code_grid_are_not_protected_tensors():
+    """A held parameter's trained parts are on a grid: the protected tensors (norms and the like, trained at
+    `lr_protected`) leave them out, so a stage that trains both puts each part in its own kind's group alone."""
+    from kilearn.w2 import distill
+
+    model = _Tiny()
+    vq.install(model, SITES, signs={"b.weight": w2.seeded_signs(64, 2)})
+    held = {n for names in vq.trained_names(model).values() for n in names}
+    assert held and not held & set(distill.protected_names(model))
+    assert set(distill.protected_names(model)) == {"norm.weight", "norm.bias"}
+    _, opt = distill.stage_optimizer(model, False, 1e-2, 1e-3, lr_protected=1e-5,
+                                     lr_vq={kind: 1e-4 for kind in vq.KINDS})
+    names = {id(p): n for n, p in model.named_parameters()}
+    groups = {g["kind"]: sorted(names[id(p)] for p in g["params"]) for g in opt.param_groups}
+    assert groups["protected"] == ["norm.bias", "norm.weight"]
+    every = [n for g in groups.values() for n in g]
+    assert len(every) == len(set(every)) and held <= set(every)
+
+
 # --- save and load ----------------------------------------------------------------------------------------------
 
 EVERY_SITE = vq.SiteMap({
