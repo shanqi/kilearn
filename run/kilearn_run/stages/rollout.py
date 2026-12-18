@@ -284,12 +284,24 @@ class RLTrainer:
                                  codec=codec)
 
     def soup(self, sources: Sequence[str | Path], weights: Sequence[float], out_dir: str | Path, *,
-             codec: Mapping | None = None) -> dict:
-        """One adapter whose update is the weighted mean of the `sources`' updates, exactly (kilearn.adapters.soup):
-        adapters on this trainer's base of its adapter's specification, such as its own rounds. Written from the
-        model this trainer holds, whose adapter, optimizer and what trains go on as they were. Returns its manifest."""
+             codec: Mapping | None = None, form: str = "exact") -> dict:
+        """One adapter whose update is the weighted mean of the `sources`' updates, exactly, or of their A and B at
+        their rank (`form`, kilearn.adapters.soup): adapters on this trainer's base of its adapter's specification,
+        such as its own rounds. Written from the model this trainer holds, whose adapter, optimizer and what trains go
+        on as they were. Returns its manifest."""
         from kilearn import adapters as ka
 
         return ka.soup(self.loaded.model, sources, weights, out_dir, base_manifest=self.loaded.manifest,
-                       precision=self.session.precision, codec=codec)
+                       precision=self.session.precision, codec=codec, form=form)
+
+    def load_peft(self, peft_dir: str | Path, *, names=None, targets: str | None = None) -> dict:
+        """Start from a PEFT folder (a server's adapter, under its `names`): copied into this trainer's adapter in
+        place (kilearn.peft.load, refused unless it is exactly that adapter's shape); with a KL against the start,
+        it becomes the reference. Returns load's record."""
+        from kilearn import peft
+
+        record = peft.load(self.loaded.model, peft_dir, names=names or peft.Names(), targets=targets)
+        if self.kl is not None and self.kl.against == "start":
+            self.hold_reference_here()
+        return record
 

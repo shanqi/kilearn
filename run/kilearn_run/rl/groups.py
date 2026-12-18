@@ -16,6 +16,9 @@ signal (a mixed group: some tries passed, some failed, under the default rule) o
 - A group that contributes has its tries' calls made into rows (`stages.rows.episode_rows`), each sampled under the
   served policy's model, version and sampling. Any try whose calls are not exact, or that leaves no sampled token,
   makes the group corrupt: the step stops drawing and `StepTries.corrupt` says why (the trainer refuses the round).
+  With `routing`, a call that comes back without usable routing is left out of the rows and counted, not corrupt;
+  the step is corrupt at its end when more than `routing_left_out` of its policy calls were left out so (0 by default:
+  any).
 - The curriculum is told every complete group's outcome (`record`, with a sample of its failure reasons), and may
   return a harder task made from it.
 """
@@ -35,8 +38,8 @@ from kilearn_run.envs import Episode, Grade
 from kilearn_run.serve import Policy
 from kilearn_run.stages.rows import Row, episode_rows
 
-__all__ = ["Curriculum", "Group", "GroupSampler", "Signal", "StepTries", "Try", "drgrpo", "failure_sample",
-           "task_seed"]
+__all__ = ["Curriculum", "Group", "GroupSampler", "Signal", "StepTries", "Try", "attempt", "drgrpo",
+           "failure_sample", "task_seed"]
 
 KINDS = ("ok", "policy_failure", "infra")
 
@@ -94,6 +97,28 @@ class Try:
     retried: list[str] = field(default_factory=list)
 
 
+def attempt(env: ModuleType, task: Any, slot: int, seed: int, policy: Policy, work_dir: str | Path) -> Try:
+    """One try of `task` in `slot` under `seed`: run (an exception is an episode error), classified (the environment's
+    `outcome`, else infra on an error), and graded unless infra; a policy failure never passes."""
+    t0 = time.monotonic()
+    try:
+        episode = env.run(task, policy, attempt=slot, seed=seed, work_dir=Path(work_dir))
+    except Exception as exc:  # noqa: BLE001 - one broken try never ends the step
+        episode = Episode(task=task.id, attempt=slot, seed=seed, error=f"{type(exc).__name__}: {exc}",
+                          seconds=round(time.monotonic() - t0, 3))
+    kind = env.outcome(task, episode) if hasattr(env, "outcome") else ("infra" if episode.error else "ok")
+    if kind not in KINDS:
+        raise ValueError(f"{env.NAME}.outcome returned {kind!r}, not one of {KINDS}")
+    grade = None
+    if kind != "infra":
+        grade = env.grade(task, episode)
+        if kind == "policy_failure" and grade.passed:
+            grade = Grade(passed=False, reward=grade.reward, failures=[*grade.failures, "policy failure: "
+                                                                     f"{episode.error or 'did not finish'}"],
+                          details=grade.details)
+    return Try(task=task.id, slot=slot, seed=seed, episode=episode, grade=grade, kind=kind)
+
+
 @dataclass
 class Group:
     task: str
@@ -146,11 +171,14 @@ class GroupSampler:
     def __init__(self, env: ModuleType, curriculum: Curriculum, *, group_size: int, groups: int,
                  max_draws: int | None = None, infra_retries: int = 2, workers: int = 8, seed: int = 0,
                  signal: Callable[[Any, Sequence[Grade]], Signal] = drgrpo, max_len: int = 24576,
-                 routing: bool = False, work_dir: str | Path = "."):
+                 routing: bool = False, routing_left_out: float = 0.0, work_dir: str | Path = "."):
         if group_size < 2:
             raise ValueError("a group needs at least 2 tries: one try has no baseline")
         if groups < 1:
             raise ValueError("a step needs at least one group")
+        if not 0.0 <= routing_left_out < 1.0:
+            raise ValueError(f"routing_left_out is a share in [0, 1), got {routing_left_out!r}")
+        self.routing_left_out = float(routing_left_out)
         self.env, self.curriculum, self.k, self.groups = env, curriculum, int(group_size), int(groups)
         self.max_draws = max(self.groups, int(max_draws or self.groups))
         self.infra_retries, self.workers, self.seed = int(infra_retries), max(1, int(workers)), int(seed)
@@ -159,24 +187,7 @@ class GroupSampler:
     # -- one try
 
     def _try(self, task: Any, slot: int, seed: int, policy: Policy) -> Try:
-        env = self.env
-        t0 = time.monotonic()
-        try:
-            episode = env.run(task, policy, attempt=slot, seed=seed, work_dir=self.work_dir)
-        except Exception as exc:  # noqa: BLE001 - one broken try never ends the step
-            episode = Episode(task=task.id, attempt=slot, seed=seed, error=f"{type(exc).__name__}: {exc}",
-                              seconds=round(time.monotonic() - t0, 3))
-        kind = env.outcome(task, episode) if hasattr(env, "outcome") else ("infra" if episode.error else "ok")
-        if kind not in KINDS:
-            raise ValueError(f"{env.NAME}.outcome returned {kind!r}, not one of {KINDS}")
-        grade = None
-        if kind != "infra":
-            grade = env.grade(task, episode)
-            if kind == "policy_failure" and grade.passed:
-                grade = Grade(passed=False, reward=grade.reward, failures=[*grade.failures, "policy failure: "
-                                                                         f"{episode.error or 'did not finish'}"],
-                              details=grade.details)
-        return Try(task=task.id, slot=slot, seed=seed, episode=episode, grade=grade, kind=kind)
+        return attempt(self.env, task, slot, seed, policy, self.work_dir)
 
     # -- a step
 
@@ -228,6 +239,12 @@ class GroupSampler:
                         on_group(group)
         out.seconds = round(time.monotonic() - t0, 3)
         out.counts.update(groups=len(out.groups), draws=len(drawn))
+        if self.routing and not out.corrupt:
+            left = out.rows_counts.get("routing_missing", 0) + out.rows_counts.get("routing_mismatch", 0)
+            policy_calls = out.rows_counts.get("policy", 0)
+            if policy_calls and left / policy_calls > self.routing_left_out:
+                out.corrupt.append(f"routing: {left} of the step's {policy_calls} policy calls carry no usable "
+                                   f"routing ({left / policy_calls:.2%}, more than {self.routing_left_out:.2%})")
         return out
 
     def _group(self, task: Any, tries: list[Try], graduated: bool, step: int, policy: Policy,
@@ -251,10 +268,9 @@ class GroupSampler:
                                     sampling=policy.sampling or None, counts=counts)
                 for k, v in counts.items():
                     out.rows_counts[k] = out.rows_counts.get(k, 0) + v
-                bad = {k: counts[k] for k in ROW_PROBLEMS if counts.get(k)}
-                if self.routing and (counts.get("routing_missing") or counts.get("routing_mismatch")):
-                    bad.update(routing_missing=counts["routing_missing"], routing_mismatch=counts["routing_mismatch"])
-                if bad or not rows:
+                routed = {"missing": counts.get("routing_missing", 0), "mismatch": counts.get("routing_mismatch", 0)}
+                bad = {k: counts[k] - routed.get(k, 0) for k in ROW_PROBLEMS if counts.get(k, 0) - routed.get(k, 0)}
+                if bad or (not rows and not any(routed.values())):  # routing left out is the step's to judge
                     group.problems.append(f"{task.id}#{t.slot}: {bad or 'no sampled token'}")
                 for row in rows:
                     row.advantage = advantage

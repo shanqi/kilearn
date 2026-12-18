@@ -14,7 +14,7 @@ several devices (torchrun) while the sampling side stays one process, and either
     NNN/rollout.json, NNN/ROLLED                  sampling: the round's counts; its rows are complete
     NNN/adapter, NNN/step.json, NNN/TRAINED       training: the update and the adapter after it
     NNN/REFUSED, STOP                             either: the round was refused, the run ends
-    soup/adapter, soup/soup.json                  training: the late/mid/early soup, when asked
+    soup/adapter or soup/peft, soup/soup.json     training: the late/mid/early soup, when asked
     done.json                                     sampling: how the run ended
 
 Round r is step r + 1 of the sampler (its task seeds and draws). A round the sampler finds corrupt (a try whose calls
@@ -41,7 +41,8 @@ from kilearn_run.serve import Policy
 from kilearn_run.serve.vllm import Server, step_name
 from kilearn_run.stages.rows import RoundRows, Row
 
-__all__ = ["Folder", "Rollouts", "SOUP_WEIGHTS", "checkpoint_rounds", "cosine_lr", "read_rows", "soup_picks",
+__all__ = ["Folder", "Rollouts", "SOUP_WEIGHTS", "checkpoint_rounds", "cosine_lr", "peft_publisher", "read_rows",
+           "soup_picks",
            "tensor_digest", "train_rounds", "write_rows"]
 
 SOUP_WEIGHTS = (0.50, 0.35, 0.15)  # late, mid, early
@@ -127,18 +128,35 @@ def read_rows(d: Path) -> list[Row]:
 
 
 def tensor_digest(adapter_dir: str | Path) -> str:
-    """sha256 over an adapter folder's tensor files (*.safetensors, by name): the same for the same weights, whatever
-    its manifest says about the step that wrote them."""
-    h = hashlib.sha256()
+    """The digest of an adapter folder's tensors: kilearn.peft.digest (names, dtypes, shapes, bytes; not the header's
+    notes) of each *.safetensors file, by name. The same for the same weights, whatever the step that wrote them."""
+    from kilearn import peft
+
     files = sorted(Path(adapter_dir).rglob("*.safetensors"))
     if not files:
         raise FileNotFoundError(f"{adapter_dir} holds no .safetensors")
+    if len(files) == 1:
+        return peft.digest(files[0])
+    h = hashlib.sha256()
     for p in files:
-        h.update(p.relative_to(adapter_dir).as_posix().encode() + b"\0")
-        with p.open("rb") as f:
-            for chunk in iter(lambda: f.read(1 << 20), b""):
-                h.update(chunk)
+        h.update(p.relative_to(adapter_dir).as_posix().encode() + b"\0" + peft.digest(p).encode())
     return h.hexdigest()
+
+
+def peft_publisher(*, names=None, template: Mapping[str, Any] | None = None, targets: str | None = None,
+                   dtype: str = "bf16", metadata: Mapping[str, str] | None = None,
+                   expected: set[str] | None = None) -> Callable[[Path, Path], dict[str, Any]]:
+    """A `publish` for Rollouts that writes each round's adapter as a PEFT folder a server loads (kilearn.peft.export:
+    verified in full, under the server's `names`, in `dtype`, with `template` as its config); its digest the folder's
+    tensors'."""
+    from kilearn import peft
+
+    def publish(adapter_dir: Path, out_dir: Path) -> dict[str, Any]:
+        info = peft.export(adapter_dir, out_dir, names=names or peft.Names(), template=template, targets=targets,
+                           dtype=dtype, metadata=metadata, expected=expected)
+        return {**info, "dir": info["out_dir"], "digest": info["tensor_sha256"]}
+
+    return publish
 
 
 # ---------------------------------------------------------------------------------------------------------- sampling
@@ -310,7 +328,9 @@ def soup_picks(saved: Sequence) -> tuple:
 
 
 def train_rounds(folder: Folder, trainer, *, rounds: int, lr: float, schedule: Mapping[str, Any] | None = None,
-                 null: bool = False, soup_every: int | None = None, refused: tuple[type[BaseException], ...] = (),
+                 null: bool = False, soup_every: int | None = None, soup_form: str = "exact",
+                 publish: Callable[[Path, Path], Mapping] | None = None,
+                 refused: tuple[type[BaseException], ...] = (),
                  log: Callable[[str], None] = print) -> list[dict]:
     """The training side (module docstring). `trainer` is a kilearn_run.stages.rollout.RLTrainer (or one with its
     step, gap, save and soup). `schedule` ({"warmup", "floor", "rounds"}): round n trains at cosine_lr(made, rounds,
@@ -318,7 +338,14 @@ def train_rounds(folder: Folder, trainer, *, rounds: int, lr: float, schedule: M
     `null` zeroes every advantage (the adapter must not move). `refused` are the exceptions with which the trainer
     refuses a round (kilearn.loop.MismatchRefused): the round is marked REFUSED, the run stops, and it is raised.
     `soup_every`: once the last round is trained, the late, mid and early checkpoints (checkpoint_rounds,
-    soup_picks) are souped 0.50 / 0.35 / 0.15 into soup/adapter."""
+    soup_picks) are souped 0.50 / 0.35 / 0.15 in `soup_form`: "exact" or "factors" into soup/adapter
+    (kilearn.adapters.soup: the mean of their updates at three times the rank, or of their A and B at their rank), or
+    "served": each published as the server takes it (`publish`, by default a bf16 PEFT folder, peft_publisher) into
+    soup/served/NNN, and those folders' A and B averaged into soup/peft (kilearn.peft.soup). "served" averages what
+    was served, rounded as it was; "factors" averages the trainer's own tensors (fp32 where the model keeps a layer in
+    fp32) and rounds once, so the two may differ by a 16-bit step there."""
+    if soup_form not in ("exact", "factors", "served"):
+        raise ValueError(f"a soup's form is exact, factors or served, not {soup_form!r}")
     if soup_every is not None:
         checkpoint_rounds([], soup_every)  # a bad interval is refused before anything runs
     init = folder.init
@@ -371,9 +398,18 @@ def train_rounds(folder: Folder, trainer, *, rounds: int, lr: float, schedule: M
                           "rounds": picked_from}
         else:
             picks = soup_picks(picked_from)
-            written = trainer.soup([folder.round(p) / "adapter" for p in picks], SOUP_WEIGHTS, soup / "adapter")
+            adapters = [folder.round(p) / "adapter" for p in picks]
+            if soup_form == "served":
+                from kilearn import peft
+
+                published = [dict((publish or peft_publisher())(a, soup / "served" / f"{p:03d}"))
+                             for a, p in zip(adapters, picks)]
+                made = peft.soup([d["dir"] for d in published], SOUP_WEIGHTS, soup / "peft")
+                written = {"digest": made["tensor_sha256"], "adapter": {"rank": published[0].get("rank")}}
+            else:
+                written = trainer.soup(adapters, SOUP_WEIGHTS, soup / "adapter", form=soup_form)
             info = {"rounds": list(picks), "steps": [sum(applied[: p + 1]) for p in picks],
-                    "weights": list(SOUP_WEIGHTS), "digest": written.get("digest"),
+                    "weights": list(SOUP_WEIGHTS), "form": soup_form, "digest": written.get("digest"),
                     "rank": (written.get("adapter") or {}).get("rank")}
         _write_json(soup / "soup.json", info)
     return out

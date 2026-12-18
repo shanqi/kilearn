@@ -204,3 +204,39 @@ def test_groups_import_no_torch():
     code = "import sys, kilearn_run.rl.groups; print('torch' in sys.modules)"
     assert subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
                           check=True).stdout.strip() == "False"
+
+
+def test_routing_left_out_is_judged_for_the_step_not_the_group():
+    """With routing, a call without usable routing is left out of the rows and counted. The step is refused at its end
+    only when more than `routing_left_out` of its policy calls were left out so; a try that leaves no row that way is
+    not corrupt."""
+    import numpy as np
+
+    from kilearn_run.serve import routed
+
+    table = routed.encode(np.array([[[0, 1]], [[2, 3]]]))  # 3 ids: 2 positions, 1 layer, top 2
+
+    def calls(lacking):
+        def make(task, attempt):
+            policy_call = dict(prompt_ids=[1, 2], completion_ids=[3 + attempt], logprobs=[-0.5], model="pol",
+                               version="pol@1", sampling={"temperature": 1.0})
+            return [Call(**policy_call, routed_experts=None if (task.id, attempt) in lacking else table)]
+        return make
+
+    tasks = [T(f"t{i}") for i in range(10)]
+    plan = _plan({t.id: [True, False] for t in tasks})
+    one = {("t3", 1)}  # 1 of 20 policy calls: 5%
+    for left_out, corrupt in ((0.0, True), (0.04, True), (0.05, False), (0.5, False)):
+        s = rg.GroupSampler(_env(plan, calls=calls(one)), Fixed(tasks), group_size=2, groups=10, routing=True,
+                            routing_left_out=left_out)
+        out = s.collect(0, POLICY)
+        assert bool(out.corrupt) is corrupt, (left_out, out.corrupt)
+        assert out.rows_counts["routing_missing"] == 1 and out.rows_counts["policy"] == 20
+        assert all(g.status == "mixed" for g in out.groups) and len(out.groups) == 10
+        assert len(out.rows) == 19 or corrupt  # the left-out call's try gives no row; its group still counts
+    assert out.corrupt == [] and [g.rows for g in out.groups if g.task == "t3"][0][0].routing is not None
+    s = rg.GroupSampler(_env(plan, calls=calls(one)), Fixed(tasks), group_size=2, groups=10, routing=True)
+    assert s.collect(0, POLICY).corrupt == ["routing: 1 of the step's 20 policy calls carry no usable routing (5.00%, "
+                                            "more than 0.00%)"]
+    with pytest.raises(ValueError, match="routing_left_out"):
+        rg.GroupSampler(_env(plan), Fixed(tasks), group_size=2, groups=1, routing_left_out=1.0)

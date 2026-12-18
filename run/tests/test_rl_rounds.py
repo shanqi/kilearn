@@ -39,14 +39,20 @@ def test_rows_round_trip_with_and_without_routing(tmp_path):
     assert back[1].routing.tolist() == [[[0, 1]], [[2, 3]]] and back[1].finishes == ["stop"]
 
 
+def tensors_file(path: Path, content: bytes, step: int = 0) -> None:
+    from safetensors.numpy import save_file
+
+    save_file({"w": np.frombuffer(content, dtype=np.uint8).copy()}, str(path), metadata={"step": str(step)})
+
+
 def test_tensor_digest_reads_the_tensors_only(tmp_path):
     a, b = tmp_path / "a", tmp_path / "b"
     for d, step in ((a, 1), (b, 2)):
         d.mkdir()
-        (d / "adapter.safetensors").write_bytes(b"same weights")
+        tensors_file(d / "adapter.safetensors", b"same weights", step)  # the header's notes differ
         (d / "manifest.json").write_text(json.dumps({"step": step}))
     assert rd.tensor_digest(a) == rd.tensor_digest(b)
-    (b / "adapter.safetensors").write_bytes(b"other weights")
+    tensors_file(b / "adapter.safetensors", b"other weights")
     assert rd.tensor_digest(a) != rd.tensor_digest(b)
     (tmp_path / "empty").mkdir()
     with pytest.raises(FileNotFoundError):
@@ -91,7 +97,7 @@ class FakeServer:
 
 def adapter(d: Path, content: bytes) -> Path:
     d.mkdir(parents=True, exist_ok=True)
-    (d / "adapter.safetensors").write_bytes(content)
+    tensors_file(d / "adapter.safetensors", content)
     return d
 
 
@@ -159,8 +165,8 @@ class FakeTrainer:
         self.steps.append((len(rr.rows), round(lr, 6), [r.advantage for r in rr.rows], drop_zero))
         return {"loss": 0.1} if rr.rows else {"skipped": "no row with signal"}
 
-    def soup(self, sources, weights, out):
-        self.souped = ([Path(s).parent.name for s in sources], list(weights))
+    def soup(self, sources, weights, out, *, form="exact"):
+        self.souped = ([Path(s).parent.name for s in sources], list(weights), form)
         adapter(Path(out), b"soup")
         return {"digest": "d", "adapter": {"rank": 12}}
 
@@ -182,14 +188,15 @@ def test_the_training_side_steps_each_round_on_a_schedule_and_soups(tmp_path):
         rolled(folder, r, [] if r == 2 else [row(0), row(1)])
     tr = FakeTrainer()
     out = rd.train_rounds(folder, tr, rounds=6, lr=1.0, schedule={"warmup": 1, "floor": 0.0}, soup_every=1,
-                          log=lambda _: None)
+                          soup_form="factors", log=lambda _: None)
     assert [rec["updates"] for rec in out] == [1, 2, 2, 3, 4, 5]
     assert [s[1] for s in tr.steps][:2] == [1.0, round(rd.cosine_lr(1, 6, 1.0, warmup=1), 6)]
     assert tr.steps[2][1] == tr.steps[3][1]  # a round that made no update does not advance the schedule
     assert "gap" in out[0] and "gap" not in out[1]
     assert all((folder.round(r) / "TRAINED").exists() for r in range(6)) and (folder.init / "TRAINED").exists()
-    assert tr.souped == (["005", "004", "001"], [0.5, 0.35, 0.15])  # of the checkpoints 0, 1, 3, 4, 5
-    assert json.loads((folder.root / "soup" / "soup.json").read_text())["steps"] == [5, 4, 2]
+    assert tr.souped == (["005", "004", "001"], [0.5, 0.35, 0.15], "factors")  # of the checkpoints 0, 1, 3, 4, 5
+    soup = json.loads((folder.root / "soup" / "soup.json").read_text())
+    assert soup["steps"] == [5, 4, 2] and soup["form"] == "factors"
 
 
 def test_null_rounds_zero_advantages_and_a_refused_round_stops_the_run(tmp_path):
@@ -231,7 +238,8 @@ def pg_kind():
     rc._TRAINS_ON.update(held_on)
 
 
-def run_on_cpu(tmp_path, word_tokenizer, tiny_base, tiny_records, *, rounds, lr, null=False):
+def run_on_cpu(tmp_path, word_tokenizer, tiny_base, tiny_records, *, rounds, lr, null=False, publish=None,
+               soup=None):
     """A whole run on CPU (module docstring). Returns the folder, the training log, the trainer's and server's
     log-probability gaps before every update, and the probability of a passing first token, before and after."""
     import torch
@@ -282,10 +290,11 @@ def run_on_cpu(tmp_path, word_tokenizer, tiny_base, tiny_records, *, rounds, lr,
         sampler = GroupSampler(env, Curriculum(env.tasks()), group_size=6, groups=4, max_draws=8, workers=4, seed=3,
                                work_dir=tmp_path)
         ro = rd.Rollouts(folder, sampler, Server(local.base_url), name="pol", served_dir=tmp_path / "served",
-                         sampling={"temperature": 1.0}, reset_cache=True, log=lambda _: None)
+                         sampling={"temperature": 1.0}, reset_cache=True, publish=publish, log=lambda _: None)
         thread = threading.Thread(target=lambda: ro.run(rounds), daemon=True)
         thread.start()
         log = rd.train_rounds(folder, trainer, rounds=rounds, lr=lr, null=null, refused=(loop.MismatchRefused,),
+                              soup_form=soup[0] if soup else "exact", soup_every=soup[1] if soup else None,
                               log=lambda _: None)
         thread.join(timeout=60)
         before, after = p_pass("pol"), p_pass(ro.served["name"])
@@ -308,9 +317,31 @@ def test_a_whole_run_on_cpu_learns(pg_kind, tmp_path, word_tokenizer, tiny_base,
     assert after > before + 0.03, (before, after)  # it learned to start with a passing token
 
 
+def test_a_run_on_cpu_soups_what_it_served(pg_kind, tmp_path, word_tokenizer, tiny_base, tiny_records):
+    """soup_form "served": the late, mid and early rounds published as bf16 PEFT folders and their A and B averaged,
+    exactly as kilearn.peft.soup of those folders does; "factors" of the same rounds, from the trainer's tensors."""
+    from kilearn import peft
+    from safetensors.torch import load_file
+
+    folder, log, _, _, _, _ = run_on_cpu(tmp_path, word_tokenizer, tiny_base, tiny_records, rounds=4, lr=0.01,
+                                         soup=("served", 1))
+    soup = json.loads((folder.root / "soup" / "soup.json").read_text())
+    assert soup["form"] == "served" and soup["rounds"] == [3, 2, 1]
+    served = [folder.root / "soup" / "served" / f"{r:03d}" for r in (3, 2, 1)]
+    peft.soup(served, rd.SOUP_WEIGHTS, tmp_path / "again")
+    assert peft.digest(tmp_path / "again" / peft.WEIGHTS_FILE) == soup["digest"] == peft.digest(
+        folder.root / "soup" / "peft" / peft.WEIGHTS_FILE)
+    assert {str(t.dtype) for t in load_file(str(folder.root / "soup" / "peft" / peft.WEIGHTS_FILE)).values()} == {
+        "torch.bfloat16"}
+
+
 def test_a_null_run_on_cpu_moves_nothing(pg_kind, tmp_path, word_tokenizer, tiny_base, tiny_records):
+    """Also served as PEFT folders (peft_publisher), as a real server takes them: in fp32, so nothing is rounded."""
     folder, log, gaps, local, before, after = run_on_cpu(tmp_path, word_tokenizer, tiny_base, tiny_records,
-                                                         rounds=3, lr=0.01, null=True)
+                                                         rounds=3, lr=0.01, null=True,
+                                                         publish=rd.peft_publisher(dtype="fp32"))
+    assert not (tmp_path / "served" / "step_0000" / "manifest.json").exists()
+    assert (tmp_path / "served" / "step_0000" / "adapter_model.safetensors").exists()
     assert after == before
     served = [json.loads((folder.round(r) / "served.json").read_text()) for r in range(3)]
     assert {s["name"] for s in served} == {"pol-s0000"}  # the same tensors keep the name they were served under

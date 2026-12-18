@@ -104,8 +104,12 @@ class LocalServer:
         model = self.loaded.model
         if name == self.name:
             model.load_state_dict(self.start)
-        elif name in self.adapters:
+        elif name in self.adapters and (Path(self.adapters[name]) / "manifest.json").exists():
             load_init_adapter(model, self.adapters[name], self.loaded.manifest, self.params)
+        elif name in self.adapters:  # a plain PEFT folder, as a server loads one
+            from kilearn import peft
+
+            peft.load(model, self.adapters[name])
         else:
             raise KeyError(name)
         self.current = name
