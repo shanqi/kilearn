@@ -242,6 +242,21 @@ def test_a_script_answers_in_process_with_only_what_its_step_recorded():
     assert script.played == 3 and script.select({"messages": []}) == (1, script.steps[1]) and script.played == 4
 
 
+def test_a_script_answers_what_its_hook_takes_without_moving_over_http_and_in_process():
+    scored = {"object": "chat.completion", "choices": [], "scores": [0.9, 0.1]}
+    script = Script([{"content": "one"}, {"content": "two"}],
+                    answer=lambda body: scored if "options" in body else None)
+    reply, call = script.call({"messages": [], "options": ["a", "b"]})
+    assert reply == scored and call.usage == {} and script.played == 0
+    with script:
+        req = urllib.request.Request(script.base_url + "/chat/completions", method="POST",
+                                     data=json.dumps({"messages": [], "options": ["a"]}).encode())
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            assert json.loads(resp.read()) == scored
+        assert script.reply({"messages": []})["choices"][0]["message"]["content"] == "one"
+    assert len(script.requests) == 3 and script.played == 1
+
+
 def test_a_routed_script_reads_the_latest_user_turn_that_has_words():
     script = Script([{"match_user": "alpha", "content": "A"}, {"match_user": "beta", "content": "B"}])
     messages = [{"role": "user", "content": "beta"}, {"role": "user", "content": None}]

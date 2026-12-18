@@ -1106,7 +1106,7 @@ module kilearn_run.serve.routed
   encode: def kilearn_run.serve.routed.encode(raw: 'Any') -> 'str'
 
 module kilearn_run.serve.scripted
-  Script: class kilearn_run.serve.scripted.Script(object)(steps: 'Sequence[Step]', *, model: 'str' = 'script', user_text: 'Callable[[str], str]' = <function Script.<lambda>>, render: 'Callable[[Mapping[str, Any], Sequence[Mapping[str, Any]]], Mapping[str, Any]] | None' = None)
+  Script: class kilearn_run.serve.scripted.Script(object)(steps: 'Sequence[Step]', *, model: 'str' = 'script', user_text: 'Callable[[str], str]' = <function Script.<lambda>>, render: 'Callable[[Mapping[str, Any], Sequence[Mapping[str, Any]]], Mapping[str, Any]] | None' = None, answer: 'Callable[[Mapping[str, Any]], Mapping[str, Any] | None] | None' = None)
     .base_url: property
     .call(self, body: 'Mapping[str, Any]') -> 'tuple[dict[str, Any], Call]'
     .close(self) -> 'None'

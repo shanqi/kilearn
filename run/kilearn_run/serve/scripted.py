@@ -19,7 +19,9 @@ the same reply, and a `Call` holding only what the step recorded (a step that re
 
 `user_text` reads the user's own words out of a user message (a project whose prompts wrap the user's words in an
 envelope strips it here); `render` fills a step from the conversation before it is sent (placeholders a script cannot
-know ahead, such as ids a tool returned).
+know ahead, such as ids a tool returned). `answer` takes the requests a script answers itself rather than with a step
+(a program that also asks its model things no script plays, such as scoring a list of options): it sees every request
+first, and a reply it returns (a chat completion as JSON) is sent as it is, the script not moving; None plays a step.
 """
 
 from __future__ import annotations
@@ -53,8 +55,10 @@ class Script:
 
     def __init__(self, steps: Sequence[Step], *, model: str = "script",
                  user_text: Callable[[str], str] = lambda s: s,
-                 render: Callable[[Mapping[str, Any], Sequence[Mapping[str, Any]]], Mapping[str, Any]] | None = None):
+                 render: Callable[[Mapping[str, Any], Sequence[Mapping[str, Any]]], Mapping[str, Any]] | None = None,
+                 answer: Callable[[Mapping[str, Any]], Mapping[str, Any] | None] | None = None):
         self.steps, self.model, self.user_text, self.render = list(steps), model, user_text, render
+        self.answer = answer
         self.routed = any(isinstance(s, Mapping) and "match_user" in s for s in self.steps)
         self.requests: list[dict[str, Any]] = []
         self._turn, self._lock, self._httpd = 0, threading.Lock(), None
@@ -114,11 +118,14 @@ class Script:
                            logprobs=recorded.get("completion_logprobs"), trains=False,
                            model=str(body.get("model") or self.model), served_model=self.model,
                            finish=recorded.get("finish_reason"), routed_experts=recorded.get("routed_experts"),
-                           usage=dict(reply["usage"]))
+                           usage=dict(reply.get("usage") or {}))
 
     def _answer(self, body: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
         with self._lock:
             self.requests.append(dict(body))
+        own = self.answer(body) if self.answer is not None else None
+        if own is not None:
+            return dict(own), {}
         index, step = self.select(body)
         raw = step(body, index) if callable(step) else (step or {})
         if raw.get("delay_ms"):
