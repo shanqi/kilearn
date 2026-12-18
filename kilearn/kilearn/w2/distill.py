@@ -19,6 +19,7 @@ import json
 import math
 import shutil
 from pathlib import Path
+from typing import Mapping
 
 import torch
 from safetensors import safe_open
@@ -36,6 +37,7 @@ from kilearn import params as kp
 from kilearn import signals as ks
 from kilearn import teacher as kt
 from kilearn import w2
+from kilearn.w2 import vq
 
 __all__ = ["CODES_FILE", "CodeLog", "GATHERED_FILE", "GATHERED_WEIGHTS", "WeightAverage", "angle_count", "assemble",
            "codes_changed", "confidence", "evaluate", "gather_student", "memory", "mesh_memory", "offset_line",
@@ -503,7 +505,8 @@ def protected_names(model: nn.Module) -> tuple[str, ...]:
     """The parameters that are on no grid and are not a vocabulary table: norms, the linear-attention block's
     small projections, its convolution and its decay. They stay in fp32 under every contract."""
     grid = set(w2.scale_names(model) + w2.latent_names(model) + w2.table_scale_names(model) + w2.table_latent_names(model)
-               + w2.sign_latent_names(model) + w2.angle_names(model) + w2.offset_names(model))
+               + w2.sign_latent_names(model) + w2.angle_names(model) + w2.offset_names(model)
+               + tuple(n for names in vq.trained_names(model).values() for n in names))
     entry = onboard.TABLES.get(km.architecture(model), {})
     plain = {id(model.get_submodule(name).weight) for name in entry.values()}
     return tuple(sorted(n for n, p in model.named_parameters() if n not in grid and id(p) not in plain))
@@ -511,7 +514,8 @@ def protected_names(model: nn.Module) -> tuple[str, ...]:
 
 def stage_optimizer(model: nn.Module, frozen: bool, lr_scale: float, lr_latent: float, fused: bool = False, *,
            lr_table: float | None = None, lr_protected: float | None = None, lr_signs: float | None = None,
-           lr_rotation: float | None = None, rotation: str = "basis", lr_offset: float | None = None):
+           lr_rotation: float | None = None, rotation: str = "basis", lr_offset: float | None = None,
+           lr_vq: Mapping[str, float] | None = None):
     """A stage's parameter choice and its optimizer: scales alone while the codes are held, latents with them
     after — the two-bit linears' and, where the tables are on a grid, the tables' (at `lr_table`, or the latent
     rate). With `lr_protected` the protected tensors train in both stages, at that rate. With `lr_signs` the
@@ -524,7 +528,12 @@ def stage_optimizer(model: nn.Module, frozen: bool, lr_scale: float, lr_latent: 
     into new tensors: one more copy of the trained weights at each step, which on a 9B was the run's peak (145 GB
     where the weights, gradients and moments are 119). So the optimizer goes tensor by tensor (`foreach=False`),
     the implementation every CPU run uses, the same arithmetic with one tensor's temporaries at a time. `fused` is
-    torch's single-kernel AdamW instead."""
+    torch's single-kernel AdamW instead.
+    With `lr_vq` the parts of the frozen-code grids (`kilearn.w2.vq`) train, each kind it names (`vq.KINDS`) at
+    its own rate, in both stages: their codes are held from the start, so there is no latent stage for them. A
+    kind it leaves out stays where the start put it; a group's `kind` is `vq_<kind>`."""
+    if lr_vq is not None and sorted(set(lr_vq) - set(vq.KINDS)):
+        raise ValueError(f"unknown frozen-code kinds {sorted(set(lr_vq) - set(vq.KINDS))}; known: {list(vq.KINDS)}")
     if lr_signs is not None and not frozen and not w2.sign_latent_names(model):  # a resumed run's are loaded
         w2.train_signs(model)
     if lr_rotation is not None and not frozen and not w2.angle_names(model):
@@ -536,6 +545,8 @@ def stage_optimizer(model: nn.Module, frozen: bool, lr_scale: float, lr_latent: 
               ("signs", () if frozen or lr_signs is None else w2.sign_latent_names(model), lr_signs),
               ("rotation", () if frozen or lr_rotation is None else w2.angle_names(model), lr_rotation),
               ("offset", () if lr_offset is None else w2.offset_names(model), lr_offset)]
+    held = vq.trained_names(model) if lr_vq else {}
+    chosen += [(f"vq_{kind}", held[kind], lr) for kind, lr in (lr_vq or {}).items()]
     params = kp.Subset(tuple(name for _, names, _ in chosen for name in names))
     params.apply(model)
     # Each group says what it holds (`kind`, saved with the optimizer's state): the offsets' rate has a schedule of

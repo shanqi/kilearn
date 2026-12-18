@@ -36,7 +36,7 @@ from kilearn import loop
 from kilearn.signals import Batch, Signal
 
 __all__ = ["full_state", "gather", "join", "leave", "load_optimizer_shards", "local", "optimizer_shards", "rank",
-           "reshard", "rows", "shard", "sharded", "share", "step", "total", "world"]
+           "reshard", "rows", "shard", "sharded", "share", "step", "total", "total_", "world"]
 
 
 # Two ranks' weights for one signal are "the same" within float32 summation of their per-token weights: the weights
@@ -107,7 +107,12 @@ def shard(model: nn.Module, blocks: Iterable[nn.Module], mesh: DeviceMesh) -> No
     """Shard every parameter of `model` across the mesh, in place: each of `blocks` (the decoder's layers) is its own
     group, gathered for its own forward and freed after it, and whatever is left (embedding, head, final norm) is
     one group at the root. Call it after the model is whole on this rank's device, with its two-bit graph installed,
-    and before the optimizer is built: the parameters the optimizer must hold are the shards."""
+    and before the optimizer is built: the parameters the optimizer must hold are the shards.
+
+    Parameters held on frozen-code grids (kilearn/w2/vq.py) are installed first as well. The trained parts of a held
+    parameter (tables, scales, minimums, angles) are parameters of the block that owns it, so they are sharded with
+    that block and gathered whole for its forward, where they are decoded. Its codes and signs are buffers: whole
+    on every rank, and the same on every rank, since every rank installs the same start."""
     blocks = list(blocks)
     if not blocks:
         raise ValueError("a model is sharded block by block; give its decoder layers")
@@ -136,6 +141,14 @@ def total(values: Sequence[float] | torch.Tensor, mesh: DeviceMesh, op=dist.Redu
     out = torch.as_tensor(values, dtype=torch.float64).detach().clone().to(kind)
     dist.all_reduce(out, op=op, group=mesh.get_group())
     return out.cpu()
+
+
+def total_(tensor: torch.Tensor, mesh: DeviceMesh, op=dist.ReduceOp.SUM) -> torch.Tensor:
+    """`tensor` reduced over every rank in place, in its own dtype on its own device: `total` for what is too large
+    to copy (a dense gradient). A collective: every rank calls it at the same point with a tensor of the same shape,
+    and every rank is left holding the same values."""
+    dist.all_reduce(tensor, op=op, group=mesh.get_group())
+    return tensor
 
 
 def step(model: nn.Module, run: loop.Run, micro_batches: Sequence[Batch], signals: Sequence[Signal],
@@ -197,7 +210,8 @@ def rows(tensor: torch.Tensor, mesh: DeviceMesh) -> slice:
     """The rows (first dimension) of a parameter of a sharded model that this rank holds: a parameter is cut along
     its first dimension into `world` consecutive chunks, as `torch.chunk` cuts, and rank r holds the r-th. All of
     it for a tensor that is not sharded. For what a rank must do to its own part with a buffer that is whole on
-    every rank (the held codes of a frozen-code stage)."""
+    every rank (the held codes of a frozen-code stage; the codes of a stacked parameter on a frozen-code grid,
+    whose tables are cut by expert)."""
     if not isinstance(tensor, DTensor):
         return slice(0, tensor.shape[0])
     n, chunk = tensor.shape[0], -(-tensor.shape[0] // world(mesh))

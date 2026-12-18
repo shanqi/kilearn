@@ -44,7 +44,7 @@ module kilearn.checkpoint
   load: def kilearn.checkpoint.load(artifact_dir: 'str | Path', *, stored_dtypes: 'bool' = False, device: 'str | torch.device | None' = None) -> 'tuple[nn.Module, dict]'
   load_train_state: def kilearn.checkpoint.load_train_state(artifact_dir: 'str | Path', *, restore_rng: 'bool' = False) -> 'dict'
   restore_rng_state: def kilearn.checkpoint.restore_rng_state(state: 'Mapping[str, Any]') -> 'None'
-  save: def kilearn.checkpoint.save(model: 'nn.Module', out_dir: 'str | Path', *, precision: 'str', parent: 'str | None' = None, base: 'str | None' = None, step: 'int' = 0, trainable: 'list[str] | None' = None, data_sha256: 'str | None' = None, train_state: 'Mapping[str, Any] | None' = None, codec: 'Mapping[str, str] | None' = None) -> 'dict'
+  save: def kilearn.checkpoint.save(model: 'nn.Module', out_dir: 'str | Path', *, precision: 'str', parent: 'str | None' = None, base: 'str | None' = None, step: 'int' = 0, trainable: 'list[str] | None' = None, data_sha256: 'str | None' = None, train_state: 'Mapping[str, Any] | None' = None, codec: 'Mapping[str, str] | None' = None, frozen_codes: 'Mapping[str, Any] | None' = None) -> 'dict'
   verify: def kilearn.checkpoint.verify(artifact_dir: 'str | Path', *, mode: 'str' = 'full') -> 'dict'
   write_atomically: def kilearn.checkpoint.write_atomically(out_dir: 'str | Path', write: 'Callable[[Path], dict]', *, manifest_file: 'str' = 'kiln_manifest.json') -> 'dict'
 
@@ -58,6 +58,13 @@ module kilearn.cli.check_engine
 
 module kilearn.cli.onboard
   main: def kilearn.cli.onboard.main() -> 'int'
+
+module kilearn.cli.vq_memory
+  DEFAULT_SITES: SiteMap
+  main: def kilearn.cli.vq_memory.main(argv: 'list[str] | None' = None) -> 'int'
+  measure: def kilearn.cli.vq_memory.measure(release: 'str', *, sites: 'vq.SiteMap | None' = None, experts: 'int | None' = None, tokens: 'int' = 32, seed: 'int' = 0, shrunk: 'bool' = False, dtype: 'str' = 'float32', decode: 'str' = 'float32') -> 'dict[str, Any]'
+  moe_layer: def kilearn.cli.vq_memory.moe_layer(release: 'str', *, experts: 'int | None' = None, shrunk: 'bool' = False) -> 'tuple[nn.Module, str, Any]'
+  traced: def kilearn.cli.vq_memory.traced(run: 'Callable[[], Any]', spans: 'tuple[str, ...]' = ()) -> 'dict[str, dict[str, int]]'
 
 module kilearn.cli.w2_export
   main: def kilearn.cli.w2_export.main() -> 'int'
@@ -170,6 +177,7 @@ module kilearn.mesh
   share: def kilearn.mesh.share(index: 'torch.Tensor', mesh: 'DeviceMesh') -> 'torch.Tensor'
   step: def kilearn.mesh.step(model: 'nn.Module', run: 'loop.Run', micro_batches: 'Sequence[Batch]', signals: 'Sequence[Signal]', optimizer: 'torch.optim.Optimizer', mesh: 'DeviceMesh', *, max_grad_norm: 'float | None' = None) -> 'loop.StepMetrics'
   total: def kilearn.mesh.total(values: 'Sequence[float] | torch.Tensor', mesh: 'DeviceMesh', op=<RedOpType.SUM: 0>) -> 'torch.Tensor'
+  total_: def kilearn.mesh.total_(tensor: 'torch.Tensor', mesh: 'DeviceMesh', op=<RedOpType.SUM: 0>) -> 'torch.Tensor'
   world: def kilearn.mesh.world(mesh: 'DeviceMesh') -> 'int'
 
 module kilearn.model
@@ -191,6 +199,7 @@ module kilearn.model
 module kilearn.onboard
   DECLARATIONS: dict
   Declaration: class kilearn.onboard.Declaration(object)(ignored: 'Mapping[str, str]' = <factory>, mirrors: 'Mapping[str, str]' = <factory>, fixed: 'Mapping[str, Any]' = <factory>, drop: 'Mapping[str, str]' = <factory>, rename: 'Mapping[str, str]' = <factory>, fp32_modules: 'Mapping[str, str]' = <factory>) -> None
+  FROZEN_CODES: dict
   HEADS: dict
   HOST_RESIDENT: dict
   LOWERED_IN_ISLANDS: dict
@@ -207,6 +216,7 @@ module kilearn.onboard
   contract_entry: def kilearn.onboard.contract_entry(precision: 'str') -> 'dict | None'
   extend: def kilearn.onboard.extend(name: 'str', *, by: 'str', ignored: 'Mapping[str, str] | None' = None, fixed: 'Mapping[str, Any] | None' = None) -> 'None'
   fp32_modules: def kilearn.onboard.fp32_modules(model: 'nn.Module', precision: 'str' = 'fp32') -> 'tuple[str, ...]'
+  frozen_code_sites: def kilearn.onboard.frozen_code_sites(model: 'nn.Module', sites) -> 'dict'
   gate: def kilearn.onboard.gate(checkpoint: 'str | Path', precision: 'str', *, source: 'str', records: 'Path | None' = None, write: 'bool' = True) -> 'dict'
   head_split: def kilearn.onboard.head_split(model: 'nn.Module') -> 'tuple[nn.Module, nn.Module, float | None]'
   host_resident: def kilearn.onboard.host_resident(model: 'nn.Module') -> 'tuple[str, ...]'
@@ -471,7 +481,7 @@ module kilearn.w2.distill
   shards_file: def kilearn.w2.distill.shards_file(rank: 'int') -> 'str'
   sign_count: def kilearn.w2.distill.sign_count(model: 'nn.Module') -> 'int'
   signs_flipped: def kilearn.w2.distill.signs_flipped(model: 'nn.Module', mesh=None) -> 'int | None'
-  stage_optimizer: def kilearn.w2.distill.stage_optimizer(model: 'nn.Module', frozen: 'bool', lr_scale: 'float', lr_latent: 'float', fused: 'bool' = False, *, lr_table: 'float | None' = None, lr_protected: 'float | None' = None, lr_signs: 'float | None' = None, lr_rotation: 'float | None' = None, rotation: 'str' = 'basis', lr_offset: 'float | None' = None)
+  stage_optimizer: def kilearn.w2.distill.stage_optimizer(model: 'nn.Module', frozen: 'bool', lr_scale: 'float', lr_latent: 'float', fused: 'bool' = False, *, lr_table: 'float | None' = None, lr_protected: 'float | None' = None, lr_signs: 'float | None' = None, lr_rotation: 'float | None' = None, rotation: 'str' = 'basis', lr_offset: 'float | None' = None, lr_vq: 'Mapping[str, float] | None' = None)
   take_targets: def kilearn.w2.distill.take_targets(teacher_dir: 'str | Path', rows_path: 'str | Path', out: 'str | Path', *, k: 'int' = 128, temperature: 'float' = 1.0, batch_rows: 'int' = 8, device: 'str' = 'cpu') -> 'dict'
   teacher_slice: def kilearn.w2.distill.teacher_slice(teacher: 'ks.Teacher | kt.Stored', index: 'torch.Tensor', device) -> 'ks.Teacher'
   write_gathered: def kilearn.w2.distill.write_gathered(folder: 'str | Path', state: 'dict[str, torch.Tensor]', recorded: 'dict') -> 'None'
@@ -518,6 +528,49 @@ module kilearn.w2.sft
   read_chat: def kilearn.w2.sft.read_chat(rows_path: 'str | Path', mask_path: 'str | Path') -> 'ChatRows'
   train: def kilearn.w2.sft.train(args) -> 'list[dict]'
   write_mask: def kilearn.w2.sft.write_mask(path: 'str | Path', rows: 'torch.Tensor', trained: 'torch.Tensor', length: 'torch.Tensor', part: 'torch.Tensor', parts: 'tuple[str, ...]') -> 'dict'
+
+module kilearn.w2.vq
+  Affine: class kilearn.w2.vq.Affine(object)(bits: 'int', group: 'int') -> None
+    .name: property
+  Codebook: class kilearn.w2.vq.Codebook(object)(dim: 'int' = 2, bits: 'int' = 6, axis: 'int' = 0, rows_per_table: 'int | None' = None) -> None
+    .entries: property
+    .name: property
+    .tables(self, out_features: 'int') -> 'int | None'
+  FrozenCodes: class kilearn.w2.vq.FrozenCodes(torch.nn.modules.module.Module)(site: 'Site', shape: 'tuple[int, ...]', *, signs: 'torch.Tensor | None' = None)
+    .collect(self, on: 'bool' = True) -> 'None'
+    .collected(self) -> 'tuple[torch.Tensor | None, int]'
+    .fit(cls, weight: 'torch.Tensor', site: 'Site', *, signs: 'torch.Tensor | None' = None, seed: 'int' = 0) -> "'FrozenCodes'": classmethod
+    .forward(self, dtype: 'torch.dtype | None' = None) -> 'torch.Tensor'
+    .from_codes(cls, site: 'Site', shape: 'tuple[int, ...]', tensors: 'Mapping[str, torch.Tensor]') -> "'FrozenCodes'": classmethod
+    .kept(self) -> 'dict[str, torch.Tensor]'
+    .stored(self, dtype: 'torch.dtype' = torch.float32) -> 'torch.Tensor'
+  KINDS: tuple = ('affine_scales', 'affine_mins', 'codebook', 'row_scales', 'rotation')
+  Reassignment: class kilearn.w2.vq.Reassignment(object)(model: 'nn.Module', groups: 'Sequence[Sequence[str]]', *, alpha: 'float', cap: 'float', gradient: 'str' = 'rms', measure: 'Callable[[], float] | None' = None, noise: 'float' = 0.0, mesh=None, turn: 'int' = 0)
+    .collect(self) -> 'None'
+    .discard(self) -> 'None'
+    .round(self) -> 'dict[str, Any]'
+  Rotation: class kilearn.w2.vq.Rotation(object)(block: 'int', trainable: 'bool' = True, per_expert: 'bool' = False) -> None
+    .width(self, in_features: 'int') -> 'int'
+  Site: class kilearn.w2.vq.Site(object)(grid: 'Affine | Codebook', rotation: 'Rotation | None' = None, storage: 'Storage | None' = None) -> None
+    .name: property
+  SiteMap: class kilearn.w2.vq.SiteMap(object)(sites: 'Mapping[str, Site]')
+    .describe(self) -> 'dict[str, str]'
+    .from_record(cls, record: 'Mapping[str, Any]') -> "'SiteMap'": classmethod
+    .select(self, model: 'nn.Module') -> 'dict[str, Site]'
+    .to_record(self) -> 'dict[str, Any]'
+  Storage: class kilearn.w2.vq.Storage(object)(dtype: 'str' = 'float16', flush_below: 'float' = 0.0, scale_floor: 'float' = 0.0) -> None
+    .kept(self, values: 'torch.Tensor', *, scale: 'bool' = False) -> 'torch.Tensor'
+    .name: property
+  check: def kilearn.w2.vq.check(model: 'nn.Module', sites: 'SiteMap') -> 'None'
+  decode_in: def kilearn.w2.vq.decode_in(model: 'nn.Module', dtype: 'torch.dtype', names: 'Sequence[str] | None' = None) -> 'tuple[str, ...]'
+  frozen: def kilearn.w2.vq.frozen(model: 'nn.Module') -> 'dict[str, FrozenCodes]'
+  grid_bits: def kilearn.w2.vq.grid_bits(model: 'nn.Module') -> 'float'
+  install: def kilearn.w2.vq.install(model: 'nn.Module', sites: 'SiteMap', *, signs: 'Mapping[str, torch.Tensor] | None' = None, codes: 'Mapping[str, Mapping[str, torch.Tensor]] | None' = None, seed: 'int' = 0, fit: 'bool' = True) -> 'tuple[str, ...]'
+  param_groups: def kilearn.w2.vq.param_groups(model: 'nn.Module', rates: 'Mapping[str, float]') -> 'list[dict]'
+  reassign: def kilearn.w2.vq.reassign(q: 'FrozenCodes', grad: 'torch.Tensor', *, alpha: 'float', cap: 'float', parts: 'Mapping[str, torch.Tensor] | None' = None) -> 'tuple[torch.Tensor, dict[str, list[int]]]'
+  rotation_moved: def kilearn.w2.vq.rotation_moved(model: 'nn.Module', mesh=None) -> 'float'
+  to_plain: def kilearn.w2.vq.to_plain(model: 'nn.Module') -> 'tuple[str, ...]'
+  trained_names: def kilearn.w2.vq.trained_names(model: 'nn.Module') -> 'dict[str, tuple[str, ...]]'
 
 module kilearn_cloud
   ArtifactRef: class kilearn_cloud.ArtifactRef(kilearn_cloud.Document)(value: 'dict')

@@ -24,6 +24,7 @@ from kilearn import model as km
 from kilearn import onboard
 from kilearn import params as kp
 from kilearn import w2
+from kilearn.w2 import vq
 
 __all__ = ["WEIGHTS_FILE", "capture_rng_state", "load", "load_train_state", "restore_rng_state", "save", "verify",
            "write_atomically"]
@@ -31,6 +32,7 @@ __all__ = ["WEIGHTS_FILE", "capture_rng_state", "load", "load_train_state", "res
 
 WEIGHTS_FILE = "model.safetensors"
 TRAIN_STATE_FILE = "kiln_train_state.pt"
+FROZEN_CODES_FILE = "kiln_frozen_codes.json"  # the site map of a model held on frozen-code grids (vq.SiteMap.to_record)
 
 
 def capture_rng_state() -> dict:
@@ -136,6 +138,7 @@ def save(
     data_sha256: str | None = None,
     train_state: Mapping[str, Any] | None = None,
     codec: Mapping[str, str] | None = None,
+    frozen_codes: Mapping[str, Any] | None = None,
 ) -> dict:
     """Write tensors, config, precision-bound fingerprint and optional verified resume state, manifest last.
 
@@ -143,8 +146,13 @@ def save(
     preserves the caller's global RNG state; opt into restoring it with load_train_state(..., restore_rng=True).
     `codec` is the identity of the tokenizer and template the model was trained with (kilearn.codec.Codec.identity):
     recorded on every kind, so a compiled set and the artifact it trains can be checked to agree.
+    `frozen_codes` is the site map of a model held on frozen-code grids, as `vq.SiteMap.to_record()` writes it:
+    required for such a model and checked against it, it is written as a declared file of the artifact
+    (FROZEN_CODES_FILE), and `load` installs the same structure from it. A model that holds nothing takes none,
+    and its artifact is what it was before these grids existed.
     """
     codec = _codec_identity(codec)
+    sites = _frozen_code_sites(model, frozen_codes)
     state = train_state_for(train_state, step)
     tensors = {n: t.detach().contiguous() for n, t in km.stored_state(model).items()}
     if any(".lora_A." in n or ".lora_B." in n for n in tensors):
@@ -164,6 +172,10 @@ def save(
         files = {"config.json": mf.file_entry(tmp / "config.json")}
         if state is not None:
             files[TRAIN_STATE_FILE] = write_train_state(tmp, state)
+        if sites is not None:
+            record = json.dumps(sites.to_record(), indent=1, sort_keys=True)
+            (tmp / FROZEN_CODES_FILE).write_text(record, encoding="utf-8")
+            files[FROZEN_CODES_FILE] = mf.file_entry(tmp / FROZEN_CODES_FILE)
         config = json.loads((tmp / "config.json").read_text(encoding="utf-8"))
         written = load_file(str(tmp / WEIGHTS_FILE))  # hash the tensors as written, not as held in memory
         return mf.build(
@@ -218,6 +230,35 @@ def read_train_state(artifact_dir: str | Path, manifest: Mapping, *, restore_rng
             raise ValueError("train state has no captured RNG state")
         restore_rng_state(state["rng"])
     return state
+
+
+def _frozen_code_sites(model: nn.Module, record: Mapping[str, Any] | None) -> vq.SiteMap | None:
+    """The site map an artifact of `model` will carry, or None for a model that holds nothing. A held model without
+    a record, a record for a model that holds nothing, and a record that is not the model's are each refused: the
+    artifact would not load, or would load as another format."""
+    held = vq.frozen(model)
+    if record is None:
+        if held:
+            raise ValueError(f"the model holds {len(held)} parameters on frozen-code grids, e.g. {sorted(held)[:3]}; "
+                             "save it with frozen_codes=<its site map>.to_record(), which a load installs from")
+        return None
+    sites = vq.SiteMap.from_record(record)
+    if not held:
+        raise ValueError("frozen_codes describes held parameters and the model holds none (vq.install)")
+    vq.check(model, sites)
+    return sites
+
+
+def read_frozen_codes(artifact_dir: str | Path, manifest: Mapping) -> vq.SiteMap | None:
+    """The site map an artifact carries, or None when it carries none, for a manifest the caller has verified. The
+    bytes are checked against the manifest before they are parsed, and the record against this code's site classes
+    (vq.SiteMap.from_record): one written by code whose formats were described otherwise is refused."""
+    if FROZEN_CODES_FILE not in manifest["files"]:
+        return None
+    payload = (Path(artifact_dir) / FROZEN_CODES_FILE).read_bytes()
+    if {"sha256": mf.sha256_bytes(payload), "bytes": len(payload)} != manifest["files"][FROZEN_CODES_FILE]:
+        raise ValueError(f"artifact file content mismatch before parsing: {FROZEN_CODES_FILE}")
+    return vq.SiteMap.from_record(json.loads(payload.decode("utf-8")))
 
 
 def _codec_identity(codec: Mapping[str, str] | None) -> dict[str, str | None]:
@@ -310,7 +351,8 @@ def _place_strict(model: nn.Module, tensors: Mapping[str, torch.Tensor], device:
 def load(artifact_dir: str | Path, *, stored_dtypes: bool = False,
          device: str | torch.device | None = None) -> tuple[nn.Module, dict]:
     """Verify the manifest, config and declared files, build the HF class from config.json in the master dtype of
-    the artifact's precision contract, rebuild the contract's two-bit linears, strict-load the weights.
+    the artifact's precision contract, rebuild the contract's two-bit linears, hold the parameters the artifact's
+    frozen-code record names (FROZEN_CODES_FILE) on their grids, strict-load the weights.
 
     The weights are hashed once, as the mapping that is copied into the model: `verify(mode="header")` checks their
     names, shapes and dtypes, and the content check below covers the bytes actually loaded — so a file replaced
@@ -355,6 +397,12 @@ def load(artifact_dir: str | Path, *, stored_dtypes: bool = False,
         w2.train_signs(model)  # a run saved while its signs trained: the latents are tensors of the artifact
     if sites:
         w2.rebuild_rotation(model, tensors)  # stored angles, and trainable ones where a rotation was training
+    # The frozen-code grids' counterpart of the rebuild above: the artifact's own record says which parameters are
+    # held and on what; the structure alone is installed, and the strict load puts every held tensor in place. A
+    # model saved held otherwise than its record says is the strict load's to refuse, by name or by shape.
+    held = read_frozen_codes(artifact_dir, manifest)
+    if held is not None:
+        vq.install(model, held, fit=False)
     if stored_dtypes:
         owners = {**dict(model.named_buffers()), **dict(model.named_parameters())}
         for name, t in tensors.items():
