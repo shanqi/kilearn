@@ -4,8 +4,9 @@
 signal (a mixed group: some tries passed, some failed, under the default rule) or `max_draws` tasks were drawn:
 
 - Each wave draws the groups still missing (within the draw budget), never a task already drawn this step, and runs
-  K tries of each on a pool of `workers`. Try k of a task at step s runs under `task_seed(seed, s, task_id) ` (the
-  same for every try of the task: the server's sampling differs by try), so a step can be run again exactly.
+  K tries of each on a pool of `workers`. Every try of a task at step s gets `task_seed(seed, s, task_id)` and its
+  slot k (`env.run(..., attempt=k, seed=...)`); the environment derives the try's sampling seed from both, so a step
+  can be run again exactly, on any machine.
 - A try is "ok", a "policy_failure" (the policy's own fault, kept in its group as a failure: a timeout, say) or
   "infra" (the server or the environment's programs failed; says nothing about the policy). The environment's
   `outcome(task, episode)` decides where it has one; otherwise an episode error is infra. Infra tries are run again,
