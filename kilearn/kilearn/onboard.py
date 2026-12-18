@@ -456,6 +456,7 @@ FROZEN_CODES: dict[str, dict[str, str]] = {
         "ple.key_proj.weight": f"{_PLAIN}: the per-layer embedding's key", "ple.value_proj.weight": _PLAIN,
         "input_mix_weight_down.weight": "a hyper-connection mixer's low-rank down projection",
         "input_mix_weight_up.weight": "a hyper-connection mixer's low-rank up projection",
+        "block_inject_weight.weight": "a hyper-connection block's inject projection [4, hidden]: one row a stream",
     },
 }
 

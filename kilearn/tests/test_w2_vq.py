@@ -393,6 +393,10 @@ def test_the_qwen4_sites_are_eligible_and_a_map_that_holds_the_router_is_refused
     assert any("input_mix_weight_up" in n for n in chosen) and any(".experts." in n for n in chosen)
     small = vq.SiteMap({r".*\.linear_attn\.in_proj_[ab]\.weight": vq.Site(vq.Affine(6, 32))})
     assert onboard.frozen_code_sites(model, small)
+    inject = vq.SiteMap({r".*_hyper_connection\.block_inject_weight\.weight": vq.Site(vq.Affine(8, 16))})
+    held = onboard.frozen_code_sites(model, inject)
+    blocks = {n for n, _ in model.named_parameters() if n.endswith("_hyper_connection.block_inject_weight.weight")}
+    assert blocks and set(held) == blocks  # every block's, attention's and the MLP's
     with pytest.raises(onboard.NotOnboarded, match="mlp.gate.weight"):
         onboard.frozen_code_sites(model, vq.SiteMap({r".*\.mlp\.gate\.weight": vq.Site(vq.Affine(8, 32))}))
     with pytest.raises(onboard.NotOnboarded, match="declares no parameters"):

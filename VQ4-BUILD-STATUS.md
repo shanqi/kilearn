@@ -337,14 +337,11 @@ per expert is not built. `vq.reassign` itself takes the gradient it is given and
 
 **What is next:**
 - The answer to C2's question (which decode-memory option to build). K8's unit is decided.
-- **Asked for and not built:** an entry `"block_inject_weight.weight"` in
-  `onboard.FROZEN_CODES["Qwen4ExpForCausalLM"]`, with a reason such as "a hyper-connection block's inject
-  projection [4, hidden]", and a CPU test that a site map holding these parameters is accepted by
-  `onboard.frozen_code_sites`. The downstream site map holds every `(attn|mlp)_hyper_connection.block_inject_weight`
-  as a trained 8-bit affine site (group 32), like the mixers, and `frozen_code_sites` refuses that map until the
-  entry exists. The request came by relay, with the decision said to be made, while this session was being
-  packaged; it is left for the session that continues the branch. The two mixer entries beside it
-  (`input_mix_weight_down.weight`, `input_mix_weight_up.weight`) are the pattern.
+- **Built after the hand-over:** `"block_inject_weight.weight"` in `onboard.FROZEN_CODES["Qwen4ExpForCausalLM"]`
+  ("a hyper-connection block's inject projection [4, hidden]: one row a stream"). The downstream site map holds every
+  `(attn|mlp)_hyper_connection.block_inject_weight` as a trained 8-bit affine site (group 32), like the mixers.
+  `test_the_qwen4_sites_are_eligible_and_a_map_that_holds_the_router_is_refused` checks that a map holding exactly
+  these parameters passes `onboard.frozen_code_sites`.
 - Nothing else on the list above is waiting to be built in this repository.
 
 ## Before a merge
