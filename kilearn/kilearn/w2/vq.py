@@ -29,6 +29,11 @@ A site map is written as JSON by `SiteMap.to_record` and read back by `SiteMap.f
 that record (`checkpoint.save(frozen_codes=...)`), and a load installs the structure from it (`install(fit=False)`)
 before its strict load puts every held tensor in place.
 
+A format keeps its tables and scales in a narrower float than training holds them in. A site that names that
+precision (`Storage`) decodes from the kept values in every forward, so the weights a step sees are the weights the
+written file will hold; the gradient passes the rounding straight through to the fp32 parameters, which keep
+training. An exporter writes `FrozenCodes.kept()`, and the decode of what it wrote is the trained decode to the bit.
+
 Which format a site takes in a given model is the downstream project's; this module is the mechanism.
 """
 
@@ -44,11 +49,11 @@ from torch import nn
 
 from kilearn import w2
 
-__all__ = ["Affine", "Codebook", "FrozenCodes", "Rotation", "Site", "SiteMap", "check", "frozen", "install",
-           "param_groups", "to_plain", "trained_names"]
+__all__ = ["Affine", "Codebook", "FrozenCodes", "Rotation", "Site", "SiteMap", "Storage", "check", "frozen",
+           "install", "param_groups", "to_plain", "trained_names"]
 
 KINDS = ("affine_scales", "affine_mins", "codebook", "row_scales", "rotation")  # optimizer groups, by what they hold
-RECORD_SCHEMA = "kiln.frozen_codes/1"  # a site map as JSON (SiteMap.to_record): what a checkpoint carries
+RECORD_SCHEMA = "kiln.frozen_codes/2"  # a site map as JSON (SiteMap.to_record): what a checkpoint carries
 
 
 @dataclass(frozen=True)
@@ -130,21 +135,73 @@ class Rotation:
         return in_features
 
 
-@dataclass(frozen=True)
-class Site:
-    """What one parameter is held to: a grid, and optionally the rotation its input is read in."""
+_STORAGE = {"float16": (torch.float16, "f16"), "bfloat16": (torch.bfloat16, "bf16")}  # dtype, and its name in a site's
+_SCALES = ("affine_scales", "row_scales")  # the trained parts a storage's `scale_floor` applies to
 
-    grid: Affine | Codebook
-    rotation: Rotation | None = None
+
+@dataclass(frozen=True)
+class Storage:
+    """The precision a format keeps a grid's trained parts in (tables, row scales, affine scales and minimums):
+    each value rounded to the nearest of `dtype` ("float16" or "bfloat16"), ties to even.
+
+    - A rounded value smaller in magnitude than `flush_below` is kept as zero: a format that flushes float16's
+      subnormals has `flush_below=2**-14`. The rounding comes first, so a value that rounds up to the line stays.
+    - A scale (a row scale, an affine scale) is kept as at least `scale_floor`, whatever its sign was. The floor is
+      itself a value of `dtype`.
+    - A value beyond the dtype's range is kept as its largest finite value, never as an infinity.
+
+    The rotation's angles are not covered: they are read as they are."""
+
+    dtype: str = "float16"
+    flush_below: float = 0.0
+    scale_floor: float = 0.0
+
+    def __post_init__(self):
+        if self.dtype not in _STORAGE:
+            raise ValueError(f"a storage dtype is one of {sorted(_STORAGE)}, got {self.dtype!r}")
+        for name in ("flush_below", "scale_floor"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value < math.inf:
+                raise ValueError(f"a storage's {name} is a finite number, zero or more, got {value!r}")
+            object.__setattr__(self, name, float(value))  # a record holds a float, and reads back an equal storage
+        floor = torch.tensor(self.scale_floor, dtype=torch.float64)
+        if self.scale_floor and float(self.kept(floor)) != self.scale_floor:  # between two values, or under the flush
+            raise ValueError(f"a scale floor of {self.scale_floor!r} is not a value {self.dtype} keeps")
 
     @property
     def name(self) -> str:
-        return self.grid.name + ("" if self.rotation is None else f"+rot{self.rotation.block}"
-                                 + ("t" if self.rotation.trainable else ""))
+        return _STORAGE[self.dtype][1]
+
+    def kept(self, values: torch.Tensor, *, scale: bool = False) -> torch.Tensor:
+        """`values` as the format keeps them, in the dtype they came in; `scale` for a tensor of scales."""
+        dtype = _STORAGE[self.dtype][0]
+        top = torch.finfo(dtype).max
+        kept = values.clamp(-top, top).to(dtype).to(values.dtype)
+        if self.flush_below:
+            kept = torch.where(kept.abs() < self.flush_below, torch.zeros_like(kept), kept)
+        if scale and self.scale_floor:
+            kept = kept.clamp_min(self.scale_floor)
+        return kept
+
+
+@dataclass(frozen=True)
+class Site:
+    """What one parameter is held to: a grid, optionally the rotation its input is read in, and optionally the
+    precision the format keeps the grid's trained parts in. With a `storage` the decode reads the kept values."""
+
+    grid: Affine | Codebook
+    rotation: Rotation | None = None
+    storage: Storage | None = None
+
+    @property
+    def name(self) -> str:
+        return (self.grid.name + ("" if self.rotation is None else f"+rot{self.rotation.block}"
+                                  + ("t" if self.rotation.trainable else ""))
+                + ("" if self.storage is None else f"+{self.storage.name}"))
 
 
 _GRIDS = {"affine": Affine, "codebook": Codebook}  # a grid's name in a record
-_FIELD_TYPES = {"int": (int,), "bool": (bool,), "int | None": (int, type(None))}
+_FIELD_TYPES = {"int": (int,), "bool": (bool,), "int | None": (int, type(None)), "str": (str,), "float": (float,)}
 
 
 def _written(obj) -> dict[str, Any]:
@@ -182,12 +239,13 @@ class SiteMap:
         return self.sites == other.sites if isinstance(other, SiteMap) else NotImplemented
 
     def to_record(self) -> dict[str, Any]:
-        """The map as JSON data: every pattern with its grid (by kind, with every field of its class) and its
-        rotation (every field, or null). `from_record` gives an equal map back, through `json` as well."""
+        """The map as JSON data: every pattern with its grid (by kind, with every field of its class), its rotation
+        and its storage (every field, or null). `from_record` gives an equal map back, through `json` as well."""
         kinds = {cls: kind for kind, cls in _GRIDS.items()}
         return {"schema": RECORD_SCHEMA,
                 "sites": {pattern: {"grid": {"kind": kinds[type(site.grid)], **_written(site.grid)},
-                                    "rotation": None if site.rotation is None else _written(site.rotation)}
+                                    "rotation": None if site.rotation is None else _written(site.rotation),
+                                    "storage": None if site.storage is None else _written(site.storage)}
                           for pattern, site in self.sites.items()}}
 
     @classmethod
@@ -204,15 +262,16 @@ class SiteMap:
         sites = {}
         for pattern, entry in record["sites"].items():
             where = f"site {pattern!r}"
-            if not isinstance(entry, Mapping) or set(entry) != {"grid", "rotation"}:
-                raise ValueError(f"{where}: a site is {{grid, rotation}}")
+            if not isinstance(entry, Mapping) or set(entry) != {"grid", "rotation", "storage"}:
+                raise ValueError(f"{where}: a site is {{grid, rotation, storage}}")
             grid = entry["grid"]
             if not isinstance(grid, Mapping) or grid.get("kind") not in _GRIDS:
                 kind = grid.get("kind") if isinstance(grid, Mapping) else grid
                 raise ValueError(f"{where}: grid kind {kind!r} is not one of {sorted(_GRIDS)}")
-            rotation = entry["rotation"]
+            rotation, storage = entry["rotation"], entry["storage"]
             sites[pattern] = Site(_read(_GRIDS[grid["kind"]], {k: v for k, v in grid.items() if k != "kind"}, where),
-                                  None if rotation is None else _read(Rotation, rotation, where))
+                                  None if rotation is None else _read(Rotation, rotation, where),
+                                  None if storage is None else _read(Storage, storage, where))
         return cls(sites)
 
     def select(self, model: nn.Module) -> dict[str, Site]:
@@ -317,7 +376,11 @@ def fit_codebook(weight: torch.Tensor, grid: Codebook, *, rounds: int = 8, seed:
 class FrozenCodes(nn.Module):
     """One parameter on a frozen-code grid: the codes (a buffer), the trained parts (parameters, fp32), and the
     rotation's signs (a buffer) and angles (a parameter when it trains). `forward()` returns the dense weight in the
-    layer's basis, [out, in] or [E, out, in], in fp32."""
+    layer's basis, [out, in] or [E, out, in], in fp32.
+
+    When the site names a `Storage`, the decode reads each trained part as the format keeps it (`kept()`), and the
+    part's gradient is the kept value's, passed straight through the rounding. The parameters stay fp32 and are
+    what a checkpoint holds, so a resumed run goes on from them, not from their rounded values."""
 
     def __init__(self, site: Site, shape: tuple[int, ...], *, signs: torch.Tensor | None = None):
         super().__init__()
@@ -377,14 +440,31 @@ class FrozenCodes(nn.Module):
         b = torch.stack([w2.butterfly(a.to(w.dtype), block) for a in angles])
         return torch.einsum("eoki,eij->eokj", w.unflatten(-1, (-1, block)), b).flatten(-2)
 
+    def _part(self, name: str) -> torch.Tensor:
+        """A trained part as the decode reads it: the parameter, or with a storage its kept value, exactly, whose
+        gradient goes to the parameter unchanged (the kept value plus a zero that carries the gradient)."""
+        p = getattr(self, name)
+        storage = self.site.storage
+        if storage is None:
+            return p
+        return storage.kept(p.detach(), scale=name in _SCALES) + (p - p.detach())
+
+    def kept(self) -> dict[str, torch.Tensor]:
+        """The grid's trained parts as the format keeps them, by name and detached: what an exporter writes. The
+        parameters themselves where the site names no storage."""
+        storage = self.site.storage
+        return {name: p.detach() if storage is None else storage.kept(p.detach(), scale=name in _SCALES)
+                for name, p in self.named_parameters(recurse=False) if name != "angles"}
+
     def stored(self) -> torch.Tensor:
         """The weight as the format stores it: in the rotated basis where there is a rotation."""
         grid, (out, inp) = self.site.grid, self.shape[-2:]
         if isinstance(grid, Affine):
-            q = self.codes.to(self.affine_scales.dtype).unflatten(-1, (-1, grid.group))
-            return (q * self.affine_scales.unsqueeze(-1) + self.affine_mins.unsqueeze(-1)).flatten(-2)
+            scales, mins = self._part("affine_scales"), self._part("affine_mins")
+            q = self.codes.to(scales.dtype).unflatten(-1, (-1, grid.group))
+            return (q * scales.unsqueeze(-1) + mins.unsqueeze(-1)).flatten(-2)
         idx = self.codes.long()
-        book = self.codebook
+        book = self._part("codebook")
         tables = grid.tables(out)
         if tables is not None:  # vector p·inp + i belongs to rows dim·p …, so to table dim·p // rows_per_table
             table = torch.arange(idx.shape[-1]) // inp * grid.dim // grid.rows_per_table
@@ -394,7 +474,7 @@ class FrozenCodes(nn.Module):
             vectors = book[idx]
         else:
             vectors = torch.gather(book, 1, idx.unsqueeze(-1).expand(*idx.shape, grid.dim))
-        return _matrix(vectors, grid, out, inp) * self.row_scales.unsqueeze(-1)
+        return _matrix(vectors, grid, out, inp) * self._part("row_scales").unsqueeze(-1)
 
     def forward(self) -> torch.Tensor:
         stored = self.stored()

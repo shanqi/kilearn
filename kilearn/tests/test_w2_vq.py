@@ -3,11 +3,14 @@ input as the two-bit transform does while its angles are zero, gradients reach e
 map refuses what it does not select, and a mixture-of-experts model trains on held experts through its own forward.
 Then: a held model saves and loads through its record (kilearn/checkpoint.py), one layer's memory is measured
 (kilearn/cli/vq_memory.py), and held parameters sharded over the ranks of a mesh take the step one process takes
-(kilearn/mesh.py; ranks are processes on the CPU, on gloo)."""
+(kilearn/mesh.py; ranks are processes on the CPU, on gloo). Last: a site that names the precision its format keeps
+the trained parts in decodes, in training, to the weights the written file will hold."""
 
 import json
 import os
+from dataclasses import replace
 
+import numpy as np
 import pytest
 import torch
 from torch import nn
@@ -414,21 +417,26 @@ EVERY_SITE = vq.SiteMap({
     r"a\.weight": vq.Site(AFF),
     r"b\.weight": vq.Site(VEC, vq.Rotation(64)),
     r"c": vq.Site(vq.Codebook(dim=4, bits=9, axis=1), vq.Rotation(128, trainable=False, per_expert=True)),
-    r"d\..*": vq.Site(vq.Codebook(dim=2, bits=6, rows_per_table=8)),
+    r"d\..*": vq.Site(vq.Codebook(dim=2, bits=6, rows_per_table=8), storage=vq.Storage("bfloat16")),
+    r"e": vq.Site(VEC, ROT, vq.Storage("float16", flush_below=2 ** -14, scale_floor=2 ** -14)),
 })
 
 
 def test_a_site_map_round_trips_through_its_record_and_json_exactly():
     record = EVERY_SITE.to_record()
     assert record["schema"] == vq.RECORD_SCHEMA
-    assert record["sites"][r"a\.weight"] == {"grid": {"kind": "affine", "bits": 6, "group": 32}, "rotation": None}
+    assert record["sites"][r"a\.weight"] == {"grid": {"kind": "affine", "bits": 6, "group": 32}, "rotation": None,
+                                             "storage": None}
     assert record["sites"][r"c"] == {
         "grid": {"kind": "codebook", "dim": 4, "bits": 9, "axis": 1, "rows_per_table": None},
-        "rotation": {"block": 128, "trainable": False, "per_expert": True}}
+        "rotation": {"block": 128, "trainable": False, "per_expert": True}, "storage": None}
+    assert record["sites"][r"e"]["storage"] == {"dtype": "float16", "flush_below": 2 ** -14, "scale_floor": 2 ** -14}
+    assert record["sites"][r"d\..*"]["storage"] == {"dtype": "bfloat16", "flush_below": 0.0, "scale_floor": 0.0}
     for through in (record, json.loads(json.dumps(record)), json.loads(json.dumps(record, sort_keys=True))):
         again = vq.SiteMap.from_record(through)
         assert again == EVERY_SITE and again.sites == EVERY_SITE.sites and again.to_record() == record
     assert vq.SiteMap({r"a\.weight": vq.Site(vq.Affine(5, 32))}) != vq.SiteMap({r"a\.weight": vq.Site(AFF)})
+    assert vq.SiteMap({r"a\.weight": vq.Site(AFF, storage=vq.Storage())}) != vq.SiteMap({r"a\.weight": vq.Site(AFF)})
 
 
 def _edited(edit):
@@ -438,10 +446,11 @@ def _edited(edit):
 
 
 @pytest.mark.parametrize("edit,refusal", [
-    (lambda r: r.update(schema="kiln.frozen_codes/2"), "schema"),
+    (lambda r: r.update(schema="kiln.frozen_codes/1"), "schema"),  # the record before a site had a storage
     (lambda r: r.update(note="x"), "schema"),
     (lambda r: r.update(sites={}), "at least one site"),
-    (lambda r: r["sites"]["c"].pop("rotation"), "grid, rotation"),
+    (lambda r: r["sites"]["c"].pop("rotation"), "grid, rotation, storage"),
+    (lambda r: r["sites"]["c"].pop("storage"), "grid, rotation, storage"),
     (lambda r: r["sites"]["c"]["grid"].update(kind="lattice"), "grid kind 'lattice'"),
     # a later code's class with a field this code does not have, and an earlier one's without a field it has
     (lambda r: r["sites"]["c"]["grid"].update(shared=True), "this code's Codebook has exactly"),
@@ -451,8 +460,12 @@ def _edited(edit):
     (lambda r: r["sites"]["c"]["rotation"].update(trainable=1), "not of the class's types"),
     (lambda r: r["sites"]["c"]["grid"].update(bits="9"), "not of the class's types"),
     (lambda r: r["sites"]["c"]["grid"].update(bits=40), "1-16 bits"),  # the class's own refusal
-], ids=["schema", "extra-key", "no-sites", "site-keys", "grid-kind", "grid-extra-field", "grid-missing-field",
-        "affine-extra-field", "rotation-missing-field", "bool-as-int", "int-as-str", "value"])
+    (lambda r: r["sites"]["e"]["storage"].pop("scale_floor"), "this code's Storage has exactly"),
+    (lambda r: r["sites"]["e"]["storage"].update(flush_below=0), "not of the class's types"),
+    (lambda r: r["sites"]["e"]["storage"].update(dtype="float8"), "a storage dtype is one of"),
+], ids=["schema", "extra-key", "no-sites", "site-keys", "site-without-storage", "grid-kind", "grid-extra-field",
+        "grid-missing-field", "affine-extra-field", "rotation-missing-field", "bool-as-int", "int-as-str", "value",
+        "storage-missing-field", "float-as-int", "storage-value"])
 def test_a_record_that_differs_from_the_codes_site_classes_is_refused(edit, refusal):
     with pytest.raises(ValueError, match=refusal):
         vq.SiteMap.from_record(_edited(edit))
@@ -667,7 +680,8 @@ def test_the_memory_report_of_a_moe_layer_adds_up_and_scales_with_the_experts():
     for d in r["decode"].values():
         assert d["peak_bytes"] >= d["kept_bytes"] >= d["dense_fp32_bytes"]
     step = r["step"]
-    assert step["forward_peak_bytes"] >= step["forward_kept_bytes"] >= sum(d["kept_bytes"] for d in r["decode"].values())
+    decodes_keep = sum(d["kept_bytes"] for d in r["decode"].values())
+    assert step["forward_peak_bytes"] >= step["forward_kept_bytes"] >= decodes_keep
     assert step["peak_bytes"] == max(step["forward_peak_bytes"], step["backward_peak_bytes"])
     assert r["total_peak_bytes"] == r["standing"]["bytes"] + step["peak_bytes"]
     assert r["peak_over_dense_bf16"] == pytest.approx(r["total_peak_bytes"] / r["dense"]["bf16_bytes"])
@@ -751,7 +765,8 @@ mesh = kmesh.join("cpu") if os.environ.get("RANK") else None
 world, rank = (kmesh.world(mesh), kmesh.rank(mesh)) if mesh is not None else (1, 0)
 _, _, config, _, _ = onboard.resolve(checkpoint)
 model = km.build(config)
-tensors, _ = onboard.transform(onboard.read_hf(checkpoint), onboard.DECLARATIONS[km.architecture(model)], config.model_type)
+declared = onboard.DECLARATIONS[km.architecture(model)]
+tensors, _ = onboard.transform(onboard.read_hf(checkpoint), declared, config.model_type)
 state = km.stored_state(model)
 km.load_state_strict(model, {n: t.to(state[n].dtype) for n, t in tensors.items()})
 sites = vq.SiteMap.from_record(record)
@@ -850,7 +865,8 @@ def test_held_parameters_sharded_over_two_ranks_take_the_step_one_rank_takes(tmp
             assert "the model is sharded" in facts["plain"]
     # Two ranks: the tables of the 8 experts are cut by expert, 4 and 4; the five rows of angles 3 and 2.
     first, second = sorted(said["two"], key=lambda facts: facts["rank"])
-    assert first["codebook"] == [[8, 64, 2], [4, 64, 2], [0, 4]] and second["codebook"] == [[8, 64, 2], [4, 64, 2], [4, 8]]
+    assert first["codebook"] == [[8, 64, 2], [4, 64, 2], [0, 4]]
+    assert second["codebook"] == [[8, 64, 2], [4, 64, 2], [4, 8]]
     assert first["angles"] == [[5, 16], [3, 16], [0, 3]] and second["angles"] == [[5, 16], [2, 16], [3, 5]]
     assert said["one"][0]["codebook"] == [[8, 64, 2], [8, 64, 2], [0, 8]]
 
@@ -917,3 +933,203 @@ def test_the_largest_angle_of_a_sharded_model_is_reduced_over_every_rank(monkeyp
     with torch.no_grad():  # a fixed rotation's angles are whole on the rank: counted as they are
         model.a.weight_q.angles[0, 0] = 0.9
     assert vq.rotation_moved(model, mesh=object()) == pytest.approx(0.9)
+
+
+# --- the precision a format keeps the trained parts in -----------------------------------------------------------
+
+F16 = vq.Storage("float16", flush_below=2 ** -14, scale_floor=2 ** -14)  # float16, subnormals flushed, scales floored
+
+
+def _as_float16_file(values, *, scale=False):
+    """What a float16 file with flushed subnormals and floored scales holds of fp32 `values`, by numpy and not by
+    the code under test: nearest float16 (ties to even, the largest finite value beyond the range), a result
+    under 2^-14 in magnitude as zero, a scale as at least 2^-14."""
+    a = np.clip(values.detach().numpy().astype(np.float32), -65504.0, 65504.0).astype(np.float16).astype(np.float32)
+    a[np.abs(a) < 2.0 ** -14] = 0.0
+    if scale:
+        a = np.maximum(a, np.float32(2.0 ** -14))
+    return torch.from_numpy(a)
+
+
+def test_a_storage_keeps_each_value_as_its_dtype_rounds_it():
+    g = torch.Generator().manual_seed(0)
+    values = torch.cat([torch.randn(4096, generator=g) * 10.0 ** torch.randint(-7, 6, (4096,), generator=g),
+                        torch.tensor([0.0, -0.0, 2.0 ** -14, -(2.0 ** -14), 2.0 ** -14 - 2.0 ** -26, 2.0 ** -15, 1e-7,
+                                      65504.0, 65519.0, 65520.0, 1e9, -1e9, 1.0 + 2.0 ** -11, 1.0 + 3 * 2.0 ** -11])])
+    kept = F16.kept(values)
+    assert kept.dtype == values.dtype and torch.equal(kept, _as_float16_file(values))
+    assert torch.equal(F16.kept(kept), kept)  # what the file holds, it holds again
+    by_value = dict(zip(values[4096:].tolist(), kept[4096:].tolist()))
+    assert by_value[2.0 ** -14] == 2.0 ** -14 and by_value[2.0 ** -15] == 0.0
+    assert by_value[float(torch.tensor(1e-7))] == 0.0
+    assert kept[4096 + 4] == 2.0 ** -14  # just under the line in fp32, but it rounds up to it: kept
+    assert by_value[1e9] == 65504.0 and by_value[-1e9] == -65504.0 and by_value[65520.0] == 65504.0  # never an infinity
+    assert kept[-2] == 1.0 and kept[-1] == 1.0 + 2.0 ** -9  # ties go to the even neighbour
+    # A normal value moves by at most half a unit in the last of float16's 11 places.
+    normal = (values.abs() >= 2.0 ** -14) & (values.abs() <= 65504.0)
+    assert ((kept - values).abs()[normal] <= values.abs()[normal] * 2.0 ** -11).all()
+    # Scales: at least the floor, whatever they were.
+    scales = torch.tensor([0.0, -3.0, 1e-9, 2.0 ** -14, 0.3, 7e4])
+    assert torch.equal(F16.kept(scales, scale=True), _as_float16_file(scales, scale=True))
+    assert F16.kept(scales, scale=True).tolist()[:4] == [2.0 ** -14] * 4
+    # Without a flush or a floor the subnormals stay; bfloat16 keeps 8 places.
+    plain = vq.Storage("float16")
+    assert plain.kept(torch.tensor([2.0 ** -15, 2.0 ** -24, 2.0 ** -26])).tolist() == [2.0 ** -15, 2.0 ** -24, 0.0]
+    wide = vq.Storage("bfloat16").kept(values)
+    assert torch.equal(wide, values.to(torch.bfloat16).float()) and not torch.equal(wide, kept)
+    assert vq.Storage("float16", 0, 0) == vq.Storage() and type(vq.Storage("float16", 0).flush_below) is float
+
+
+@pytest.mark.parametrize("fields,refusal", [
+    ({"dtype": "float8"}, "a storage dtype is one of"),
+    ({"flush_below": -1.0}, "flush_below is a finite number"),
+    ({"scale_floor": float("inf")}, "scale_floor is a finite number"),
+    ({"flush_below": True}, "flush_below is a finite number"),
+    ({"scale_floor": 1e-5}, "not a value float16 keeps"),  # between two float16 values
+    ({"flush_below": 2 ** -14, "scale_floor": 2 ** -15}, "not a value float16 keeps"),  # a floor the flush takes
+], ids=["dtype", "negative", "infinite", "bool", "floor-between-values", "floor-under-the-flush"])
+def test_a_storage_refuses_what_its_dtype_cannot_keep(fields, refusal):
+    with pytest.raises(ValueError, match=refusal):
+        vq.Storage(**fields)
+
+
+def test_a_site_says_its_storage_in_its_name():
+    assert vq.Site(VEC, vq.Rotation(128), F16).name == "vec2-u6-ax0+rot128t+f16"
+    assert vq.Site(AFF, storage=vq.Storage("bfloat16")).name == "affine6-g32+bf16"
+    assert vq.Site(AFF).name == "affine6-g32"
+
+
+def _stepped(site, shape, seed=0):
+    """A held parameter on `site` after two AdamW steps on every trained part, from a start with entries and
+    scales on both sides of the lines a float16 file draws (the flush, the floor)."""
+    q = vq.FrozenCodes.fit(_w(*shape, seed=seed), site, signs=w2.seeded_signs(shape[-1], 5) if site.rotation else None)
+    with torch.no_grad():
+        for name, p in q.named_parameters():
+            if name == "angles":
+                p.uniform_(-0.2, 0.2, generator=torch.Generator().manual_seed(seed))
+            else:  # every fourth value small: under the flush line, or as a scale under the floor
+                p.view(-1)[::4] *= 2.0 ** -16
+                p.view(-1)[1::8] *= -1.0
+    opt = torch.optim.AdamW(q.parameters(), lr=3e-5, weight_decay=0.0)
+    x = _w(5, shape[-1], seed=seed + 1)
+    for _ in range(2):
+        opt.zero_grad()
+        (x @ q().transpose(-1, -2)).pow(2).sum().backward()
+        opt.step()
+    return q
+
+
+STORED_SITES = [(vq.Site(AFF, storage=F16), (8, 64)), (vq.Site(VEC, storage=F16), (8, 64)),
+                (vq.Site(VEC, ROT, F16), (8, 64)), (vq.Site(AFF, vq.Rotation(32, trainable=False), F16), (8, 64)),
+                (vq.Site(vq.Codebook(dim=2, bits=6, rows_per_table=4), vq.Rotation(32, per_expert=True), F16),
+                 (3, 8, 64)),
+                (vq.Site(vq.Codebook(dim=4, bits=5, axis=1), storage=F16), (3, 8, 64))]
+STORED_IDS = ["affine", "codebook", "codebook-rot", "affine-fixed-rot", "stacked-tables-rot-per-expert",
+              "stacked-axis1"]
+
+
+@pytest.mark.parametrize("site,shape", STORED_SITES, ids=STORED_IDS)
+def test_after_a_step_the_decode_is_the_decode_of_what_a_float16_file_holds_to_the_bit(site, shape):
+    """The weight a forward reads after optimizer steps, against the weight decoded from the parameters after their
+    trip through the file's precision (rounded here by numpy, and decoded by a module that knows no storage)."""
+    q = _stepped(site, shape)
+    trained = {n: p.detach() for n, p in q.named_parameters() if n != "angles"}
+    assert trained and all(p.dtype == torch.float32 for p in trained.values())
+    filed = {n: _as_float16_file(p, scale=n in ("affine_scales", "row_scales")) for n, p in trained.items()}
+    # The parameters are not what the file holds: they moved off float16's values, some are under its lines.
+    assert all(not torch.equal(filed[n], trained[n]) for n in trained)
+    assert any(((filed[n] == 0) & (trained[n] != 0)).any() for n in trained)  # flushed
+    assert any((filed[n] == 2.0 ** -14).any() for n in trained if n.endswith("scales"))  # floored
+    kept = q.kept()
+    assert kept.keys() == filed.keys() and all(torch.equal(kept[n], filed[n]) for n in filed)
+
+    with torch.no_grad():
+        decoded = q()
+    reader = vq.FrozenCodes(replace(site, storage=None), shape)  # what reads the file: no storage, exact values
+    reader.load_state_dict({**q.state_dict(), **filed})
+    with torch.no_grad():
+        assert torch.equal(reader(), decoded)
+        assert torch.equal(reader.stored(), q.stored())
+    # And a module with the storage, holding the file's values, decodes the same: the trip is taken once.
+    again = vq.FrozenCodes(site, shape)
+    again.load_state_dict({**q.state_dict(), **filed})
+    with torch.no_grad():
+        assert torch.equal(again(), decoded)
+    # Without the storage the same parameters decode to another weight: the gap this closes.
+    bare = vq.FrozenCodes(replace(site, storage=None), shape)
+    bare.load_state_dict(q.state_dict())
+    with torch.no_grad():
+        assert not torch.equal(bare(), decoded)
+
+
+@pytest.mark.parametrize("site,shape", STORED_SITES, ids=STORED_IDS)
+def test_the_gradient_of_a_kept_value_reaches_its_parameter_unchanged(site, shape):
+    """Straight through: each parameter's gradient is the gradient of the value the file holds, as a module
+    without a storage computes it at those values. A flushed entry and a floored scale get theirs too."""
+    q = _stepped(site, shape, seed=3)
+    x = _w(5, shape[-1], seed=8)
+    reader = vq.FrozenCodes(replace(site, storage=None), shape)
+    reader.load_state_dict({**q.state_dict(), **q.kept()})
+    for module in (q, reader):
+        module.zero_grad()
+        (x @ module().transpose(-1, -2)).pow(2).sum().backward()
+    for (name, p), (_, at_kept) in zip(sorted(q.named_parameters()), sorted(reader.named_parameters())):
+        assert p.grad is not None and torch.equal(p.grad, at_kept.grad), name
+        assert p.grad.abs().sum() > 0, name
+    before = {n: p.detach().clone() for n, p in q.named_parameters()}
+    torch.optim.SGD(q.parameters(), lr=1e-9).step()  # a step far smaller than float16's spacing
+    assert all(not torch.equal(p, before[n]) for n, p in q.named_parameters())  # still moves the fp32 parameter
+    assert not any(b.requires_grad for b in q.buffers())
+
+
+def test_a_model_held_with_a_storage_trains_saves_and_exports_the_weights_it_trained_on(tmp_path):
+    """The shrunk release, every site with a float16 storage: a step, a save and a load to the same logits to the
+    bit with the storage in the record, and the export. A model that holds what the file holds (`kept()`), read
+    with no storage, gives the logits training saw; the plain export does too."""
+    from kilearn import checkpoint as ck
+
+    sites = vq.SiteMap({p: replace(s, storage=F16) for p, s in QWEN4_SITES.sites.items()})
+    model = _qwen4(tmp_path)
+    signs = {n: w2.seeded_signs(model.get_parameter(n).shape[-1], 11)
+             for n in sites.select(model) if n.endswith("down_proj")}
+    vq.install(model, sites, signs=signs)
+    with pytest.raises(ValueError, match="not the site map's"):
+        vq.check(model, QWEN4_SITES)  # the same grids without the storage are another format
+    optimizer = torch.optim.AdamW(vq.param_groups(model, {k: 1e-3 for k in vq.KINDS}), weight_decay=0.0)
+    ids = torch.randint(0, model.config.vocab_size, (2, 12), generator=torch.Generator().manual_seed(0))
+    loss = nn.functional.cross_entropy(model(ids).logits[:, :-1].flatten(0, 1), ids[:, 1:].flatten())
+    loss.backward()
+    optimizer.step()
+    model.zero_grad(set_to_none=True)
+    with torch.no_grad():
+        trained = model(ids).logits
+    assert torch.isfinite(trained).all()
+
+    ck.save(model, tmp_path / "held", precision="fp32", frozen_codes=sites.to_record())
+    loaded, manifest = ck.load(tmp_path / "held")
+    assert ck.read_frozen_codes(tmp_path / "held", manifest) == sites
+    assert all(q.site.storage == F16 for q in vq.frozen(loaded).values())
+    state, back = km.stored_state(model), km.stored_state(loaded)
+    assert all(torch.equal(state[n], back[n]) for n in state)  # the fp32 parameters, not their kept values
+    with torch.no_grad():
+        assert torch.equal(loaded(ids).logits, trained)
+
+    # The export: the file's values, read by a model whose sites name no storage.
+    filed = dict(state)
+    moved = 0
+    for name, q in vq.frozen(model).items():
+        for part, values in q.kept().items():
+            assert values.dtype == torch.float32 and torch.equal(values, values.half().float())  # float16's values
+            moved += int((values != state[f"{name}_q.{part}"]).sum())
+            filed[f"{name}_q.{part}"] = values
+    assert moved > 0
+    reader = _qwen4(tmp_path)
+    vq.install(reader, QWEN4_SITES, fit=False)
+    km.load_state_strict(reader, filed)
+    with torch.no_grad():
+        assert torch.equal(reader(ids).logits, trained)
+        km.load_state_strict(reader, state)  # the fp32 parameters read with no storage: not what training saw
+        assert not torch.equal(reader(ids).logits, trained)
+    vq.to_plain(loaded)
+    with torch.no_grad():
+        assert torch.equal(loaded(ids).logits, trained)
