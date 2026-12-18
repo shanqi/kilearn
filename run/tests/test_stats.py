@@ -36,6 +36,10 @@ def test_wilcoxon_uses_the_normal_approximation_past_the_exact_limit():
     exact = stats.wilcoxon(diffs, exact_up_to=40)
     normal = stats.wilcoxon(diffs)
     assert normal != exact and normal == pytest.approx(exact, abs=0.02)
+    # By hand, 20 differences of +1 and 10 of -1: all tied at rank 15.5, so W = 10 x 15.5 = 155 against a mean of
+    # 30 x 31 / 4 = 232.5; the variance 30 x 31 x 61 / 24 less the ties' 30 (30^2 - 1) / 48; half a rank of continuity.
+    z = (232.5 - 155 - 0.5) / math.sqrt(30 * 31 * 61 / 24 - 30 * (30 ** 2 - 1) / 48)
+    assert stats.wilcoxon([1.0] * 20 + [-1.0] * 10) == pytest.approx(math.erfc(z / math.sqrt(2)), rel=1e-12)
 
 
 def test_bootstrap_of_values_and_of_clusters():
@@ -46,6 +50,9 @@ def test_bootstrap_of_values_and_of_clusters():
     # The mean's standard error, sqrt(var / n): var = 5/8 - (3/8)^2 = 31/64.
     assert low < sum(values) / 8 < high and se == pytest.approx(math.sqrt(31 / 64 / 8), rel=0.05)
     assert stats.bootstrap(values, resamples=4000, seed=5) == (se, low, high)  # the seed fixes it
+    # Half ones, half zeros: the mean 0.5 with a standard error of 0.05, so the 95% interval is close to 0.5 +- 0.1,
+    # well inside the range of the resampled means.
+    assert stats.bootstrap([0.0] * 50 + [1.0] * 50, resamples=2000, seed=1)[1:] == (0.4, 0.6)
     # Clusters move together: an interval over them is wider than one over their members taken one by one.
     tied = [v for v in values for _ in range(5)]
     narrow = stats.bootstrap(tied, resamples=4000, seed=5)

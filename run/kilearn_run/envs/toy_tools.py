@@ -20,6 +20,9 @@ from typing import Any, Sequence
 from kilearn_run.envs import Episode, Grade
 from kilearn_run.serve import Policy, ServeError, chat
 
+__all__ = ["FAMILIES", "MAX_TURNS", "NAME", "SPLITS", "TOOLS", "Task", "cluster", "controls", "evaluate", "evolve", "grade",
+           "make", "mutations", "run", "task_family", "task_key", "tasks"]
+
 NAME = "toy-tools"
 FAMILIES = ("add", "mul", "nested")
 SPLITS = {"train": (20260101, 24), "test": (20260102, 12)}

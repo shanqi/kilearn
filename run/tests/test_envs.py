@@ -229,7 +229,9 @@ def test_reading_a_reply_without_token_ids_gives_none():
 
 def test_environments_and_serving_import_no_torch():
     code = ("import sys, kilearn_run.envs, kilearn_run.serve, kilearn_run.serve.vllm, kilearn_run.serve.routed, "
-            "kilearn_run.serve.relay; "
+            "kilearn_run.serve.relay, kilearn_run.serve.scripted, kilearn_run.rl.groups, kilearn_run.evals.stats, "
+            "kilearn_run.evals.env_probe, kilearn_run.evals.verifier, kilearn_run.evals.serving, "
+            "kilearn_run.data.overlap; "
             "print('torch' in sys.modules)")
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True).stdout
     assert out.strip() == "False"

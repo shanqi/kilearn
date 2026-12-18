@@ -73,6 +73,17 @@ def test_each_broken_part_fails_its_own_check(tmp_path):
     v = verifier.verify(copy_env(grade=generous), task, work_dir=tmp_path / "b")
     assert v.failed_checks == ["semantic.floor_gap"]
 
+    def partial(t, ep):  # pays a wrong answer something, doing nothing nothing, and the answer a little under full
+        answer = (ep.record or {}).get("answer")
+        ok = answer == t.answer
+        return Grade(passed=ok, reward=0.8 if ok else 0.3 if answer is not None else 0.0)
+
+    v = verifier.verify(copy_env(grade=partial), task, work_dir=tmp_path / "b2")
+    assert v.failed_checks == ["semantic.oracle_max", "semantic.canary_floor"]
+    assert (v.oracle_reward, v.floor_reward, v.canary_reward) == (0.8, 0.0, 0.3)
+    v = verifier.verify(copy_env(grade=partial), task, work_dir=tmp_path / "b3", min_oracle_reward=0.8)
+    assert v.failed_checks == ["semantic.canary_floor"]
+
     wrong_oracle = {"oracle": [{"content": f"The answer is {task.answer - 3}."}]}
     v = verifier.verify(toy_tools, task, work_dir=tmp_path / "c", controls=wrong_oracle)
     assert v.failed_checks == ["semantic.oracle_max", "semantic.floor_gap", "semantic.grader_sensitivity"]
@@ -92,6 +103,9 @@ def test_each_broken_part_fails_its_own_check(tmp_path):
     v = verifier.verify(env, task, work_dir=tmp_path / "e", screen=lambda t: [{"screen": "8_gram"}])
     assert v.failed_checks == ["metadata.task_and_screen"] and v.screen == [{"screen": "8_gram"}]
     assert v.failures == ["no level"] and v.oracle_reward is None
+
+    v = verifier.verify(toy_tools, task, work_dir=tmp_path / "e2", screen=lambda t: [{"screen": "13_word_run"}])
+    assert v.failed_checks == ["metadata.task_and_screen"] and v.failures is None
 
     env = copy_env(episode_errors=lambda t, ep: [f"{len(ep.calls)} calls"])
     v = verifier.verify(env, task, work_dir=tmp_path / "f")
@@ -117,10 +131,10 @@ def test_a_suite_writes_its_verdicts_and_report(tmp_path):
 
     report = verifier.verify_suite(copy_env(controls=controls), tasks, out_dir=tmp_path / "out",
                                    work_dir=tmp_path / "work", workers=3, stamp={"seed": 7})
-    lines = [json.loads(x) for x in (tmp_path / "out" / "verdicts.jsonl").read_text().splitlines()]
+    lines = [json.loads(x) for x in (tmp_path / "out" / "verdicts.jsonl").read_text(encoding="utf-8").splitlines()]
     assert [x["task"] for x in lines] == [t.id for t in tasks]
     assert report["rejected"] == [bad] and len(report["accepted"]) == 5 and report["pass_rate"] == 5 / 6
     assert report["failed_checks"] == {"semantic.oracle_max": 1, "semantic.floor_gap": 1,
                                        "semantic.grader_sensitivity": 1}
     assert report["stamp"] == {"seed": 7} and sum(f["total"] for f in report["by_family"].values()) == 6
-    assert json.loads((tmp_path / "out" / "report.json").read_text()) == report
+    assert json.loads((tmp_path / "out" / "report.json").read_text(encoding="utf-8")) == report

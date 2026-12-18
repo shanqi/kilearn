@@ -55,6 +55,11 @@ def test_masked_tokens_stay_as_context_and_a_row_with_nothing_sampled_is_dropped
     assert rows == [] and counts["active"] == counts["expected"] == 0
 
 
+def test_a_call_cut_at_its_length_limit_still_trains_and_is_counted():
+    rows, counts = _rows([_call([1, 2], [10, 11], finish="length"), _call([1, 2, 10, 11, 3], [12])])
+    assert [r.ids for r in rows] == [[1, 2, 10, 11, 3, 12]] and counts["length_finish"] == 1
+
+
 def test_a_long_row_is_cut_and_ends_its_chain():
     calls = [_call([1, 2, 3], [10, 11, 12]), _call([1, 2, 3, 10, 11, 12], [13])]
     rows, counts = _rows(calls, max_len=5)

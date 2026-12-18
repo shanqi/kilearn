@@ -34,6 +34,8 @@ def test_each_screen_in_order(screen):
     assert screen.check("what is on my list", exact=False).screen == "masked_skeleton"  # the same text, masked
     assert screen.check("what is on my list", exact=False, masked=False) is None
     assert screen.check("something else entirely, nothing shared") is None and screen.check("") is None
+    short = ko.Screen([{"source": "s", "case_id": "c", "texts": ["Yes, Wren."]}])
+    assert short.check("Yes, Wren.", exact=False) is None  # "yes, <entity>.": one real word, no template
 
 
 def test_skeleton_masks_what_varies_and_keeps_protected_words():

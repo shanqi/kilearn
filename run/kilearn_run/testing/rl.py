@@ -27,9 +27,12 @@ from kilearn_run.envs import Episode, Grade
 from kilearn_run.serve import chat
 from kilearn_run.stages.rollout import load_init_adapter
 
+__all__ = ["LocalServer", "WordTask", "words_env"]
+
 
 class LocalServer:
-    """A vLLM stand-in (module docstring) for `model` (a module with its adapter's parameters in place) on `tokenizer_dir`.
+    """A vLLM stand-in (module docstring) for `model` (a module with its adapter's parameters in place) on
+    `tokenizer_dir`.
     It serves the model as it is under `name`, and each loaded adapter under its own name."""
 
     def __init__(self, loaded, params, tokenizer_dir: Path, *, name: str):
@@ -38,7 +41,8 @@ class LocalServer:
         self.loaded, self.params, self.name = loaded, params, name
         self.tok = Tokenizer.from_file(str(Path(tokenizer_dir) / "tokenizer.json"))
         self.vocab = self.tok.get_vocab_size()
-        self.template = json.loads((Path(tokenizer_dir) / "tokenizer_config.json").read_text())["chat_template"]
+        config = (Path(tokenizer_dir) / "tokenizer_config.json").read_text(encoding="utf-8")
+        self.template = json.loads(config)["chat_template"]
         self.start = {k: v.detach().clone() for k, v in loaded.model.state_dict().items()}
         self.adapters: dict[str, str] = {}
         self.current: str | None = name
@@ -141,7 +145,7 @@ class LocalServer:
                           "total_tokens": len(prompt) + len(completion)}}
 
 
-# ------------------------------------------------------------------------------------------------- the words environment
+# ------------------------------------------------------------------------------------------------ the words environment
 
 PROMPTS = ("how are you", "what is known", "hello there", "are you fine", "how is today", "you are known",
            "thanks friend", "what are you")

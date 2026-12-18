@@ -150,7 +150,7 @@ def verify(env: ModuleType, task: Any, *, work_dir: str | Path, screen: Callable
 
 def _write(path: Path, text: str) -> None:
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text)
+    tmp.write_text(text, encoding="utf-8")
     os.replace(tmp, path)
 
 

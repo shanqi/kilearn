@@ -67,6 +67,18 @@ def test_the_digest_is_the_tensors_not_the_metadata(tmp_path):
         lo, hi = head[name]["data_offsets"]
         h.update(struct.pack("<I", len(tag)) + tag + raw[start + lo:start + hi])
     assert h.hexdigest() == a["tensor_sha256"] == peft.digest(tmp_path / "a.safetensors")
+    # Another writer may order its header otherwise (and its data with it): the digest is by name all the same.
+    names = sorted(n for n in head if n != "__metadata__")[::-1]
+    blobs, offset, order = [], 0, {}
+    for name in names:
+        lo, hi = head[name]["data_offsets"]
+        blobs.append(raw[start + lo:start + hi])
+        order[name] = {**head[name], "data_offsets": [offset, offset + hi - lo]}
+        offset += hi - lo
+    text = json.dumps(order).encode()
+    (tmp_path / "r.safetensors").write_bytes(struct.pack("<Q", len(text)) + text + b"".join(blobs))
+    assert list(peft.header(tmp_path / "r.safetensors")[0]) == names
+    assert peft.digest(tmp_path / "r.safetensors") == a["tensor_sha256"]
 
 
 def test_save_swaps_the_folder_whole_or_leaves_the_old_one(tmp_path):
@@ -75,7 +87,7 @@ def test_save_swaps_the_folder_whole_or_leaves_the_old_one(tmp_path):
     assert sorted(first) == ["dtypes", "max_abs_delta_from_fp32", "out_dir", "safetensors_path", "sha256",
                              "size_bytes", "tensor_count", "tensor_sha256"]
     assert first["dtypes"] == {"BF16": 4}
-    assert (out / peft.CONFIG_FILE).read_text() == '{\n  "peft_type": "LORA",\n  "r": 4\n}\n'
+    assert (out / peft.CONFIG_FILE).read_text(encoding="utf-8") == '{\n  "peft_type": "LORA",\n  "r": 4\n}\n'
     with pytest.raises(ValueError, match="4 tensors, 6 expected"):
         peft.save(tensors(1), {"r": 4}, out, expected_tensors=6)
     assert peft.digest(out / peft.WEIGHTS_FILE) == first["tensor_sha256"]
@@ -120,7 +132,7 @@ def test_an_adapter_goes_out_under_the_servers_names_and_comes_back(adapter, tmp
                       targets=r"model\.language_model\.layers\.\d+\.(self_attn\.(q|v)_proj|linear_attn\.in_proj_qkv)",
                       metadata={"run": "x"})
     assert out["modules"] == 5 and (out["rank"], out["alpha"]) == (4, 8.0) and out["dtypes"] == {"F32": 5 * 2}
-    config = json.loads((tmp_path / "served" / peft.CONFIG_FILE).read_text())
+    config = json.loads((tmp_path / "served" / peft.CONFIG_FILE).read_text(encoding="utf-8"))
     assert config == {**template, "r": 4, "lora_alpha": 8.0}
     assert peft.header(tmp_path / "served" / peft.WEIGHTS_FILE)[0]["__metadata__"] == {
         "format": "pt", "adapter_step": "7", "run": "x"}
@@ -139,8 +151,8 @@ def test_a_bf16_folder_is_the_adapter_rounded_once(adapter, tmp_path):
     stored = load_file(str(tmp_path / "served" / peft.WEIGHTS_FILE))
     _, ours = ka.verify(adapter)
     assert all(torch.equal(stored[n], t.bfloat16()) for n, t in ours.items())
-    assert json.loads((tmp_path / "served" / peft.CONFIG_FILE).read_text()) == json.loads(
-        (adapter / ka.CONFIG_FILE).read_text())  # no template: the adapter's own config
+    assert json.loads((tmp_path / "served" / peft.CONFIG_FILE).read_text(encoding="utf-8")) == json.loads(
+        (adapter / ka.CONFIG_FILE).read_text(encoding="utf-8"))  # no template: the adapter's own config
 
 
 def test_what_does_not_fit_is_refused_before_anything_is_copied(adapter, tmp_path):
@@ -158,13 +170,23 @@ def test_what_does_not_fit_is_refused_before_anything_is_copied(adapter, tmp_pat
     before = {n: t.clone() for n, t in ka.adapter_state(model).items()}
     with pytest.raises(ValueError, match="tensors differ from the live adapter's"):
         peft.load(model, tmp_path / "served")  # the server's names, read as kilearn's
-    config = json.loads((tmp_path / "served" / peft.CONFIG_FILE).read_text())
+    from safetensors.torch import load_file, save_file
+    whole = load_file(str(tmp_path / "served" / peft.WEIGHTS_FILE))
+    dropped = sorted(whole)[0].rsplit(".lora_", 1)[0]  # one module, both its A and B
+    (tmp_path / "short").mkdir()
+    config_text = (tmp_path / "served" / peft.CONFIG_FILE).read_text(encoding="utf-8")
+    (tmp_path / "short" / peft.CONFIG_FILE).write_text(config_text, encoding="utf-8")
+    save_file({n: t for n, t in whole.items() if not n.startswith(dropped + ".")},
+              str(tmp_path / "short" / peft.WEIGHTS_FILE))
+    with pytest.raises(ValueError, match="tensors differ from the live adapter's: missing"):
+        peft.load(model, tmp_path / "short", names=NAMES)
+    config = json.loads((tmp_path / "served" / peft.CONFIG_FILE).read_text(encoding="utf-8"))
     for change, match in (({"use_dora": True}, "plain LoRA"), ({"rank_pattern": {"q": 8}}, "per-module")):
-        (tmp_path / "served" / peft.CONFIG_FILE).write_text(json.dumps({**config, **change}))
+        (tmp_path / "served" / peft.CONFIG_FILE).write_text(json.dumps({**config, **change}), encoding="utf-8")
         with pytest.raises(ValueError, match=match):
             peft.load(model, tmp_path / "served", names=NAMES)
     assert all(torch.equal(t, before[n]) for n, t in ka.adapter_state(model).items())
-    (tmp_path / "served" / peft.CONFIG_FILE).write_text(json.dumps(config))
+    (tmp_path / "served" / peft.CONFIG_FILE).write_text(json.dumps(config), encoding="utf-8")
     with pytest.raises(ValueError, match="no adapter"):
         peft.load(ck.load(tmp_path / "base")[0], tmp_path / "served", names=NAMES)
 
@@ -191,10 +213,10 @@ def test_a_soup_of_folders_averages_each_factor_in_fp32_and_rounds_once(tmp_path
         want.add_(parts[1][n].float(), alpha=0.35)
         want.add_(parts[2][n].float(), alpha=0.15)
         assert torch.equal(t, want.bfloat16())
-    record = json.loads((tmp_path / "soup" / peft.SOUP_FILE).read_text())
+    record = json.loads((tmp_path / "soup" / peft.SOUP_FILE).read_text(encoding="utf-8"))
     assert record["weights"] == [0.5, 0.35, 0.15] and record["tensor_sha256"] == got["tensor_sha256"]
     assert [s["tensor_sha256"] for s in record["sources"]] == [peft.digest(f / peft.WEIGHTS_FILE) for f in folders]
-    assert json.loads((tmp_path / "soup" / peft.CONFIG_FILE).read_text())["r"] == 4
+    assert json.loads((tmp_path / "soup" / peft.CONFIG_FILE).read_text(encoding="utf-8"))["r"] == 4
 
 
 def test_what_cannot_be_souped_is_refused(tmp_path):
@@ -205,8 +227,8 @@ def test_what_cannot_be_souped_is_refused(tmp_path):
             peft.soup(folders, weights, tmp_path / "x")
     with pytest.raises(ValueError, match="appears twice"):
         peft.soup([folders[0], folders[0]], (0.5, 0.5), tmp_path / "x")
-    config = json.loads((folders[1] / peft.CONFIG_FILE).read_text())
-    (folders[1] / peft.CONFIG_FILE).write_text(json.dumps({**config, "r": 8}))
+    config = json.loads((folders[1] / peft.CONFIG_FILE).read_text(encoding="utf-8"))
+    (folders[1] / peft.CONFIG_FILE).write_text(json.dumps({**config, "r": 8}), encoding="utf-8")
     with pytest.raises(ValueError, match=r"\['r'\] differ"):
         peft.soup(folders, (0.5, 0.35, 0.15), tmp_path / "x")
     assert not (tmp_path / "x").exists()

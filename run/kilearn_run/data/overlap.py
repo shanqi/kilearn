@@ -76,12 +76,13 @@ def ngrams(tokens: Sequence[str], n: int) -> set[tuple[str, ...]]:
     return {tuple(tokens[i:i + n]) for i in range(len(tokens) - n + 1)} if len(tokens) >= n else set()
 
 
-def skeleton(text: str, entities: Iterable[str] | None = None, *, protected: frozenset[str] = PROTECTED,
+def skeleton(text: str, entities: Iterable[str] | None = None, *, protected: frozenset[str] | None = None,
              proper_nouns: bool = True) -> str:
     """The text with what varies between two fillings of one template masked: links, emails, phone numbers, codes,
     flight numbers, dates, sums, times, then each of `entities` (longest first; a possessive with it), quoted
-    strings, title-case names not at a sentence's start (unless every word is `protected`), and numbers. Lower case,
-    single spaces."""
+    strings, title-case names not at a sentence's start (unless every word is `protected`, by default PROTECTED), and
+    numbers. Lower case, single spaces."""
+    protected = PROTECTED if protected is None else protected
     t = _quotes(text).replace("“", '"').replace("”", '"')
     for pattern, mark in ((_URL, "<URL>"), (_EMAIL, "<EMAIL>"), (_PHONE, "<PHONE>"), (_CODE, "<CODE>"),
                           (_FLIGHT, "<FLIGHT>"), (_ISO_DATE, "<DATE>"), (_MONTH_DAY, "<DATE>"),
@@ -124,13 +125,14 @@ class Hit:
 
 class Screen:
     """The five screens (module docstring) over evaluation `records`. `reserved` are names that may never appear
-    (reported as from `reserved_source`); `protected`, the words `skeleton` never masks."""
+    (reported as from `reserved_source`); `protected`, the words `skeleton` never masks (by default PROTECTED)."""
 
     def __init__(self, records: Iterable[Mapping[str, Any]], *, reserved: Sequence[str] = (),
                  reserved_source: str = "reserved", word_run: int = 13, gram: int = 8,
-                 tokenize: Callable[[str], list[str]] = words, protected: frozenset[str] = PROTECTED):
+                 tokenize: Callable[[str], list[str]] = words, protected: frozenset[str] | None = None):
         self.reserved, self.reserved_source = tuple(reserved), reserved_source
-        self.word_run, self.gram, self.tokenize, self.protected = word_run, gram, tokenize, protected
+        self.word_run, self.gram, self.tokenize = word_run, gram, tokenize
+        self.protected = PROTECTED if protected is None else protected
         self.names = {"run": f"{word_run}_word_run", "gram": f"{gram}_gram"}
         self.runs: dict[tuple[str, ...], tuple[str, str]] = {}
         self.grams: dict[tuple[str, ...], tuple[str, str]] = {}
@@ -148,7 +150,7 @@ class Screen:
                     self.runs.setdefault(g, where)
                 for g in ngrams(toks, gram):
                     self.grams.setdefault(g, where)
-                skel = skeleton(text, entities, protected=protected)
+                skel = skeleton(text, entities, protected=self.protected)
                 if _meaningful(skel):
                     self.skeletons.setdefault(skel, where)
             for skel in rec.get("skeletons") or []:

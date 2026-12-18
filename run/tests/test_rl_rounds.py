@@ -50,7 +50,7 @@ def test_tensor_digest_reads_the_tensors_only(tmp_path):
     for d, step in ((a, 1), (b, 2)):
         d.mkdir()
         tensors_file(d / "adapter.safetensors", b"same weights", step)  # the header's notes differ
-        (d / "manifest.json").write_text(json.dumps({"step": step}))
+        (d / "manifest.json").write_text(json.dumps({"step": step}), encoding="utf-8")
     assert rd.tensor_digest(a) == rd.tensor_digest(b)
     tensors_file(b / "adapter.safetensors", b"other weights")
     assert rd.tensor_digest(a) != rd.tensor_digest(b)
@@ -146,7 +146,7 @@ def test_a_corrupt_round_is_refused_before_any_row_is_written(tmp_path):
     assert len(out) == 1 and out[0]["corrupt"] == ["t0#1: {'mismatch': 1}"]
     assert (d / "REFUSED").exists() and folder.stopped and not (d / "ROLLED").exists()
     assert not (d / "rows.jsonl").exists()
-    assert json.loads((folder.root / "done.json").read_text())["ended"] == "round 0 corrupt"
+    assert json.loads((folder.root / "done.json").read_text(encoding="utf-8"))["ended"] == "round 0 corrupt"
 
 
 class FakeTrainer:
@@ -178,7 +178,8 @@ class Refused(RuntimeError):
 def rolled(folder, r, rows):
     d = folder.round(r)
     rd.write_rows(d, rows)
-    (d / "rollout.json").write_text(json.dumps({"policy": f"pol-s{r:04d}", "row_counts": {"calls": len(rows)}}))
+    rollout = {"policy": f"pol-s{r:04d}", "row_counts": {"calls": len(rows)}}
+    (d / "rollout.json").write_text(json.dumps(rollout), encoding="utf-8")
     (d / "ROLLED").touch()
 
 
@@ -195,7 +196,7 @@ def test_the_training_side_steps_each_round_on_a_schedule_and_soups(tmp_path):
     assert "gap" in out[0] and "gap" not in out[1]
     assert all((folder.round(r) / "TRAINED").exists() for r in range(6)) and (folder.init / "TRAINED").exists()
     assert tr.souped == (["005", "004", "001"], [0.5, 0.35, 0.15], "factors")  # of the checkpoints 0, 1, 3, 4, 5
-    soup = json.loads((folder.root / "soup" / "soup.json").read_text())
+    soup = json.loads((folder.root / "soup" / "soup.json").read_text(encoding="utf-8"))
     assert soup["steps"] == [5, 4, 2] and soup["form"] == "factors"
 
 
@@ -211,7 +212,7 @@ def test_null_rounds_zero_advantages_and_a_refused_round_stops_the_run(tmp_path)
     with pytest.raises(Refused):
         rd.train_rounds(folder2, FakeTrainer(refuse_at=1), rounds=2, lr=0.1, refused=(Refused,), log=lambda _: None)
     assert (folder2.round(1) / "REFUSED").exists() and folder2.stopped
-    assert json.loads((folder2.round(1) / "step.json").read_text())["refused"] == ["too far"]
+    assert json.loads((folder2.round(1) / "step.json").read_text(encoding="utf-8"))["refused"] == ["too far"]
     assert not (folder2.round(1) / "TRAINED").exists()
 
 
@@ -248,7 +249,7 @@ def run_on_cpu(tmp_path, word_tokenizer, tiny_base, tiny_records, *, rounds, lr,
     from kilearn_run.serve.vllm import Server
     from kilearn_run.stages.rollout import RLTrainer
     from kilearn_run.testing import adapter_recipe
-    from rl_toy import LocalServer, words_env
+    from kilearn_run.testing.rl import LocalServer, words_env
 
     lora = {"kind": "lora", "targets": ["q_proj", "v_proj", "in_proj_qkv", "o_proj", "out_proj", "gate_proj",
                                         "up_proj", "down_proj"], "rank": 8, "alpha": 16.0}
@@ -282,7 +283,8 @@ def run_on_cpu(tmp_path, word_tokenizer, tiny_base, tiny_records, *, rounds, lr,
             for t in env.tasks():
                 ids = torch.tensor([local.render([{"role": "user", "content": t.prompt}])])
                 with torch.no_grad():
-                    total += float(torch.softmax(local.loaded.model(input_ids=ids).logits[0, -1].float(), -1)[passing].sum())
+                    logits = local.loaded.model(input_ids=ids).logits[0, -1].float()
+                    total += float(torch.softmax(logits, -1)[passing].sum())
             return total / len(env.tasks())
 
     try:
@@ -307,9 +309,9 @@ def test_a_whole_run_on_cpu_learns(pg_kind, tmp_path, word_tokenizer, tiny_base,
     rounds = 12
     folder, log, gaps, local, before, after = run_on_cpu(tmp_path, word_tokenizer, tiny_base, tiny_records,
                                                          rounds=rounds, lr=0.01)
-    done = json.loads((folder.root / "done.json").read_text())
+    done = json.loads((folder.root / "done.json").read_text(encoding="utf-8"))
     assert done["ended"] == "rounds" and done["rounds"] == rounds
-    served = [json.loads((folder.round(r) / "served.json").read_text())["name"] for r in range(rounds)]
+    served = [json.loads((folder.round(r) / "served.json").read_text(encoding="utf-8"))["name"] for r in range(rounds)]
     assert served[0] == "pol-s0000" and served[-1] == f"pol-s{rounds - 1:04d}"
     assert local.resets >= rounds and {q["temperature"] for q in local.requests} == {1.0}
     assert gaps and all(g == pytest.approx(0.0, abs=1e-5) for g in gaps)  # the server sampled what the trainer held
@@ -325,7 +327,7 @@ def test_a_run_on_cpu_soups_what_it_served(pg_kind, tmp_path, word_tokenizer, ti
 
     folder, log, _, _, _, _ = run_on_cpu(tmp_path, word_tokenizer, tiny_base, tiny_records, rounds=4, lr=0.01,
                                          soup=("served", 1))
-    soup = json.loads((folder.root / "soup" / "soup.json").read_text())
+    soup = json.loads((folder.root / "soup" / "soup.json").read_text(encoding="utf-8"))
     assert soup["form"] == "served" and soup["rounds"] == [3, 2, 1]
     served = [folder.root / "soup" / "served" / f"{r:03d}" for r in (3, 2, 1)]
     peft.soup(served, rd.SOUP_WEIGHTS, tmp_path / "again")
@@ -343,6 +345,7 @@ def test_a_null_run_on_cpu_moves_nothing(pg_kind, tmp_path, word_tokenizer, tiny
     assert not (tmp_path / "served" / "step_0000" / "manifest.json").exists()
     assert (tmp_path / "served" / "step_0000" / "adapter_model.safetensors").exists()
     assert after == before
-    served = [json.loads((folder.round(r) / "served.json").read_text()) for r in range(3)]
+    served = [json.loads((folder.round(r) / "served.json").read_text(encoding="utf-8")) for r in range(3)]
     assert {s["name"] for s in served} == {"pol-s0000"}  # the same tensors keep the name they were served under
-    assert json.loads((folder.round(2) / "next.json").read_text())["unchanged_from"].endswith("002/adapter")
+    unchanged = json.loads((folder.round(2) / "next.json").read_text(encoding="utf-8"))["unchanged_from"]
+    assert unchanged.endswith("002/adapter")

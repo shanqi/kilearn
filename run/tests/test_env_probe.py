@@ -72,8 +72,8 @@ def adapter(tmp_path):
     from kilearn import peft
     import torch
 
-    peft.save({"base_model.model.m.lora_A.weight": torch.ones(2, 3), "base_model.model.m.lora_B.weight": torch.ones(3, 2)},
-              {"peft_type": "LORA", "r": 2, "lora_alpha": 4}, tmp_path / "adapter")
+    tensors = {"base_model.model.m.lora_A.weight": torch.ones(2, 3), "base_model.model.m.lora_B.weight": torch.ones(3, 2)}
+    peft.save(tensors, {"peft_type": "LORA", "r": 2, "lora_alpha": 4}, tmp_path / "adapter")
     return tmp_path / "adapter"
 
 
@@ -99,11 +99,13 @@ def test_a_suite_is_scored_retried_and_summed(adapter, tmp_path):
     assert s["details"] == {"means": {"calls": 3.0}, "counts": {"unsafe": 1}}
     lo, hi = s["interval_95"]
     assert lo <= s["pass_rate"] <= hi
-    tries = [json.loads(line) for line in (tmp_path / "out" / "cand_1" / "tries.jsonl").read_text().splitlines()]
+    lines = (tmp_path / "out" / "cand_1" / "tries.jsonl").read_text(encoding="utf-8").splitlines()
+    tries = [json.loads(line) for line in lines]
     assert [(t["task"], t["slot"]) for t in tries] == [(k, i) for k in "abc" for i in range(3)]
     assert tries[4]["retried"] == ["server down"] and tries[7]["kind"] == "infra" and tries[7]["grade"] is None
     assert tries[0]["episode"]["record"]["model"] == alias
-    assert json.loads((tmp_path / "out" / "cand_1" / "summary.json").read_text()) == json.loads(json.dumps(s))
+    summary = json.loads((tmp_path / "out" / "cand_1" / "summary.json").read_text(encoding="utf-8"))
+    assert summary == json.loads(json.dumps(s))
 
 
 def test_a_finished_suite_is_reused_and_one_with_infra_errors_is_not(adapter, tmp_path):
@@ -151,7 +153,7 @@ def test_a_suite_on_the_tiny_models_server(tmp_path, word_tokenizer, tiny_base, 
     from kilearn_run.serve.vllm import Server
     from kilearn_run.stages.rollout import RLTrainer
     from kilearn_run.testing import adapter_recipe
-    from rl_toy import LocalServer, words_env
+    from kilearn_run.testing.rl import LocalServer, words_env
 
     recipe = adapter_recipe(tmp_path, word_tokenizer, base=str(tiny_base), precision="fp32", base_dtype="fp32",
                             activation_checkpointing=False)
