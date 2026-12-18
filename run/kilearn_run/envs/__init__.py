@@ -27,6 +27,8 @@ and, where it has them:
                                     programs); raises when episodes would be wasted. Runners call it by name: a check
                                     does not depend on which function a runner was handed
     evolve(task, grades, *, seed)   a harder task made from one the policy passed every time, or None
+    controls, task_errors, episode_errors, mutations, script_options
+                                    what `kilearn_run.evals.verifier` plays and checks to verify a task's grader
 
 Environments are a registry. A small example is built in (`toy_tools`, arithmetic with a calculator tool, for tests
 and examples); a project adds its own with `register(module, by=)`.
@@ -46,7 +48,8 @@ from kilearn_run.serve import Call, Policy
 __all__ = ["Episode", "Grade", "OPTIONAL", "REQUIRED", "environment", "play", "register", "registered"]
 
 REQUIRED = ("NAME", "tasks", "task_key", "task_family", "run", "grade")
-OPTIONAL = ("cluster", "preflight", "evolve")
+OPTIONAL = ("cluster", "preflight", "evolve", "controls", "task_errors", "episode_errors", "mutations",
+            "script_options")
 
 
 @dataclass

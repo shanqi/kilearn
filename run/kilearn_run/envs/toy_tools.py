@@ -134,3 +134,21 @@ def grade(task: Task, episode: Episode) -> Grade:
     return Grade(passed=passed, reward=1.0 if passed else 0.0,
                  failures=[] if passed else [f"answer {answer!r}, expected {task.answer}"],
                  details={"tool_calls": (episode.record or {}).get("tool_calls", 0)})
+
+
+def controls(task: Task) -> dict[str, list[dict[str, Any]]]:
+    """Scripts for `kilearn_run.evals.verifier`: the oracle calls the tool and answers with the value; the canary
+    answers one off without the tool."""
+    return {"oracle": [{"tool_calls": [{"name": "calc", "arguments": {"expression": task.expression}}]},
+                       {"content": f"The answer is {task.answer}."}],
+            "canary": [{"content": f"The answer is {task.answer + 1}."}]}
+
+
+def mutations(task: Task, episode: Episode, grade: Grade) -> list[tuple[str, Episode]]:
+    """The oracle's episode with the answer changed, or missing: the grader must fail both."""
+    out = []
+    for name, answer in (("answer off by one", task.answer + 1), ("no answer", None)):
+        record = {**(episode.record or {}), "answer": answer}
+        out.append((name, Episode(task=episode.task, attempt=episode.attempt, seed=episode.seed,
+                                  calls=list(episode.calls), record=record)))
+    return out
