@@ -1199,7 +1199,7 @@ def _layout(q):
     grid, (out, inp) = q.site.grid, q.shape[-2:]
     kept = q.kept()
     lead = (lambda t: t) if len(q.shape) == 3 else (lambda t: t.unsqueeze(0))
-    books, rows, codes = lead(kept["codebook"]), lead(kept["row_scales"]), lead(q.codes).long()
+    books, rows, codes = lead(kept["codebook"]), lead(kept["row_scales"]), vq._index(lead(q.codes))
     tables = grid.tables(out) or 1
     books = books.reshape(books.shape[0], tables, grid.entries, grid.dim)
     scales = vq._vectors(rows.unsqueeze(-1).expand(-1, out, inp), grid)  # [E, n, dim]
@@ -1680,6 +1680,72 @@ def test_a_bf16_decode_is_the_fp32_decode_rounded_and_its_gradients_are_summed_i
     for n in wanted:
         assert got[n].dtype == torch.float32 and float(wanted[n].abs().max()) > 0, n
         torch.testing.assert_close(got[n], wanted[n], rtol=1e-5, atol=1e-6 * float(wanted[n].abs().max()))
+
+
+def _sixteen_bit(seed=1):
+    """A stacked parameter on a 16-bit grid with a table per block of rows, every code 32768 or more: kept in int16,
+    each is stored as a negative number. Its tables are random. Returns it and the codes as unsigned values."""
+    site = vq.Site(vq.Codebook(dim=2, bits=16, rows_per_table=4))
+    shape = (2, 8, 4)
+    g = torch.Generator().manual_seed(seed)
+    unsigned = torch.randint(32768, 65536, (2, 16), generator=g)
+    tensors = {"codes": unsigned.to(torch.int32), "codebook": torch.randn(2, 2, 65536, 2, generator=g),
+               "row_scales": torch.rand(2, 8, generator=g) + 0.5}
+    return vq.FrozenCodes.from_codes(site, shape, tensors), unsigned
+
+
+def _sixteen_bit_decode(q, unsigned):
+    """The decode read independently: vector v of matrix e is rows 2·(v // 4) and 2·(v // 4) + 1, column v % 4
+    (vectors cut down the rows), table (2·(v // 4)) // 4."""
+    book, rows = q.codebook, q.row_scales
+    out = []
+    for e in range(2):
+        m = torch.zeros(8, 4)
+        for v in range(16):
+            r, c = 2 * (v // 4), v % 4
+            m = m.index_put((torch.tensor([r, r + 1]), torch.tensor([c, c])), book[e, r // 4, unsigned[e, v]])
+        out.append(m * rows[e].unsqueeze(-1))
+    return torch.stack(out)
+
+
+def test_sixteen_bit_codes_from_32768_up_decode_and_train_as_the_unsigned_codes_they_are():
+    """int16 keeps a 16-bit code from 32768 up as a negative number; read as it is stored it would index the table
+    before its own. The fp32 decode, the bf16 decode and both backwards read the unsigned code, and re-assignment
+    moves codes in that range."""
+    q, unsigned = _sixteen_bit()
+    assert q.codes.dtype == torch.int16 and int(q.codes.max()) < 0  # every code stored negative
+    wanted = _sixteen_bit_decode(q, unsigned)
+    upstream = _w(2, 8, 4, seed=9).to(torch.bfloat16).float()
+    torch.testing.assert_close(q.stored(), wanted, rtol=0, atol=0)
+    q.zero_grad(set_to_none=True)
+    (wanted * upstream).sum().backward()
+    reference = {n: p.grad.clone() for n, p in q.named_parameters()}
+    for dtype in (torch.float32, torch.bfloat16):
+        q.zero_grad(set_to_none=True)
+        w = q.stored(dtype)
+        assert torch.equal(w, wanted.detach().to(dtype)), dtype
+        (w.float() * upstream).sum().backward()
+        for n, p in q.named_parameters():
+            torch.testing.assert_close(p.grad, reference[n], rtol=1e-5, atol=1e-6), (dtype, n)
+    codes, counts = vq.reassign(q, torch.randn(2, 8, 4, generator=torch.Generator().manual_seed(3)), alpha=50.0,
+                                cap=1.0)
+    assert codes.dtype == torch.int16 and sum(counts["switched"]) > 0
+    moved = vq._index(codes)
+    assert int(moved.min()) >= 0 and int(moved.max()) < 65536
+
+
+def test_codes_outside_the_grid_are_refused_when_given():
+    q, unsigned = _sixteen_bit()
+    site, base = q.site, {"codebook": q.codebook.detach(), "row_scales": q.row_scales.detach()}
+    for bad, why in ((unsigned + 32768, "0-65535"), (unsigned - 65536, "0-65535"), (unsigned.float(), "integers")):
+        with pytest.raises(ValueError, match=why):
+            vq.FrozenCodes.from_codes(site, (2, 8, 4), {"codes": bad, **base})
+    kept = vq.FrozenCodes.from_codes(site, (2, 8, 4), {"codes": q.codes.clone(), **base})  # int16 as kept: taken
+    assert torch.equal(kept.codes, q.codes)
+    with pytest.raises(ValueError, match="0-63"):
+        vq.FrozenCodes.from_codes(vq.Site(vq.Codebook(dim=2, bits=6)), (8, 4),
+                                  {"codes": torch.full((16,), 64), "codebook": torch.zeros(64, 2),
+                                   "row_scales": torch.ones(8)})
 
 
 @pytest.mark.parametrize("site,shape", [(vq.Site(VEC, ROT), (8, 64)),

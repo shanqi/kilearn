@@ -383,10 +383,18 @@ def fit_codebook(weight: torch.Tensor, grid: Codebook, *, rounds: int = 8, seed:
 
 # --- the module that holds one parameter ------------------------------------------------------------------------
 
+def _index(codes: torch.Tensor) -> torch.Tensor:
+    """A codebook grid's codes as indices. Codes of 9-16 bits are kept in int16, so a 16-bit code from 32768 up is
+    stored as its two's complement and read back here as the unsigned value it is: taken as it is stored it would
+    index from the end of its table, or of the table before it where a parameter has a table per block of rows."""
+    idx = codes.long()
+    return idx & 0xFFFF if codes.dtype == torch.int16 else idx
+
+
 def _codebook_matrix(book: torch.Tensor, codes: torch.Tensor, grid: Codebook, out: int, inp: int) -> torch.Tensor:
     """One matrix's decode before its row scales, in the codebook's dtype: `book` is [entries, dim] or, with a table
     per block of rows, [tables, entries, dim]; `codes` is [n]."""
-    idx = codes.long()
+    idx = _index(codes)
     if book.dim() == 3:  # vector p·inp + i belongs to rows dim·p …, so to table dim·p // rows_per_table
         idx = idx + torch.arange(idx.shape[-1], device=idx.device) // inp * grid.dim // grid.rows_per_table * grid.entries
         book = book.flatten(0, 1)
@@ -428,7 +436,7 @@ class _NarrowDecode(torch.autograd.Function):
             if want_rows:
                 d_rows[e] = (g * _codebook_matrix(books[e].float(), codes_[e], grid, out, inp)).sum(-1)
             if want_book:
-                idx = codes_[e].long()
+                idx = _index(codes_[e])
                 flat = d_book[e].view(-1, grid.dim)
                 if books.dim() == 4:  # a table per block of rows: the same offsets the decode takes
                     idx = idx + torch.arange(idx.shape[-1], device=idx.device) // inp * grid.dim \
@@ -560,7 +568,7 @@ class FrozenCodes(nn.Module):
             scales, mins = self._part("affine_scales"), self._part("affine_mins")
             q = self.codes.to(scales.dtype).unflatten(-1, (-1, grid.group))
             return (q * scales.unsqueeze(-1) + mins.unsqueeze(-1)).flatten(-2)
-        idx = self.codes.long()
+        idx = _index(self.codes)
         book = self._part("codebook")
         tables = grid.tables(out)
         if tables is not None:  # vector p·inp + i belongs to rows dim·p …, so to table dim·p // rows_per_table
@@ -615,6 +623,14 @@ class FrozenCodes(nn.Module):
         for name, t in tensors.items():
             if tuple(t.shape) != tuple(own[name].shape):
                 raise ValueError(f"{name}: expected {list(own[name].shape)}, got {list(t.shape)}")
+        codes = tensors["codes"]
+        if codes.is_floating_point() or codes.dtype == torch.bool:
+            raise ValueError(f"codes are integers, got {codes.dtype}")
+        top = (1 << site.grid.bits) - 1
+        index = _index(codes) if codes.dtype == torch.int16 else codes.long()  # int16: as this module keeps them
+        if codes.numel() and (int(index.min()) < 0 or int(index.max()) > top):
+            raise ValueError(f"codes of a {site.grid.bits}-bit grid are 0-{top}, got {int(index.min())}-"
+                             f"{int(index.max())}")
         q.load_state_dict({n: t.to(own[n].dtype) for n, t in tensors.items()})
         return q
 
@@ -898,7 +914,7 @@ def reassign(q: FrozenCodes, grad: torch.Tensor, *, alpha: float, cap: float,
             g = q._rotate_in(g, angles if angles.dim() == 2 else angles[e])
         g = _vectors(g, grid)  # [n, dim]
         scales = _vectors(rows[e].unsqueeze(-1).expand(out, inp), grid)  # each weight's row scale
-        codes = new[e].long()
+        codes = _index(new[e])
         best = torch.zeros(n, dtype=g.dtype, device=g.device)  # a vector's gain; zero where it stays
         pick = codes.clone()
         for t in range(books.shape[1]) if alpha > 0 else ():  # with no step every target is where it is
