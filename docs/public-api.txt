@@ -1081,19 +1081,23 @@ module kilearn_run.serve
     .to_json(self) -> 'dict[str, Any]'
   Policy: class kilearn_run.serve.Policy(object)(base_url: 'str', model: 'str', version: 'str' = '', sampling: 'Mapping[str, Any]' = <factory>, api_key: 'str | None' = None, timeout: 'float' = 600.0) -> None
   SAMPLING_KEYS: tuple = ('temperature', 'top_p', 'top_k', 'min_p', 'presence_penalty', 'frequency_penalty', 'repetition_penalty', 'seed', 'max_tokens')
-  ServeError: class kilearn_run.serve.ServeError(RuntimeError)
+  ServeError: class kilearn_run.serve.ServeError(RuntimeError)(message: 'str', *, kind: 'str' = 'connection', status: 'int | None' = None, body: 'str' = '')
   chat: def kilearn_run.serve.chat(policy: 'Policy', messages: 'Sequence[Mapping[str, Any]]', *, tools: 'Sequence[Mapping[str, Any]] | None' = None, role: 'str' = 'policy', trains: 'bool | None' = None, model: 'str | None' = None, extra: 'Mapping[str, Any] | None' = None, retries: 'int' = 0) -> 'tuple[dict[str, Any], Call]'
-  complete: def kilearn_run.serve.complete(target: 'Policy', body: 'Mapping[str, Any]', *, role: 'str' = 'policy', trains: 'bool' = True, capture: 'bool' = True, retries: 'int' = 0) -> 'tuple[dict[str, Any], Call]'
+  complete: def kilearn_run.serve.complete(target: 'Policy', body: 'Mapping[str, Any]', *, role: 'str' = 'policy', trains: 'bool' = True, capture: 'bool' = True, retries: 'int' = 0, stream: 'bool' = False) -> 'tuple[dict[str, Any], Call]'
+  opener: def kilearn_run.serve.opener() -> 'urllib.request.OpenerDirector'
   read_completion: def kilearn_run.serve.read_completion(reply: 'Mapping[str, Any]') -> 'tuple[list[int] | None, list[int] | None, list[float] | None, Any]'
+  read_stream: def kilearn_run.serve.read_stream(text: 'str') -> 'dict[str, Any]'
 
 module kilearn_run.serve.relay
   Exchange: class kilearn_run.serve.relay.Exchange(object)(index: 'int', started: 'float', seconds: 'float', messages: 'list[Any]', tools: 'list[Any]', message: 'dict[str, Any]', call: 'Call', delivered: 'dict[str, Any] | None' = None, blocked: 'str | None' = None, meta: 'dict[str, Any]' = <factory>) -> None
+    .to_json(self) -> 'dict[str, Any]'
+  Failure: class kilearn_run.serve.relay.Failure(object)(role: 'str', kind: 'str', status: 'int | None', message: 'str', body: 'str', exchanges_before: 'int', policy_before: 'int') -> None
     .to_json(self) -> 'dict[str, Any]'
   Relay: class kilearn_run.serve.relay.Relay(object)(route: 'Callable[[dict[str, Any]], Route]', *, models: 'Sequence[str]' = (), deliver: 'Callable[[dict[str, Any], Route], tuple[dict[str, Any], str | None]] | None' = None, stream_default: 'bool' = False, raw_paths: 'Sequence[str]' = (), upstream: 'Policy | None' = None, retries: 'int' = 3, open_: 'bool' = False)
     .calls(self) -> 'list[Call]'
     .close(self) -> 'None'
     .quiet_for(self) -> 'float'
-  Route: class kilearn_run.serve.relay.Route(object)(role: 'str' = 'policy', trains: 'bool' = True, capture: 'bool' = True, target: 'Policy | None' = None, reply: 'Callable[[dict[str, Any]], tuple[dict[str, Any], Call]] | None' = None, refuse: 'str | None' = None, raw: 'bool' = False, record: 'bool' = True, fields: 'Mapping[str, Any]' = <factory>, drop: 'Sequence[str]' = (), meta: 'Mapping[str, Any]' = <factory>, after: 'Callable[[dict[str, Any], dict[str, Any]], None] | None' = None) -> None
+  Route: class kilearn_run.serve.relay.Route(object)(role: 'str' = 'policy', trains: 'bool' = True, capture: 'bool' = True, target: 'Policy | None' = None, reply: 'Callable[[dict[str, Any]], tuple[dict[str, Any], Call]] | None' = None, refuse: 'str | None' = None, raw: 'bool' = False, record: 'bool' = True, fields: 'Mapping[str, Any]' = <factory>, drop: 'Sequence[str]' = (), meta: 'Mapping[str, Any]' = <factory>, after: 'Callable[[dict[str, Any], dict[str, Any]], None] | None' = None, stream: 'bool' = False, answer: 'Callable[[dict[str, Any]], dict[str, Any]] | None' = None, failure: 'str' = 'upstream failure') -> None
   sse: def kilearn_run.serve.relay.sse(model: 'str', message: 'Mapping[str, Any]', usage: 'Mapping[str, Any]') -> 'bytes'
 
 module kilearn_run.serve.routed
@@ -1102,11 +1106,14 @@ module kilearn_run.serve.routed
   encode: def kilearn_run.serve.routed.encode(raw: 'Any') -> 'str'
 
 module kilearn_run.serve.scripted
-  Script: class kilearn_run.serve.scripted.Script(object)(steps: 'Sequence[Step]', *, model: 'str' = 'script', user_text: 'Callable[[str], str]' = <function Script.<lambda>>, render: 'Callable[[Mapping[str, Any], Sequence[Mapping[str, Any]]], Mapping[str, Any]] | None' = None)
+  Script: class kilearn_run.serve.scripted.Script(object)(steps: 'Sequence[Step]', *, model: 'str' = 'script', user_text: 'Callable[[str], str]' = <function Script.<lambda>>, render: 'Callable[[Mapping[str, Any], Sequence[Mapping[str, Any]]], Mapping[str, Any]] | None' = None, answer: 'Callable[[Mapping[str, Any]], Mapping[str, Any] | None] | None' = None)
     .base_url: property
+    .call(self, body: 'Mapping[str, Any]') -> 'tuple[dict[str, Any], Call]'
     .close(self) -> 'None'
+    .played: property
     .policy(self, **kw: 'Any') -> 'Policy'
     .reply(self, body: 'Mapping[str, Any]') -> 'dict[str, Any]'
+    .select(self, body: 'Mapping[str, Any]') -> 'tuple[int, Step | None]'
     .start(self) -> "'Script'"
   Step: UnionType
 

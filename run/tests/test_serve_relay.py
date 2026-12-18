@@ -12,7 +12,8 @@ import pytest
 
 import kilearn_run.serve as serve
 from kilearn_run.serve import Call, Policy
-from kilearn_run.serve.relay import Relay, Route, sse
+from kilearn_run.serve.relay import Failure, Relay, Route, sse
+from kilearn_run.serve.scripted import Script
 
 pytestmark = pytest.mark.t0
 
@@ -27,7 +28,7 @@ class _Upstream(BaseHTTPRequestHandler):
         st["got"].append((self.path, body))
         if st["fail"] > 0:
             st["fail"] -= 1
-            self.send_response(503)
+            self.send_response(st["status"])
             self.send_header("Content-Length", "4")
             self.end_headers()
             self.wfile.write(b"busy")
@@ -54,7 +55,7 @@ class _Upstream(BaseHTTPRequestHandler):
 def upstream(monkeypatch):
     monkeypatch.setattr(serve, "_sleep", lambda s: None)
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Upstream)
-    httpd.state = {"got": [], "fail": 0, "tool": False}
+    httpd.state = {"got": [], "fail": 0, "tool": False, "status": 503}
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     url = f"http://127.0.0.1:{httpd.server_address[1]}/v1"
     yield httpd.state, Policy(base_url=url, model="policy-s0003", version="v3",
@@ -179,11 +180,87 @@ def test_other_paths_go_to_the_upstream_as_they_are(upstream):
 def test_a_failing_server_is_tried_again_then_answered_502_and_kept(upstream):
     st, policy = upstream
     st["fail"] = 2
-    with Relay(lambda r: Route(target=policy), retries=2) as relay:
+    with Relay(lambda r: Route(target=policy, failure="no model"), retries=2) as relay:
         assert _post(relay, {"messages": []})[0] == 200 and len(st["got"]) == 3
         st["fail"] = 5
+        status, _, data = _post(relay, {"messages": []})
+        assert status == 502 and json.loads(data) == {"error": {"message": "no model"}}
+        assert len(relay.exchanges) == 1 and relay.errors == []
+        failure, = relay.failures
+        assert failure == Failure(role="policy", kind="http", status=503, message=failure.message, body="busy",
+                                  exchanges_before=1, policy_before=1)
+        assert "HTTP 503" in failure.message and failure.to_json()["status"] == 503
+
+
+def test_a_raw_routes_server_error_is_a_kept_failure_as_any_other(upstream):
+    st, policy = upstream
+    st["fail"], st["status"] = 2, 500
+    route = Route(role="scorer", trains=False, raw=True, target=policy, after=lambda req, reply: None)
+    with Relay(lambda r: route, raw_paths=("/completion",), upstream=policy) as relay:
         assert _post(relay, {"messages": []})[0] == 502
-        assert len(relay.errors) == 1 and "HTTP 503" in relay.errors[0] and len(relay.exchanges) == 1
+        assert _post(relay, {"prompt": "x"}, path="/completion")[0] == 502
+        assert [(f.role, f.kind, f.status) for f in relay.failures] == [("scorer", "http", 500),
+                                                                        ("/completion", "http", 500)]
+        assert len(st["got"]) == 2  # a raw request is sent once
+
+
+def test_an_answer_route_answers_with_its_object_and_sends_nothing(upstream):
+    st, _ = upstream
+    seen = []
+    route = Route(answer=lambda body: {"scores": [body["n"]], "choices": []},
+                  after=lambda req, reply: seen.append(reply))
+    with Relay(lambda r: route) as relay:
+        status, ctype, data = _post(relay, {"n": 3})
+        assert (status, ctype, json.loads(data)) == (200, "application/json", {"scores": [3], "choices": []})
+        assert seen == [{"scores": [3], "choices": []}] and relay.exchanges == [] and st["got"] == []
+
+
+def test_a_streamed_route_sends_a_stream_and_records_the_call_it_stands_for(upstream):
+    st, policy = upstream
+    with Relay(lambda r: Route(target=policy, trains=False, capture=False, stream=True), models=["first"]) as relay:
+        status, ctype, data = _post(relay, {"messages": [], "stream": False})
+        assert status == 200 and json.loads(data)["model"] == "first"  # the request named no model
+        sent = st["got"][0][1]
+        assert sent["stream"] is True and sent["stream_options"] == {"include_usage": True}
+        # the fake answers one reply even when asked for a stream: it is read as it comes
+        assert relay.exchanges[0].call.completion_ids == [7]
+
+
+def test_a_script_answers_in_process_with_only_what_its_step_recorded():
+    script = Script([{"tool_calls": [{"name": "f", "arguments": {}}]},
+                     {"content": "done", "completion_token_ids": [1, 2], "finish_reason": "length"}])
+    first, call = script.call({"model": "m", "messages": [{"role": "user", "content": "hi"}]})
+    assert first["choices"][0]["message"]["tool_calls"][0]["id"] == "call_0_0"
+    assert (call.completion_ids, call.finish, call.model, call.trains) == (None, None, "m", False)
+    asked = len(json.dumps([{"role": "user", "content": "hi"}]))
+    said = len(json.dumps(first["choices"][0]["message"]))
+    assert call.usage["total_tokens"] == max(2, (asked + said) // 4) == first["usage"]["total_tokens"]
+    _, second = script.call({"messages": []})
+    third, again = script.call({"messages": []})
+    assert (second.completion_ids, second.finish, again.finish) == ([1, 2], "length", "length")
+    assert third["id"] == "script-1" and len(script.requests) == 3  # the last step repeats, under its own index
+    assert script.played == 3 and script.select({"messages": []}) == (1, script.steps[1]) and script.played == 4
+
+
+def test_a_script_answers_what_its_hook_takes_without_moving_over_http_and_in_process():
+    scored = {"object": "chat.completion", "choices": [], "scores": [0.9, 0.1]}
+    script = Script([{"content": "one"}, {"content": "two"}],
+                    answer=lambda body: scored if "options" in body else None)
+    reply, call = script.call({"messages": [], "options": ["a", "b"]})
+    assert reply == scored and call.usage == {} and script.played == 0
+    with script:
+        req = urllib.request.Request(script.base_url + "/chat/completions", method="POST",
+                                     data=json.dumps({"messages": [], "options": ["a"]}).encode())
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            assert json.loads(resp.read()) == scored
+        assert script.reply({"messages": []})["choices"][0]["message"]["content"] == "one"
+    assert len(script.requests) == 3 and script.played == 1
+
+
+def test_a_routed_script_reads_the_latest_user_turn_that_has_words():
+    script = Script([{"match_user": "alpha", "content": "A"}, {"match_user": "beta", "content": "B"}])
+    messages = [{"role": "user", "content": "beta"}, {"role": "user", "content": None}]
+    assert script.reply({"messages": messages})["choices"][0]["message"]["content"] == "B"
 
 
 def test_the_program_needs_the_token_and_the_relay_lists_its_models(upstream):

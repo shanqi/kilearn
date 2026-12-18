@@ -5,9 +5,11 @@ An environment whose episodes run a program of their own (an agent that makes it
 `serve.chat`; it points the program at a `Relay` instead. For each chat request the relay asks `route(request)` where
 the call goes and what it is: the policy's own call (captured, under the policy's sampling, and trained on), another
 model's (a helper, a background job: captured or not, never trained on), a call answered without a server (a scripted
-model, for tests and fixtures), or one refused. It sends the call on as one non-streaming request (`serve.complete`),
-records an `Exchange` with the server's exact tokens, and answers the program as it asked: a JSON reply, or the same
-message as server-sent events.
+model, for tests and fixtures), or one refused. It sends the call on (`serve.complete`: as one reply, or streamed and
+put back together), records an `Exchange` with the server's exact tokens, and answers the program as it asked: a JSON
+reply, or the same message as server-sent events. A call the server fails is answered 502 and kept as a `Failure`
+(its status, what the server said, how many calls came before it), from which an environment can tell a server's
+fault from its policy's.
 
 What the program receives may differ from what the model wrote: `deliver(message, route)` can replace a message (a
 tool call a safety rule refuses, say), and the exchange records both. Everything specific to one program (which of its
@@ -17,6 +19,7 @@ requests are which, the fields it needs rewritten) lives in the route and delive
 from __future__ import annotations
 
 import dataclasses
+import http.client
 import http.server
 import json
 import secrets
@@ -28,21 +31,23 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Sequence
 
-from kilearn_run.serve import Call, Policy, ServeError, complete
+from kilearn_run.serve import Call, Policy, ServeError, _headers, _http_failure, complete, opener
 
-__all__ = ["Exchange", "Relay", "Route", "sse"]
+__all__ = ["Exchange", "Failure", "Relay", "Route", "sse"]
 
 
 @dataclass(frozen=True)
 class Route:
     """Where one request goes and what its call is.
 
-    `target` is the server and model it goes to; `reply(request)`, instead, answers without a server, returning the
-    reply (an OpenAI chat completion) and its `Call`. `refuse` answers HTTP 400 with that message, nothing sent.
-    `raw` sends the request as it is (no capture; `fields` and `drop` still apply) and hands the server's answer back
-    as it is, status included, without recording it. `fields` are set on the request before it goes, `drop` removed. `meta` is kept on the exchange
+    `target` is the server and model it goes to, as one reply or, with `stream`, streamed and put back together;
+    `reply(request)`, instead, answers without a server, returning the reply (an OpenAI chat completion) and its
+    `Call`. `refuse` answers HTTP 400 with that message, nothing sent. `raw` sends the request as it is (no capture;
+    `fields` and `drop` still apply) and hands the server's answer back as it is, without recording it; `answer`
+    (request) answers with that JSON object itself, no server and no record (a program's own extension a test or
+    fixture serves). `fields` are set on the request before it goes, `drop` removed. `meta` is kept on the exchange
     (anything the environment wants beside the call: the request's options, a schema's name). `after(request, reply)`
-    is called with every reply that came back."""
+    is called with every reply that came back. `failure` is the message a program gets when the server fails."""
 
     role: str = "policy"
     trains: bool = True
@@ -56,6 +61,9 @@ class Route:
     drop: Sequence[str] = ()
     meta: Mapping[str, Any] = field(default_factory=dict)
     after: Callable[[dict[str, Any], dict[str, Any]], None] | None = None
+    stream: bool = False
+    answer: Callable[[dict[str, Any]], dict[str, Any]] | None = None
+    failure: str = "upstream failure"
 
 
 @dataclass
@@ -78,6 +86,24 @@ class Exchange:
         out = dataclasses.asdict(self)
         out["call"] = self.call.to_json()
         return out
+
+
+@dataclass
+class Failure:
+    """A call the server failed (after any retries): whose call it was (`role`; a path for other requests), how it
+    failed (`kind`, `status` and `body` as `ServeError` gives them), what was said, and how many exchanges, and how
+    many of the policy's own, were recorded before it (a failure before the policy said anything is the server's)."""
+
+    role: str
+    kind: str
+    status: int | None
+    message: str
+    body: str
+    exchanges_before: int
+    policy_before: int
+
+    def to_json(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
 
 
 def sse(model: str, message: Mapping[str, Any], usage: Mapping[str, Any]) -> bytes:
@@ -109,9 +135,10 @@ class Relay:
 
     `route(request)` decides each chat request's `Route`. `deliver(message, route)` returns what the program receives
     and why it differs (None when it does not). `models` are the ids `/v1/models` lists. `stream_default` is the
-    answer's form when a request does not say (`stream`). `raw_paths` are other POST paths sent on as they are to
-    `upstream` (a server's own endpoints a program uses). The program must send `Authorization: Bearer <token>`
-    unless `open_`. `retries` applies to every forwarded call."""
+    answer's form when a request does not say (`stream`), and the first of `models` the model an answer names when the
+    request named none. `raw_paths` are other POST paths sent on as they are to `upstream` (a server's own endpoints a
+    program uses). The program must send `Authorization: Bearer <token>` unless `open_`. `retries` applies to every
+    forwarded call. `failures` keeps every call a server failed."""
 
     def __init__(self, route: Callable[[dict[str, Any]], Route], *, models: Sequence[str] = (),
                  deliver: Callable[[dict[str, Any], Route], tuple[dict[str, Any], str | None]] | None = None,
@@ -122,6 +149,7 @@ class Relay:
         self.retries, self.open = retries, open_
         self.token = secrets.token_hex(24)
         self.exchanges: list[Exchange] = []
+        self.failures: list[Failure] = []
         self.errors: list[str] = []
         self.refused = 0
         self.in_flight = 0
@@ -172,8 +200,20 @@ class Relay:
             self.last_activity = time.monotonic()
 
     def _error(self, text: str) -> None:
+        """Something that went wrong in the relay itself (not the server's failure)."""
         with self._lock:
             self.errors.append(text)
+
+    def _failed(self, role: str, exc: ServeError) -> None:
+        with self._lock:
+            self.failures.append(Failure(
+                role=role, kind=exc.kind, status=exc.status, message=str(exc)[:400], body=exc.body,
+                exchanges_before=len(self.exchanges),
+                policy_before=sum(1 for e in self.exchanges if e.call.role == "policy")))
+
+    def _fail(self, route: Route, exc: ServeError) -> tuple[int, str, bytes]:
+        self._failed(route.role, exc)
+        return 502, "application/json", json.dumps({"error": {"message": route.failure}}).encode()
 
     def _chat(self, request: dict[str, Any]) -> tuple[int, str, bytes]:
         route = self.route(request)
@@ -187,9 +227,14 @@ class Relay:
             body = {k: v for k, v in request.items() if k not in set(route.drop)}
             body.update(route.fields)
             try:
+                if route.answer is not None:
+                    answered = route.answer(body)
+                    if route.after is not None:
+                        route.after(request, answered)
+                    return 200, "application/json", json.dumps(answered).encode()
                 if route.raw:
                     if route.target is None:
-                        raise ServeError("a raw route needs a target")
+                        raise ValueError("a raw route needs a target")
                     body.setdefault("model", route.target.model)
                     status, ctype, data = _raw_post(route.target, "/v1/chat/completions", json.dumps(body).encode())
                     if route.after is not None:
@@ -203,12 +248,11 @@ class Relay:
                     reply, call = route.reply(body)
                 elif route.target is not None:
                     reply, call = complete(route.target, body, role=route.role, trains=route.trains,
-                                           capture=route.capture, retries=self.retries)
+                                           capture=route.capture, retries=self.retries, stream=route.stream)
                 else:
-                    raise ServeError("a route without a target or a reply")
+                    raise ValueError("a route without a target, a reply or an answer")
             except ServeError as exc:
-                self._error(f"{route.role}: {exc}")
-                return 502, "application/json", json.dumps({"error": {"message": "upstream failure"}}).encode()
+                return self._fail(route, exc)
             if route.after is not None:
                 route.after(request, reply)
             choice = (reply.get("choices") or [{}])[0]
@@ -224,7 +268,7 @@ class Relay:
                         meta=dict(route.meta)))
             usage = {k: v for k, v in (reply.get("usage") or {}).items()
                      if k in ("prompt_tokens", "completion_tokens", "total_tokens")}
-            model = str(request.get("model") or "")
+            model = str(request.get("model") or (self.models[0] if self.models else ""))
             if request.get("stream", self.stream_default):
                 return 200, "text/event-stream", sse(model, delivered, usage)
             finish = "tool_calls" if delivered.get("tool_calls") else "stop"
@@ -284,7 +328,7 @@ class Relay:
                     try:
                         return self._send(*_raw_post(relay.upstream, self.path, raw))
                     except ServeError as exc:
-                        relay._error(f"{self.path}: {exc}")
+                        relay._failed(self.path, exc)
                         return self._json(502, {"error": {"message": "upstream failure"}})
                     finally:
                         relay._end()
@@ -306,18 +350,16 @@ class Relay:
 
 
 def _raw_post(target: Policy, path: str, data: bytes) -> tuple[int, str, bytes]:
-    """POST `data` to `path` on `target`'s server as it is; the server's status, type and body back as they are."""
+    """POST `data` to `path` on `target`'s server as it is (once: a raw request may not be safe to repeat); the
+    server's status, type and body back as they are. An error status fails the call (`ServeError`), as for any other
+    call: the program is answered 502 and the failure kept."""
     root = target.base_url.rstrip("/")
     root = root[:-3] if root.endswith("/v1") else root
-    headers = {"Content-Type": "application/json"}
-    if target.api_key:
-        headers["Authorization"] = f"Bearer {target.api_key}"
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with opener.open(urllib.request.Request(root + path, data=data, method="POST", headers=headers),
-                         timeout=target.timeout) as resp:
+        with opener().open(urllib.request.Request(root + path, data=data, method="POST", headers=_headers(target)),
+                           timeout=target.timeout) as resp:
             return resp.status, resp.headers.get("Content-Type", "application/json"), resp.read()
     except urllib.error.HTTPError as exc:
-        return exc.code, exc.headers.get("Content-Type", "application/json"), exc.read()
-    except (urllib.error.URLError, OSError) as exc:
-        raise ServeError(str(exc)) from exc
+        raise _http_failure(exc, path) from exc
+    except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
+        raise ServeError(f"{path}: {type(exc).__name__}: {exc}") from exc
