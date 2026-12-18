@@ -1604,3 +1604,31 @@ def test_a_round_on_two_ranks_leaves_the_codes_a_round_in_one_process_leaves(tmp
         assert all(torch.equal(states[name][n], states["alone"][n]) for n in codes), name
         worst = max(float((states[name][n].double() - t.double()).abs().max()) for n, t in states["alone"].items())
         assert worst <= 5e-4
+
+
+def test_a_layer_that_recomputes_collects_the_dense_gradient_a_kept_forward_collects(tmp_path):
+    """With `model.recompute_layers` the decode runs again inside the backward pass, and it is that decode the
+    gradient reaches: one pass counted, the same gradient to the bit."""
+    experts = vq.SiteMap({p: s for p, s in QWEN4_SITES.sites.items() if "experts" in p})
+    ids = torch.randint(0, 256, (2, 12), generator=torch.Generator().manual_seed(0))
+    seen = {}
+    for mode in ("kept", "recomputed"):
+        (tmp_path / mode).mkdir()
+        model = _qwen4(tmp_path / mode)
+        vq.install(model, experts)
+        model.requires_grad_(False)
+        for names in vq.trained_names(model).values():
+            for n in names:
+                model.get_parameter(n).requires_grad_(True)
+        model.train()
+        if mode == "recomputed":
+            assert km.recompute_layers(model) == model.config.num_hidden_layers
+        for q in vq.frozen(model).values():
+            q.collect()
+        logits = model(ids).logits
+        nn.functional.cross_entropy(logits[:, :-1].flatten(0, 1), ids[:, 1:].flatten()).backward()
+        seen[mode] = {n: q.collected() for n, q in vq.frozen(model).items()}
+    assert seen["kept"].keys() == seen["recomputed"].keys() and seen["kept"]
+    for name, (gradient, passes) in seen["kept"].items():
+        again, counted = seen["recomputed"][name]
+        assert passes == counted == 1 and gradient.abs().sum() > 0 and torch.equal(again, gradient), name
