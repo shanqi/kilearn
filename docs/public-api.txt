@@ -878,6 +878,7 @@ module kilearn_run.evals.verifier
   FLOOR: tuple
   Verdict: class kilearn_run.evals.verifier.Verdict(object)(task: 'str', family: 'str', passed: 'bool', failed_checks: 'list[str]' = <factory>, checks: 'dict[str, bool]' = <factory>, oracle_reward: 'float | None' = None, floor_reward: 'float | None' = None, canary_reward: 'float | None' = None, replay_reward: 'float | None' = None, failures: 'list[str] | None' = None, screen: 'list[dict[str, Any]] | None' = None, infra_error: 'bool' = False, infra_details: 'list[str] | None' = None) -> None
     .to_json(self) -> 'dict[str, Any]'
+  misses: def kilearn_run.evals.verifier.misses(grade: 'Callable[[Episode], Grade]', mutations: 'Iterable[Sequence[Any]]') -> 'list[str]'
   verify: def kilearn_run.evals.verifier.verify(env: 'Environment', task: 'Any', *, work_dir: 'str | Path', screen: 'Callable[[Any], Sequence[Any]] | None' = None, controls: 'Mapping[str, Sequence[Any]] | None' = None, min_oracle_reward: 'float' = 1.0, min_floor_gap: 'float' = 0.5, same_details: 'Sequence[str]' = ()) -> 'Verdict'
   verify_suite: def kilearn_run.evals.verifier.verify_suite(env: 'Environment', tasks: 'Iterable[Any]', *, out_dir: 'str | Path', work_dir: 'str | Path', workers: 'int' = 1, stamp: 'Mapping[str, Any] | None' = None, **kw: 'Any') -> 'dict[str, Any]'
 

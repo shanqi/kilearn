@@ -9,7 +9,7 @@ import types
 
 import pytest
 
-from kilearn_run.envs import Grade, toy_tools
+from kilearn_run.envs import Episode, Grade, toy_tools
 from kilearn_run.evals import verifier
 from kilearn_run.serve import chat
 from kilearn_run.serve.scripted import Script
@@ -131,6 +131,17 @@ def test_each_broken_part_fails_its_own_check(tmp_path):
 
     v = verifier.verify(copy_env(mutations=alternatives, grade=numeric), task, work_dir=tmp_path / "f4")
     assert v.passed and v.failures is None
+    oracle = Episode(task=task.id, attempt=0, seed=0, record={"answer": task.answer})
+    built = []
+
+    def one_at_a_time():  # the next is built only once the last is graded
+        for name, ep, *valid in alternatives(task, oracle, None):
+            built.append(name)
+            yield (name, ep, *valid)
+
+    graded = []
+    found = verifier.misses(lambda ep: graded.append(len(built)) or toy_tools.grade(task, ep), one_at_a_time())
+    assert graded == [1, 2, 3] and len(found) == 1 and "answer as text" in found[0]
 
     def broken(t, policy, *, attempt, seed, work_dir):
         raise ConnectionError("the tool process died")

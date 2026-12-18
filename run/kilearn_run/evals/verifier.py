@@ -30,6 +30,7 @@ The environment adds, as optional hooks by these names:
   script_options(task) -> dict                     keyword arguments for the stand-in (`user_text`, `render`)
 
 `verify_suite` runs `verify` over tasks in a thread pool and writes verdicts.jsonl (task order) and report.json.
+`misses` is the grader-sensitivity check alone, for an oracle's episode a project already holds.
 """
 
 from __future__ import annotations
@@ -46,7 +47,7 @@ from typing import Any
 from kilearn_run.envs import Environment, Episode, Grade, play
 from kilearn_run.serve.scripted import Script
 
-__all__ = ["CHECKS", "FLOOR", "Verdict", "verify", "verify_suite"]
+__all__ = ["CHECKS", "FLOOR", "Verdict", "misses", "verify", "verify_suite"]
 
 CHECKS = ("metadata.task_and_screen", "runtime.no_infra_error", "semantic.oracle_max", "runtime.episode_checks",
           "semantic.floor_gap", "semantic.canary_floor", "runtime.episode_determinism",
@@ -76,6 +77,20 @@ class Verdict:
 
 def _hit(h: Any) -> dict[str, Any]:
     return asdict(h) if is_dataclass(h) else dict(h) if isinstance(h, Mapping) else {"hit": str(h)}
+
+
+def misses(grade: Callable[[Episode], Grade], mutations: Iterable[Sequence[Any]]) -> list[str]:
+    """What a grader gets wrong among `mutations` (the `mutations` hook's list: (name, episode) must fail, (name,
+    episode, True) must pass), worded as semantic.grader_sensitivity reports it. Each is graded before the next is
+    taken, so a generator may build them one at a time."""
+    found = []
+    for name, mutated, *marked in mutations:
+        graded, valid = grade(mutated), bool(marked and marked[0])
+        if valid and not graded.passed:
+            found.append(f"the grader fails a valid alternative: {name} ({'; '.join(graded.failures)})")
+        elif not valid and graded.passed:
+            found.append(f"the grader passes a mutation: {name}")
+    return found
 
 
 def _play(env: Environment, task: Any, steps: Sequence[Any], options: Mapping[str, Any],
@@ -138,14 +153,8 @@ def verify(env: Environment, task: Any, *, work_dir: str | Path, screen: Callabl
           replay.passed == oracle.passed and replay.failures == oracle.failures and
           len(replay_ep.calls) == len(oracle_ep.calls) and abs(replay.reward - oracle.reward) < 1e-6 and
           all(replay.details.get(k) == oracle.details.get(k) for k in same_details))
-    missed = []
-    if oracle.passed and hasattr(env, "mutations"):
-        for name, mutated, *marked in env.mutations(task, oracle_ep, oracle):
-            graded, valid = env.grade(task, mutated), bool(marked and marked[0])
-            if valid and not graded.passed:
-                missed.append(f"the grader fails a valid alternative: {name} ({'; '.join(graded.failures)})")
-            elif not valid and graded.passed:
-                missed.append(f"the grader passes a mutation: {name}")
+    missed = misses(lambda ep: env.grade(task, ep), env.mutations(task, oracle_ep, oracle)) \
+        if oracle.passed and hasattr(env, "mutations") else []
     failures += missed
     check("semantic.grader_sensitivity", oracle.passed and not missed)
     v.failures, v.passed = failures or None, not v.failed_checks
