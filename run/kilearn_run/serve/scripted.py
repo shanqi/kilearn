@@ -10,7 +10,12 @@ server returns for training ("prompt_token_ids", "completion_token_ids", "comple
 "finish_reason"). Steps are played in order, the last repeated once the script runs out. A step with "match_user" is
 routed instead: the first step whose "match_user" is in the latest user message (case ignored), and whose
 "has_tool_result" / "tool_result_count" match the tool results after it, answers; a script with routed steps serves
-overlapping conversations without a race. A step may also be a function of (request body, call index).
+overlapping conversations without a race. A step may also be a function of (request body, index): the step's place
+in a script played in order (the last one's, once repeated), the call's number in a routed script. The index also
+names tool calls that carry no id (call_<index>_<n>).
+
+A script answers over HTTP (`start`, `policy`) or in the caller's own process (`call`, for a relay route's `reply`):
+the same reply, and a `Call` holding only what the step recorded (a step that recorded no tokens leaves them None).
 
 `user_text` reads the user's own words out of a user message (a project whose prompts wrap the user's words in an
 envelope strips it here); `render` fills a step from the conversation before it is sent (placeholders a script cannot
@@ -26,7 +31,7 @@ from collections.abc import Callable, Mapping, Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
-from kilearn_run.serve import Policy
+from kilearn_run.serve import Call, Policy
 
 __all__ = ["Script", "Step"]
 
@@ -59,19 +64,29 @@ class Script:
     def _latest_user(self, messages: Sequence[Mapping[str, Any]]) -> tuple[str, int]:
         at, text = -1, ""
         for i, m in enumerate(messages):
-            if m.get("role") == "user":
+            if m.get("role") == "user" and isinstance(m.get("content"), (str, list)):
                 at, text = i, _text(m.get("content"))
         tools = sum(1 for m in messages[at + 1:] if m.get("role") == "tool") if at >= 0 else 0
         return self.user_text(text), tools
 
-    def _select(self, body: Mapping[str, Any]) -> tuple[int, Step | None]:
+    @property
+    def played(self) -> int:
+        """How many requests the script has answered (or selected a step for)."""
+        with self._lock:
+            return self._turn
+
+    def select(self, body: Mapping[str, Any]) -> tuple[int, Step | None]:
+        """The step that answers `body`, and its index (module docstring), as `reply` would choose it; the script
+        moves on as if it had answered. A check can walk a conversation through a script this way without playing
+        it."""
         with self._lock:
             index = self._turn
             self._turn += 1
         if not self.steps:
             return index, None
         if not self.routed:
-            return index, self.steps[min(index, len(self.steps) - 1)]
+            index = min(index, len(self.steps) - 1)
+            return index, self.steps[index]
         user, tools = self._latest_user(body.get("messages") or [])
         user = user.lower()
         for step in self.steps:
@@ -88,7 +103,23 @@ class Script:
 
     def reply(self, body: Mapping[str, Any]) -> dict[str, Any]:
         """The chat completion the script answers `body` with."""
-        index, step = self._select(body)
+        return self._answer(body)[0]
+
+    def call(self, body: Mapping[str, Any]) -> tuple[dict[str, Any], Call]:
+        """The reply to `body` and its `Call`: the tokens, log-probabilities, routed experts and finish reason the step
+        recorded (None where it recorded none), the reply's usage, and the script's model."""
+        reply, recorded = self._answer(body)
+        return reply, Call(prompt_ids=recorded.get("prompt_token_ids"),
+                           completion_ids=recorded.get("completion_token_ids"),
+                           logprobs=recorded.get("completion_logprobs"), trains=False,
+                           model=str(body.get("model") or self.model), served_model=self.model,
+                           finish=recorded.get("finish_reason"), routed_experts=recorded.get("routed_experts"),
+                           usage=dict(reply["usage"]))
+
+    def _answer(self, body: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+        with self._lock:
+            self.requests.append(dict(body))
+        index, step = self.select(body)
         raw = step(body, index) if callable(step) else (step or {})
         if raw.get("delay_ms"):
             time.sleep(float(raw["delay_ms"]) / 1000.0)
@@ -109,15 +140,18 @@ class Script:
         if isinstance(raw.get("reasoning_content"), str):
             msg["reasoning_content"] = raw["reasoning_content"]
         prompt_ids, completion_ids = raw.get("prompt_token_ids"), raw.get("completion_token_ids")
-        read = len(prompt_ids) if isinstance(prompt_ids, list) else max(1, len(json.dumps(body.get("messages"))) // 4)
-        wrote = len(completion_ids) if isinstance(completion_ids, list) else max(1, len(json.dumps(msg)) // 4)
+        # Usage without recorded tokens is an estimate, about four characters a token.
+        asked, said = len(json.dumps(body.get("messages") or [])), len(json.dumps(msg))
+        read = len(prompt_ids) if isinstance(prompt_ids, list) else max(1, asked // 4)
+        wrote = len(completion_ids) if isinstance(completion_ids, list) else max(1, said // 4)
+        total = read + wrote if isinstance(prompt_ids, list) and isinstance(completion_ids, list) \
+            else max(2, (asked + said) // 4)
         choice: dict[str, Any] = {"index": 0, "message": msg,
                                   "finish_reason": raw.get("finish_reason") or
                                   ("tool_calls" if msg.get("tool_calls") else "stop")}
         out: dict[str, Any] = {"id": f"script-{index}", "object": "chat.completion", "model": self.model,
                                "choices": [choice],
-                               "usage": {"prompt_tokens": read, "completion_tokens": wrote,
-                                         "total_tokens": read + wrote}}
+                               "usage": {"prompt_tokens": read, "completion_tokens": wrote, "total_tokens": total}}
         if isinstance(prompt_ids, list):
             out["prompt_token_ids"] = prompt_ids
         if isinstance(completion_ids, list):
@@ -126,7 +160,7 @@ class Script:
             choice["logprobs"] = {"content": [{"logprob": float(v)} for v in raw["completion_logprobs"]]}
         if raw.get("routed_experts") is not None:
             choice["routed_experts"] = raw["routed_experts"]
-        return out
+        return out, {k: raw[k] for k in RECORDED if raw.get(k) is not None}
 
     # ----------------------------------------------------------------------------------------------------- server
 
@@ -156,7 +190,6 @@ class Script:
                     self._send(404, {"error": "not found"})
                     return
                 body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
-                owner.requests.append(body)
                 self._send(200, owner.reply(body))
 
         self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)

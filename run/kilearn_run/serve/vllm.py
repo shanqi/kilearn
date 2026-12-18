@@ -24,7 +24,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from kilearn_run.serve import routed
+from kilearn_run.serve import opener, routed
 
 __all__ = ["MODES", "NEUTRAL", "ProbeError", "Server", "probe_logprobs", "step_name"]
 
@@ -46,13 +46,14 @@ def step_name(base: str, index: int) -> str:
 
 class Server:
     """An OpenAI-compatible vLLM server at `base_url` (`http://host:port`, with or without `/v1`). Requests go
-    straight to it: proxy settings in the environment are not used."""
+    straight to it (proxy settings in the environment are not used) and stay there: a redirect is not followed
+    (`kilearn_run.serve.opener`)."""
 
     def __init__(self, base_url: str, *, api_key: str | None = None, timeout: float = 30.0):
         root = base_url.rstrip("/")
         self.root = root[:-3] if root.endswith("/v1") else root
         self.api_key, self.timeout = api_key, timeout
-        self._open = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
+        self._open = opener().open
 
     @property
     def base_url(self) -> str:

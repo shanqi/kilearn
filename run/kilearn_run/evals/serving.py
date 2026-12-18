@@ -24,7 +24,9 @@ import time
 from collections.abc import Mapping, Sequence
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.request import Request
+
+from kilearn_run.serve import opener
 
 __all__ = ["DEPTHS", "memory", "speed_by_depth", "stream_timing", "synthetic_text", "tree_memory"]
 
@@ -65,7 +67,7 @@ def stream_timing(base_url: str, model: str, prompt: str, *, max_tokens: int = 6
     t0 = time.perf_counter()
     first, chunks, prompt_tokens, completion_tokens = None, 0, None, None
     try:
-        with urlopen(req, timeout=timeout) as resp:
+        with opener().open(req, timeout=timeout) as resp:
             for raw in resp:
                 line = raw.decode("utf-8", errors="replace").strip()
                 if not line.startswith("data:"):
