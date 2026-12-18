@@ -200,7 +200,9 @@ class Script:
                 self._send(200, owner.reply(body))
 
         self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=self._httpd.serve_forever, daemon=True).start()
+        # A 10 ms poll, as the relay's: `close` waits for the loop to see it, half a second at the default, which a
+        # verifier pays on every control of every task.
+        threading.Thread(target=self._httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
         return self
 
     @property

@@ -257,6 +257,20 @@ def test_a_script_answers_what_its_hook_takes_without_moving_over_http_and_in_pr
     assert len(script.requests) == 3 and script.played == 1
 
 
+def test_a_script_stops_at_once():
+    # a verifier starts and stops a script for every control of every task: half a second a stop was 2 s a task
+    import time
+
+    stops = []
+    for _ in range(3):
+        with Script([{"content": "ok"}]) as script:
+            req = urllib.request.Request(script.base_url + "/chat/completions", method="POST", data=b"{}")
+            urllib.request.urlopen(req, timeout=5).close()
+            started = time.monotonic()
+        stops.append(time.monotonic() - started)
+    assert max(stops) < 0.2, stops
+
+
 def test_a_routed_script_reads_the_latest_user_turn_that_has_words():
     script = Script([{"match_user": "alpha", "content": "A"}, {"match_user": "beta", "content": "B"}])
     messages = [{"role": "user", "content": "beta"}, {"role": "user", "content": None}]
