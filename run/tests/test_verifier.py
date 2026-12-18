@@ -3,6 +3,7 @@ the built-in toy environment and on copies of it with a broken grader."""
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import types
 
@@ -109,7 +110,27 @@ def test_each_broken_part_fails_its_own_check(tmp_path):
 
     env = copy_env(episode_errors=lambda t, ep: [f"{len(ep.calls)} calls"])
     v = verifier.verify(env, task, work_dir=tmp_path / "f")
-    assert v.failed_checks == ["runtime.episode_checks"] and v.failures == ["2 calls", "2 calls"]
+    assert v.failed_checks == ["runtime.episode_checks"] and v.failures == ["2 calls"]  # found twice, counted once
+    seen = []
+    env = copy_env(episode_errors=lambda t, ep: seen.append(ep) or [f"episode {len(seen)}"])
+    v = verifier.verify(env, task, work_dir=tmp_path / "f2")
+    assert v.failures == ["episode 1", "episode 2"] and len(seen) == 2
+
+    def alternatives(t, ep, g):  # the toy's mutations, then the answer as a string: a valid alternative
+        same = dataclasses.replace(ep, record={**(ep.record or {}), "answer": str(t.answer)})
+        return [*toy_tools.mutations(t, ep, g), ("answer as text", same, True)]
+
+    v = verifier.verify(copy_env(mutations=alternatives), task, work_dir=tmp_path / "f3")
+    assert v.failed_checks == ["semantic.grader_sensitivity"]
+    assert len(v.failures) == 1 and v.failures[0].startswith("the grader fails a valid alternative: answer as text (")
+
+    def numeric(t, ep):  # reads the answer as a number, so the string form passes too
+        answer = (ep.record or {}).get("answer")
+        ok = answer is not None and float(answer) == t.answer
+        return Grade(passed=ok, reward=float(ok), failures=[] if ok else ["wrong answer"])
+
+    v = verifier.verify(copy_env(mutations=alternatives, grade=numeric), task, work_dir=tmp_path / "f4")
+    assert v.passed and v.failures is None
 
     def broken(t, policy, *, attempt, seed, work_dir):
         raise ConnectionError("the tool process died")

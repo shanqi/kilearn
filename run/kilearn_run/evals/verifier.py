@@ -8,7 +8,7 @@ Each task's controls are played through the environment's own `run` and graded b
   runtime.no_infra_error     every control's episode ran
   semantic.oracle_max        the reference answer (the "oracle" control) passes with at least `min_oracle_reward`
   runtime.episode_checks     the environment finds nothing wrong with the oracle's episodes (`episode_errors`), where
-                             it has that hook
+                             it has that hook; a problem found in both is counted once
   semantic.floor_gap         doing nothing (the "floor" control, by default one empty reply) fails, at least
                              `min_floor_gap` below the oracle
   semantic.canary_floor      a known-wrong answer (the "canary" control), where the task has one, fails and earns no
@@ -16,7 +16,8 @@ Each task's controls are played through the environment's own `run` and graded b
   runtime.episode_determinism  the oracle played again, on a fresh stand-in, grades the same: verdict, failures,
                              number of model calls, reward (within 1e-6), and the grade details named
   semantic.grader_sensitivity  every mutation of the oracle's episode (`mutations`: the same episode with one thing
-                             made wrong) fails
+                             made wrong) fails, and every valid alternative among them (one thing changed that must
+                             not matter, such as an equivalent wording) passes
 
 The environment adds, as optional hooks by these names:
 
@@ -24,7 +25,8 @@ The environment adds, as optional hooks by these names:
                                                                          oracle is required
   task_errors(task) -> [str]                       what is wrong with a task before it runs
   episode_errors(task, episode) -> [str]           what is wrong with an oracle's episode though it passed
-  mutations(task, episode, grade) -> [(name, Episode)]   wrong copies of the oracle's episode
+  mutations(task, episode, grade) -> [(name, Episode)]   wrong copies of the oracle's episode; a valid alternative is
+                                                         (name, Episode, True), in the same list and order
   script_options(task) -> dict                     keyword arguments for the stand-in (`user_text`, `render`)
 
 `verify_suite` runs `verify` over tasks in a thread pool and writes verdicts.jsonl (task order) and report.json.
@@ -39,10 +41,9 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, is_dataclass
 from pathlib import Path
-from types import ModuleType
 from typing import Any
 
-from kilearn_run.envs import Episode, Grade, play
+from kilearn_run.envs import Environment, Episode, Grade, play
 from kilearn_run.serve.scripted import Script
 
 __all__ = ["CHECKS", "FLOOR", "Verdict", "verify", "verify_suite"]
@@ -77,14 +78,14 @@ def _hit(h: Any) -> dict[str, Any]:
     return asdict(h) if is_dataclass(h) else dict(h) if isinstance(h, Mapping) else {"hit": str(h)}
 
 
-def _play(env: ModuleType, task: Any, steps: Sequence[Any], options: Mapping[str, Any],
+def _play(env: Environment, task: Any, steps: Sequence[Any], options: Mapping[str, Any],
           work_dir: Path) -> tuple[Episode, Grade | None]:
     work_dir.mkdir(parents=True, exist_ok=True)
     with Script(steps, **options) as script:
         return play(env, task, script.policy(), attempt=0, seed=0, work_dir=work_dir)
 
 
-def verify(env: ModuleType, task: Any, *, work_dir: str | Path, screen: Callable[[Any], Sequence[Any]] | None = None,
+def verify(env: Environment, task: Any, *, work_dir: str | Path, screen: Callable[[Any], Sequence[Any]] | None = None,
            controls: Mapping[str, Sequence[Any]] | None = None, min_oracle_reward: float = 1.0,
            min_floor_gap: float = 0.5, same_details: Sequence[str] = ()) -> Verdict:
     """The checks of the module docstring for one task, in that order; a task that fails the first, or whose
@@ -126,7 +127,7 @@ def verify(env: ModuleType, task: Any, *, work_dir: str | Path, screen: Callable
     failures = list(oracle.failures)
     check("semantic.oracle_max", oracle.passed and oracle.reward >= min_oracle_reward)
     if hasattr(env, "episode_errors"):
-        found = [*env.episode_errors(task, oracle_ep), *env.episode_errors(task, replay_ep)]
+        found = list(dict.fromkeys([*env.episode_errors(task, oracle_ep), *env.episode_errors(task, replay_ep)]))
         failures += found
         check("runtime.episode_checks", not found)
     check("semantic.floor_gap", not floor.passed and oracle.reward - floor.reward >= min_floor_gap)
@@ -139,8 +140,11 @@ def verify(env: ModuleType, task: Any, *, work_dir: str | Path, screen: Callable
           all(replay.details.get(k) == oracle.details.get(k) for k in same_details))
     missed = []
     if oracle.passed and hasattr(env, "mutations"):
-        for name, mutated in env.mutations(task, oracle_ep, oracle):
-            if env.grade(task, mutated).passed:
+        for name, mutated, *marked in env.mutations(task, oracle_ep, oracle):
+            graded, valid = env.grade(task, mutated), bool(marked and marked[0])
+            if valid and not graded.passed:
+                missed.append(f"the grader fails a valid alternative: {name} ({'; '.join(graded.failures)})")
+            elif not valid and graded.passed:
                 missed.append(f"the grader passes a mutation: {name}")
     failures += missed
     check("semantic.grader_sensitivity", oracle.passed and not missed)
@@ -154,7 +158,7 @@ def _write(path: Path, text: str) -> None:
     os.replace(tmp, path)
 
 
-def verify_suite(env: ModuleType, tasks: Iterable[Any], *, out_dir: str | Path, work_dir: str | Path,
+def verify_suite(env: Environment, tasks: Iterable[Any], *, out_dir: str | Path, work_dir: str | Path,
                  workers: int = 1, stamp: Mapping[str, Any] | None = None, **kw: Any) -> dict[str, Any]:
     """`verify` every task (`workers` at once), then write verdicts.jsonl, one line a task in task order, and
     report.json: counts, the tasks accepted and rejected, each check's failures, and pass rates by family. `stamp`
