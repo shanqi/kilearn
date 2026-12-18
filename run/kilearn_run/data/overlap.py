@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from statistics import mean
 from typing import Any
 
-__all__ = ["Hit", "PROTECTED", "Screen", "bigram_jaccard_spread", "distinct_n", "ngrams", "skeleton",
+__all__ = ["Hit", "PROTECTED", "Screen", "bigram_jaccard_spread", "distinct_n", "meaningful", "ngrams", "skeleton",
            "tfidf_spread", "words"]
 
 WORD = re.compile(r"[a-z0-9]+(?:'[a-z0-9]+)?")
@@ -110,8 +110,9 @@ def skeleton(text: str, entities: Iterable[str] | None = None, *, protected: fro
     return " ".join(t.lower().split())
 
 
-def _meaningful(skel: str) -> bool:
-    """At least three real words once the masks are out: "Yes." and "<entity>?" say nothing of a template."""
+def meaningful(skel: str) -> bool:
+    """At least three real words once the masks are out: "Yes." and "<entity>?" say nothing of a template. Screen
+    indexes and checks only these; a caller that stores skeletons with its records filters them the same way."""
     return len(WORD.findall(_PLACEHOLDER.sub(" ", skel))) >= 3
 
 
@@ -151,10 +152,10 @@ class Screen:
                 for g in ngrams(toks, gram):
                     self.grams.setdefault(g, where)
                 skel = skeleton(text, entities, protected=self.protected)
-                if _meaningful(skel):
+                if meaningful(skel):
                     self.skeletons.setdefault(skel, where)
             for skel in rec.get("skeletons") or []:
-                if isinstance(skel, str) and _meaningful(skel):
+                if isinstance(skel, str) and meaningful(skel):
                     self.skeletons.setdefault(skel, where)
 
     def check(self, text: str, *, exact: bool = True, masked: bool = True,
@@ -177,7 +178,7 @@ class Screen:
                     return Hit(name, *index[g], " ".join(g))
         if masked:
             skel = skeleton(text, entities, protected=self.protected)
-            if _meaningful(skel) and skel in self.skeletons:
+            if meaningful(skel) and skel in self.skeletons:
                 return Hit("masked_skeleton", *self.skeletons[skel], skel)
         return None
 

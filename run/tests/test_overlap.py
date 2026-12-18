@@ -36,6 +36,7 @@ def test_each_screen_in_order(screen):
     assert screen.check("something else entirely, nothing shared") is None and screen.check("") is None
     short = ko.Screen([{"source": "s", "case_id": "c", "texts": ["Yes, Wren."]}])
     assert short.check("Yes, Wren.", exact=False) is None  # "yes, <entity>.": one real word, no template
+    assert not ko.meaningful(ko.skeleton("Yes, Wren.")) and ko.meaningful("call <entity> about the <num> forms")
 
 
 def test_skeleton_masks_what_varies_and_keeps_protected_words():

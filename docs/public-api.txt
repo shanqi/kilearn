@@ -662,6 +662,7 @@ module kilearn_run.data.overlap
     .check(self, text: 'str', *, exact: 'bool' = True, masked: 'bool' = True, entities: 'Sequence[str] | None' = None) -> 'Hit | None'
   bigram_jaccard_spread: def kilearn_run.data.overlap.bigram_jaccard_spread(token_lists: 'Sequence[Sequence[str]]', *, max_pairs: 'int' = 2000, seed: 'int' = 23) -> 'float'
   distinct_n: def kilearn_run.data.overlap.distinct_n(token_lists: 'Iterable[Sequence[str]]', n: 'int') -> 'float'
+  meaningful: def kilearn_run.data.overlap.meaningful(skel: 'str') -> 'bool'
   ngrams: def kilearn_run.data.overlap.ngrams(tokens: 'Sequence[str]', n: 'int') -> 'set[tuple[str, ...]]'
   skeleton: def kilearn_run.data.overlap.skeleton(text: 'str', entities: 'Iterable[str] | None' = None, *, protected: 'frozenset[str] | None' = None, proper_nouns: 'bool' = True) -> 'str'
   tfidf_spread: def kilearn_run.data.overlap.tfidf_spread(token_lists: 'Sequence[Sequence[str]]', *, max_pairs: 'int' = 2000, seed: 'int' = 17) -> 'float'
