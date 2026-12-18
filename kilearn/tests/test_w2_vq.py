@@ -761,6 +761,7 @@ from kilearn import loop, mesh as kmesh, model as km, onboard, params as kp, sig
 from kilearn.w2 import distill, vq
 
 checkpoint, out, record = Path(sys.argv[1]), Path(sys.argv[2]), json.loads(sys.argv[3])
+moving = json.loads(sys.argv[4]) if len(sys.argv) > 4 else None  # a round of re-assignment after the steps
 mesh = kmesh.join("cpu") if os.environ.get("RANK") else None
 world, rank = (kmesh.world(mesh), kmesh.rank(mesh)) if mesh is not None else (1, 0)
 _, _, config, _, _ = onboard.resolve(checkpoint)
@@ -785,12 +786,34 @@ mine = kmesh.share(torch.arange(8), mesh) if mesh is not None else torch.arange(
 batches = [kt.rows_batch(rows[part]) for part in mine.chunk(2 // world)]
 signals = [ks.CrossEntropy()]
 losses = []
-for _ in range(2):
+def step():
     if mesh is not None:
         metrics = kmesh.step(model, run, batches, signals, optimizer, mesh)
     else:
         metrics = loop.step(model, run, batches, signals, optimizer)
     losses.append(metrics.loss["ce"])
+    return metrics
+if moving is not None:
+    held_out = torch.randint(0, config.vocab_size, (4, 13), generator=torch.Generator().manual_seed(4))
+    def measure():  # the same rows on every rank, so the same number
+        logits = model(held_out).logits
+        if mesh is not None:
+            kmesh.reshard(model)
+        return float(torch.nn.functional.cross_entropy(logits[:, :-1].flatten(0, 1), held_out[:, 1:].flatten()))
+    experts = sorted(n for n in vq.frozen(model) if ".experts." in n)
+    layers = sorted({n.split(".")[2] for n in experts})
+    groups = [[n for n in experts if n.split(".")[2] in part] for part in (layers[::2], layers[1::2])]
+    rounds = vq.Reassignment(model, groups, measure=measure, mesh=mesh, **moving)
+    rounds.open()
+for _ in range(2):
+    metrics = step()
+if moving is not None:
+    before = {n: q.codes.clone() for n, q in vq.frozen(model).items()}
+    first = rounds.round()
+    changed = {n: int((q.codes != before[n]).sum()) for n, q in vq.frozen(model).items()}
+    rounds.open()
+    metrics = step()  # training goes on from the new codes, and the other group collects
+    facts.update(rounds=[first, rounds.round()], groups=groups, changed={n: c for n, c in changed.items() if c})
 facts.update(losses=losses, grad_norm=metrics.grad_norm, moved=vq.rotation_moved(model, mesh), bits=vq.grid_bits(model))
 if mesh is not None:
     held = vq.frozen(model)
@@ -1133,3 +1156,451 @@ def test_a_model_held_with_a_storage_trains_saves_and_exports_the_weights_it_tra
     vq.to_plain(loaded)
     with torch.no_grad():
         assert torch.equal(loaded(ids).logits, trained)
+
+
+# --- re-assignment: moving held codes along the gradient ----------------------------------------------------------
+
+MOVED_SITES = [(vq.Site(VEC), (8, 64)), (vq.Site(VEC), (3, 8, 64)), (vq.Site(VEC, ROT), (8, 64)),
+               (vq.Site(vq.Codebook(dim=2, bits=4, rows_per_table=4), vq.Rotation(32, per_expert=True)), (3, 8, 64)),
+               (vq.Site(vq.Codebook(dim=4, bits=5, axis=1), vq.Rotation(32, trainable=False), F16), (3, 8, 64)),
+               (vq.Site(VEC, ROT, F16), (3, 8, 64))]
+MOVED_IDS = ["codebook", "stacked", "rotated", "stacked-tables-rot-per-expert", "stacked-axis1-fixed-rot-f16",
+             "stacked-rot-f16"]
+
+
+def _scattered(site, shape, seed=0):
+    """A held parameter whose tables are random and distinct, whose row scales differ (one of them negative) and
+    whose angles are not zero: nothing a fit would have made convenient."""
+    q = vq.FrozenCodes.fit(_w(*shape, seed=seed), site, signs=w2.seeded_signs(shape[-1], 5) if site.rotation else None)
+    g = torch.Generator().manual_seed(seed + 100)
+    with torch.no_grad():
+        q.codebook.copy_(torch.randn(q.codebook.shape, generator=g))
+        q.row_scales.copy_(torch.rand(q.row_scales.shape, generator=g) + 0.5)
+        q.row_scales.view(-1)[1] *= -1.0
+        if hasattr(q, "angles"):
+            q.angles.copy_(torch.rand(q.angles.shape, generator=g) * 0.4 - 0.2)
+    return q
+
+
+def _layout(q):
+    """Independently of `reassign`: per matrix and vector, the table it reads, its weights' row scales, the
+    decodes of every entry of that table, and each table's median distance from an entry to its nearest other."""
+    grid, (out, inp) = q.site.grid, q.shape[-2:]
+    kept = q.kept()
+    lead = (lambda t: t) if len(q.shape) == 3 else (lambda t: t.unsqueeze(0))
+    books, rows, codes = lead(kept["codebook"]), lead(kept["row_scales"]), lead(q.codes).long()
+    tables = grid.tables(out) or 1
+    books = books.reshape(books.shape[0], tables, grid.entries, grid.dim)
+    scales = vq._vectors(rows.unsqueeze(-1).expand(-1, out, inp), grid)  # [E, n, dim]
+    n = codes.shape[-1]
+    table = torch.zeros(n, dtype=torch.long)
+    if grid.axis == 0:
+        table = torch.arange(n) // inp * grid.dim // (grid.rows_per_table or out)
+    gaps = torch.zeros(books.shape[:2])
+    for e in range(books.shape[0]):
+        for t in range(tables):
+            apart = (books[e, t][:, None] - books[e, t][None]).norm(dim=-1)
+            gaps[e, t] = (apart + torch.eye(grid.entries) * 1e9).min(-1).values.median()
+    entries = scales.unsqueeze(2) * books[:, table]  # [E, n, entries, dim]: every entry's decode at each vector
+    return codes, scales, entries, gaps[:, table]
+
+
+def _dense_gradient(q, stored_vectors):
+    """The gradient of the dense weight whose rotation into the stored basis is `stored_vectors` ([E, n, dim])."""
+    grid, (out, inp) = q.site.grid, q.shape[-2:]
+    stored = vq._matrix(stored_vectors, grid, out, inp)
+    stored = stored if len(q.shape) == 3 else stored[0]
+    with torch.no_grad():
+        return stored if q.site.rotation is None else q._rotate_back(stored)
+
+
+@pytest.mark.parametrize("site,shape", [(vq.Site(VEC, ROT), (8, 64)),
+                                        (vq.Site(AFF, vq.Rotation(32, trainable=False)), (8, 64)),
+                                        (vq.Site(VEC, vq.Rotation(32, per_expert=True)), (3, 8, 64))],
+                         ids=["rotated", "fixed-rotation", "per-expert"])
+def test_the_dense_gradient_rotated_in_is_the_gradient_of_the_stored_weight(site, shape):
+    q = vq.FrozenCodes.fit(_w(*shape), site, signs=w2.seeded_signs(shape[-1], 5)).double()
+    with torch.no_grad():
+        q.angles.uniform_(-0.3, 0.3, generator=torch.Generator().manual_seed(1))
+    stored = q.stored()
+    stored.retain_grad()
+    dense = q._rotate_back(stored)
+    dense.retain_grad()
+    (dense * _w(*shape, seed=2).double()).sum().backward()
+    torch.testing.assert_close(q._rotate_in(dense.grad), stored.grad, rtol=1e-12, atol=1e-12)
+
+
+def test_a_held_parameter_sums_the_dense_gradient_only_while_it_is_asked_to():
+    q = _scattered(vq.Site(VEC, ROT), (8, 64))
+    x = [_w(5, 64, seed=s) for s in (1, 2)]
+    loss = lambda dense, xs: (xs @ dense.transpose(-1, -2)).pow(2).sum()
+    wanted = [torch.autograd.grad(loss(dense, xs), dense)[0] for xs in x for dense in [q()]]
+    assert q.collected() == (None, 0)
+    loss(q(), x[0]).backward()
+    assert q.collected() == (None, 0)  # not asked
+    q.collect()
+    with torch.no_grad():
+        q()
+    assert q.collected() == (None, 0)  # a forward no backward follows
+    loss(q(), x[0]).backward()
+    loss(q(), x[1]).backward()
+    gradient, passes = q.collected()
+    assert passes == 2 and torch.equal(gradient, wanted[0] + wanted[1]) and not gradient.requires_grad
+    assert sorted(dict(q.named_buffers())) == ["codes", "signs"] and "_gradient" not in q.state_dict()
+    q.collect()  # from zero again
+    loss(q(), x[1]).backward()
+    assert q.collected()[1] == 1 and torch.equal(q.collected()[0], wanted[1])
+    q.collect(False)
+    loss(q(), x[1]).backward()
+    assert q.collected() == (None, 0)
+
+
+@pytest.mark.parametrize("site,shape", MOVED_SITES, ids=MOVED_IDS)
+def test_without_a_step_or_a_gradient_no_code_changes(site, shape):
+    q = _scattered(site, shape)
+    with torch.no_grad():  # two entries alike: the lower one is as near, and still nothing moves
+        q.codebook[..., 3, :] = q.codebook[..., 9, :]
+    before = q.codes.clone()
+    state = {n: t.clone() for n, t in q.state_dict().items()}
+    loud = _w(*shape, seed=4) * 1e3
+    for alpha, grad, cap in ((0.0, loud, 1.0), (0.5, torch.zeros(shape), 1.0), (0.5, loud, 0.0)):
+        codes, counts = vq.reassign(q, grad, alpha=alpha, cap=cap)
+        assert torch.equal(codes, before) and codes.dtype == before.dtype
+        assert sum(counts["switched"]) == 0 and len(counts["vectors"]) == (shape[0] if len(shape) == 3 else 1)
+    assert sum(vq.reassign(q, loud, alpha=0.5, cap=1.0)[1]["switched"]) > 0  # and with all three, codes move
+    assert all(torch.equal(t, state[n]) for n, t in q.state_dict().items())  # reassign changes nothing itself
+
+
+@pytest.mark.parametrize("site,shape", MOVED_SITES, ids=MOVED_IDS)
+def test_a_planted_gradient_switches_exactly_the_vectors_it_points_at(site, shape):
+    """For a chosen few vectors the gradient is the one whose target, d − η·g, is the decode of a chosen other
+    entry; everywhere else it is zero. Exactly those vectors switch, each to its chosen entry."""
+    alpha = 0.5
+    q = _scattered(site, shape)
+    codes, scales, entries, gaps = _layout(q)
+    count, n = codes.shape
+    g = torch.Generator().manual_seed(7)
+    planted = torch.zeros(count, n, dtype=torch.bool)
+    aimed = codes.clone()
+    stored = torch.zeros(count, n, q.site.grid.dim)
+    for e in range(count):
+        for i in torch.randperm(n, generator=g)[:5 + e].tolist():
+            entries_ = q.site.grid.entries
+            to = int((codes[e, i] + 1 + torch.randint(0, entries_ - 1, (1,), generator=g)) % entries_)
+            eta = alpha * gaps[e, i] * scales[e, i].abs()
+            stored[e, i] = (entries[e, i, codes[e, i]] - entries[e, i, to]) / eta
+            planted[e, i], aimed[e, i] = True, to
+    new, counts = vq.reassign(q, _dense_gradient(q, stored), alpha=alpha, cap=1.0)
+    new = new.long().reshape(count, n)
+    assert torch.equal(new != codes, planted) and torch.equal(new, aimed)
+    assert counts == {"vectors": [n] * count, "candidates": [5 + e for e in range(count)],
+                      "switched": [5 + e for e in range(count)]}
+    # A gradient that points the other way from an entry (at −g the target is on the far side) aims elsewhere.
+    back, _ = vq.reassign(q, -_dense_gradient(q, stored), alpha=alpha, cap=1.0)
+    assert not (back.long().reshape(count, n)[planted] == aimed[planted]).any()
+
+
+def test_the_cap_keeps_the_largest_gains_of_each_matrix():
+    """Axis 1, so that a vector's weights share a row scale and its gain is the distance it closes to its target
+    over 2η: computed here and compared with what the cap kept."""
+    site, shape, alpha = vq.Site(vq.Codebook(dim=4, bits=5, axis=1)), (3, 8, 64), 2.0
+    q = _scattered(site, shape)
+    codes, scales, entries, gaps = _layout(q)
+    grad = _w(*shape, seed=11)
+    free, counts = vq.reassign(q, grad, alpha=alpha, cap=1.0)
+    free = free.long()
+    n = codes.shape[1]
+    assert all(c > 40 for c in counts["candidates"]) and counts["switched"] == counts["candidates"]
+    g = vq._vectors(grad, site.grid)
+    eta = alpha * gaps * scales[..., 0].abs()
+    d = torch.gather(entries, 2, codes[..., None, None].expand(-1, -1, 1, 4)).squeeze(2)
+    target = d - eta.unsqueeze(-1) * g
+    d_new = torch.gather(entries, 2, free[..., None, None].expand(-1, -1, 1, 4)).squeeze(2)
+    assert torch.equal(free, ((entries - target.unsqueeze(2)) ** 2).sum(-1).argmin(-1).where(free != codes, codes))
+    gain = (((d - target) ** 2).sum(-1) - ((d_new - target) ** 2).sum(-1)) / (2 * eta)
+    assert (gain[free != codes] > 0).all()
+    for cap in (0.25, 0.1, 1 / n, 0.5 / n):
+        capped, kept = vq.reassign(q, grad, alpha=alpha, cap=cap)
+        capped = capped.long()
+        budget = int(cap * n + 1e-9)
+        assert kept["switched"] == [min(budget, c) for c in counts["candidates"]]
+        assert kept["candidates"] == counts["candidates"]
+        for e in range(3):
+            switched = capped[e] != codes[e]
+            assert torch.equal(capped[e][switched], free[e][switched])  # to the entry it would have taken anyway
+            left = (free[e] != codes[e]) & ~switched
+            if switched.any() and left.any():
+                assert gain[e][switched].min() >= gain[e][left].max() * (1 - 1e-5)
+    with pytest.raises(ValueError, match="cap a share from 0 to 1"):
+        vq.reassign(q, grad, alpha=alpha, cap=1.5)
+    with pytest.raises(ValueError, match="alpha is a finite number"):
+        vq.reassign(q, grad, alpha=-1.0, cap=0.5)
+    with pytest.raises(ValueError, match="has its shape"):
+        vq.reassign(q, grad[0], alpha=alpha, cap=0.5)
+    with pytest.raises(ValueError, match="built for a codebook grid"):
+        vq.reassign(vq.FrozenCodes.fit(_w(8, 64), vq.Site(AFF)), _w(8, 64), alpha=alpha, cap=0.5)
+
+
+@pytest.mark.parametrize("site,shape", [(vq.Site(VEC), (3, 8, 64)), (vq.Site(VEC, ROT), (3, 8, 64)),
+                                        (vq.Site(vq.Codebook(dim=4, bits=5, axis=1), ROT), (8, 64))],
+                         ids=["stacked", "stacked-rot", "axis1-rot"])
+def test_codes_move_to_where_the_gradient_of_a_loss_points_and_the_loss_falls(site, shape):
+    """The loss is half the squared distance of the dense weight from the decode of other codes, so its gradient
+    points from each vector to the entry it should hold. With unit row scales, one table for every expert and
+    η = 1 the target is that entry: one call lands on the other codes. A capped call takes the largest gains and
+    the loss falls by them."""
+    q = _scattered(site, shape)
+    with torch.no_grad():
+        q.row_scales.fill_(1.0)
+        if len(shape) == 3:
+            q.codebook.copy_(q.codebook[:1].expand_as(q.codebook).clone())
+    start = q.codes.clone()
+    other = torch.randint(0, site.grid.entries, start.shape, generator=torch.Generator().manual_seed(5)).to(start.dtype)
+    with torch.no_grad():
+        q.codes.copy_(other)
+        wanted = q()
+        q.codes.copy_(start)
+        dense = q()
+    loss = lambda: float(0.5 * (q() - wanted).pow(2).sum())
+    gap = float(_layout(q)[3].unique().item())
+    with torch.no_grad():
+        first = loss()
+        codes, counts = vq.reassign(q, dense - wanted, alpha=1.0 / gap, cap=1.0)
+        assert torch.equal(codes, other) and sum(counts["switched"]) == int((start != other).sum())
+        codes, counts = vq.reassign(q, dense - wanted, alpha=1.0 / gap, cap=0.25)
+        quarter = int(0.25 * counts["vectors"][0])
+        assert counts["switched"] == [quarter] * len(counts["vectors"])
+        q.codes.copy_(codes)
+        assert 0 < loss() < 0.6 * first  # a quarter of the vectors, the ones farthest from where they should be
+        q.codes.copy_(vq.reassign(q, q() - wanted, alpha=1.0 / gap, cap=1.0)[0])
+        assert loss() < 1e-9 and torch.equal(q.codes, other)
+
+
+MOVING = vq.SiteMap({r"a\.weight": vq.Site(VEC, storage=F16), r"b\.weight": vq.Site(VEC, vq.Rotation(64))})
+
+
+def _moving(scale=1.0):
+    """The tiny model on two codebook sites with its optimizer, and a function that takes optimizer steps."""
+    torch.manual_seed(0)
+    model = _Tiny()
+    vq.install(model, MOVING, signs={"b.weight": w2.seeded_signs(64, 2)})
+    optimizer = torch.optim.AdamW(vq.param_groups(model, {k: 1e-3 for k in vq.KINDS}), weight_decay=0.0)
+
+    def steps(count, update=True):
+        for i in range(count):
+            optimizer.zero_grad()
+            (model(_w(6, 32, seed=20 + i)).pow(2).sum() * scale).backward()
+            if update:
+                optimizer.step()
+    return model, optimizer, steps
+
+
+def _tensors(state):
+    """Every tensor in an optimizer's state, in order."""
+    return [v for group in state["state"].values() for v in group.values() if torch.is_tensor(v)]
+
+
+def test_a_round_reassigns_the_group_in_turn_and_nothing_else_moves():
+    model, optimizer, steps = _moving()
+    a, b = model.a.weight_q, model.b.weight_q
+    rounds = vq.Reassignment(model, [["a.weight"], ["b.weight"]], alpha=0.5, cap=0.05, gradient="rms")
+    steps(1)
+    assert a.collected() == b.collected() == (None, 0)  # before open(): nothing is kept
+    rounds.open()
+    steps(2)
+    assert a.collected()[1] == 2 and a.collected()[0].shape == a.shape and b.collected() == (None, 0)
+    state = {n: t.clone() for n, t in model.state_dict().items()}
+    moments = [t.clone() for t in _tensors(optimizer.state_dict())]
+    record = rounds.round()
+    after = model.state_dict()
+    changed = {n: int((after[n] != state[n]).sum()) for n in state if not torch.equal(after[n], state[n])}
+    n = a.codes.numel()
+    assert record["group"] == 0 and record["backwards"] == 2 and record["vectors"] == n and record["kept"]
+    assert 0 < record["switched"] <= int(0.05 * n) <= record["candidates"]
+    assert changed == {"a.weight_q.codes": record["switched"]}  # the group's codes, and no trained part
+    assert all(torch.equal(now, was) for now, was in zip(_tensors(optimizer.state_dict()), moments))
+    assert record["before"] is None and record["after"] is None and len(record["checksum"]) == 64
+    assert rounds.turn == 1 and a.collected() == (None, 0)
+    steps(1)  # the optimizer goes on from the same moments, on the new codes
+    assert torch.isfinite(model(_w(3, 32))).all() and b.collected() == (None, 0)  # between rounds nothing collects
+    rounds.open()
+    steps(3)
+    assert b.collected()[1] == 3 and a.collected() == (None, 0)
+    second = rounds.round()
+    assert second["group"] == 1 and second["backwards"] == 3 and second["switched"] > 0 and rounds.turn == 0
+    assert second["checksum"] != record["checksum"]
+    assert vq.Reassignment(model, [["a.weight"], ["b.weight"]], alpha=0.5, cap=0.05, gradient="rms", turn=1).turn == 1
+
+
+def test_the_gate_takes_a_round_back_when_the_measure_got_worse_by_more_than_the_noise():
+    def run(readings, noise):
+        model, _, steps = _moving()
+        said = iter(readings)
+        rounds = vq.Reassignment(model, [["a.weight", "b.weight"]], alpha=0.5, cap=0.05, gradient="rms",
+                                 measure=lambda: next(said), noise=noise)
+        rounds.open()
+        steps(2)
+        before = {n: q.codes.clone() for n, q in vq.frozen(model).items()}
+        record = rounds.round()
+        moved = sum(int((q.codes != before[n]).sum()) for n, q in vq.frozen(model).items())
+        return record, moved
+
+    record, moved = run([1.0, 1.2], noise=0.1)
+    assert not record["kept"] and moved == 0 and record["switched"] > 0  # tried, measured, taken back
+    assert (record["before"], record["after"]) == (1.0, 1.2)
+    back = record["checksum"]
+    record, moved = run([1.0, 1.05], noise=0.1)
+    assert record["kept"] and moved == record["switched"] > 0 and record["checksum"] != back
+    record, moved = run([1.0, 1.0], noise=0.0)
+    assert record["kept"] and moved > 0  # not worse
+    record, moved = run([1.0, float("nan")], noise=0.1)
+    assert record["kept"] is False and moved == 0  # a measure that is not a number is not "no worse"
+
+    # A measure read from the model sees the old codes before and the new ones after.
+    model, _, steps = _moving()
+    held_out = _w(16, 32, seed=99)
+    seen = []
+
+    def measure():
+        seen.append({n: q.codes.clone() for n, q in vq.frozen(model).items()})
+        return float(model(held_out).pow(2).mean())
+
+    rounds = vq.Reassignment(model, [["a.weight", "b.weight"]], alpha=0.5, cap=0.05, gradient="rms", measure=measure,
+                             noise=1e9)
+    rounds.open()
+    steps(2)
+    record = rounds.round()
+    assert len(seen) == 2 and record["before"] != record["after"] and record["kept"]
+    assert sum(int((seen[1][n] != seen[0][n]).sum()) for n in seen[0]) == record["switched"]
+    assert not any(p.grad is not None and p.grad.abs().sum() == 0 for p in model.parameters())  # no graph was kept
+
+
+def test_an_rms_round_does_not_depend_on_the_losses_scale_and_a_raw_one_does():
+    def run(gradient, scale, alpha=0.5):
+        model, _, steps = _moving(scale)
+        rounds = vq.Reassignment(model, [["a.weight", "b.weight"]], alpha=alpha, cap=1.0, gradient=gradient)
+        rounds.open()
+        steps(2, update=False)
+        return rounds.round(), {n: q.codes.clone() for n, q in vq.frozen(model).items()}
+
+    one, codes = run("rms", 1.0)
+    for scale in (64.0, 1 / 4096):  # powers of two: the gradients scale exactly
+        other, scaled = run("rms", scale)
+        assert other == one and all(torch.equal(scaled[n], codes[n]) for n in codes)
+    assert one["switched"] > 0
+    # As it is, the same gradient moves nothing at this loss's scale, and more and more as the loss is scaled up.
+    moved = [run("raw", scale)[0]["switched"] for scale in (1.0, 2.0 ** 8, 2.0 ** 12, 2.0 ** 16)]
+    print("raw gradient, switched at loss scales 1, 2^8, 2^12, 2^16:", moved)
+    assert moved[0] == 0 and moved == sorted(moved) and moved[-1] > moved[0]
+
+
+def test_a_round_refuses_what_it_cannot_reassign():
+    model, _, steps = _moving()
+    usual = {"alpha": 0.5, "cap": 0.05, "gradient": "rms"}
+    make = lambda groups, **more: vq.Reassignment(model, groups, **{**usual, **more})
+    for groups in ([], [[]], [["a.weight"], ["a.weight"]], [["norm.weight"]], [["c.weight"]]):
+        with pytest.raises(ValueError, match="non-empty lists of held parameters"):
+            make(groups)
+    with pytest.raises(ValueError, match="gradient is 'rms'"):
+        make([["a.weight"]], gradient="mean")
+    with pytest.raises(ValueError, match="alpha is a finite number"):
+        make([["a.weight"]], alpha=float("inf"))
+    with pytest.raises(ValueError, match="turn is a group's index"):
+        make([["a.weight"]], turn=1)
+    affine = _Tiny()
+    vq.install(affine, SITES)
+    with pytest.raises(ValueError, match="built for a codebook grid.*a.weight"):
+        vq.Reassignment(affine, [["a.weight", "b.weight"]], alpha=0.5, cap=0.05, gradient="rms")
+    rounds = make([["a.weight"], ["b.weight"]])
+    with pytest.raises(RuntimeError, match="open\\(\\) was not called"):
+        rounds.round()
+    rounds.open()
+    with pytest.raises(RuntimeError, match="no backward pass reached a.weight"):
+        rounds.round()
+    rounds.close()
+    steps(1)
+    assert model.a.weight_q.collected() == (None, 0) and rounds.turn == 0
+
+
+def test_ranks_that_hold_different_codes_after_a_round_stop_the_run(monkeypatch):
+    """On a mesh each rank sums its gradients with the others', and after the round the ranks compare what they
+    hold. Here the mesh is two ranks that saw the same passes; the other rank then reports other codes."""
+    from kilearn import mesh as kmesh
+
+    told = {}
+    monkeypatch.setattr(kmesh, "total_", lambda tensor, mesh: tensor.mul_(2))
+    monkeypatch.setattr(kmesh, "total", lambda values, mesh: torch.as_tensor(values, dtype=torch.float64) * 2)
+    monkeypatch.setattr(kmesh, "gather", lambda value, mesh: [value, told.get("other", value)])
+
+    def run(mesh):
+        model, _, steps = _moving()
+        rounds = vq.Reassignment(model, [["a.weight", "b.weight"]], alpha=2.0 ** 14, cap=0.05, gradient="raw",
+                                 mesh=mesh)
+        rounds.open()
+        steps(2)
+        return rounds
+
+    record, alone = run(object()).round(), run(None).round()
+    assert record["backwards"] == 4 and alone["backwards"] == 2  # both ranks' passes, and their mean is one rank's:
+    assert record["switched"] == alone["switched"] > 0 and record["checksum"] == alone["checksum"]
+    told["other"] = "0" * 64
+    with pytest.raises(RuntimeError, match="the ranks hold different codes for group 0"):
+        run(object()).round()
+
+
+def test_a_round_on_two_ranks_leaves_the_codes_a_round_in_one_process_leaves(tmp_path):
+    """The shrunk release, experts and trunk held, the experts in two groups of layers. Two steps while the first
+    group collects, a round with a held-out measure, a step while the second collects, its round: alone in one
+    process, as one rank on gloo, and as two ranks. The same vectors switch, every rank holds the same codes, and
+    the state gathered after it is the same."""
+    import subprocess
+    import sys
+
+    from safetensors.torch import load_file
+
+    from kilearn import mesh as kmesh
+    from kilearn import testing
+
+    (tmp_path / "release").mkdir()
+    checkpoint = script.write_shrunk(RELEASE, tmp_path / "release")
+    moving = {"alpha": 0.5, "cap": 0.02, "gradient": "rms", "noise": 1.0}
+    command = lambda name: [sys.executable, "-c", _HELD_STEPS, str(checkpoint), str(tmp_path / f"{name}.safetensors"),
+                            json.dumps(QWEN4_SITES.to_record()), json.dumps(moving)]
+    env = {k: v for k, v in os.environ.items() if k not in kmesh.LAUNCH}
+    alone = subprocess.run(command("alone"), env=env, capture_output=True, text=True, timeout=600)
+    assert alone.returncode == 0, alone.stderr[-3000:]
+    said = {"alone": [json.loads(alone.stdout.strip().splitlines()[-1])]}
+    for name, ranks in (("one", 1), ("two", 2)):
+        results = testing.ranks(command(name), ranks)
+        assert [code for code, _, _ in results] == [0] * ranks, results
+        said[name] = [json.loads(out.strip().splitlines()[-1]) for _, out, _ in results]
+    states = {name: load_file(str(tmp_path / f"{name}.safetensors")) for name in said}
+
+    reference = said["alone"][0]
+    first, second = reference["rounds"]
+    assert [first["group"], second["group"]] == [0, 1] and first["kept"] and second["kept"]
+    assert first["switched"] > 0 and second["switched"] > 0 and first["candidates"] > first["switched"]
+    assert set(reference["changed"]) <= set(reference["groups"][0])  # the first round: its group's codes alone
+    assert sum(reference["changed"].values()) == first["switched"]
+    assert first["before"] != first["after"]
+    for name in ("one", "two"):
+        for facts in said[name]:
+            for mine, wanted in zip(facts["rounds"], reference["rounds"]):
+                exact = ("group", "vectors", "candidates", "switched", "kept", "checksum")
+                assert {k: mine[k] for k in exact} == {k: wanted[k] for k in exact}, name
+                assert mine["backwards"] == wanted["backwards"]  # 2 steps x 2 passes alone; x 1 pass x 2 ranks
+                assert mine["before"] == pytest.approx(wanted["before"], rel=1e-5)
+                assert mine["after"] == pytest.approx(wanted["after"], rel=1e-5)
+            assert facts["changed"] == reference["changed"]
+            assert facts["losses"] == pytest.approx(reference["losses"], rel=1e-5)
+    codes = [n for n in states["alone"] if n.endswith("_q.codes")]
+    start = _qwen4(tmp_path)  # held as the ranks held it, before any round
+    vq.install(start, QWEN4_SITES, signs={n: w2.seeded_signs(start.get_parameter(n).shape[-1], 11)
+                                          for n, site in QWEN4_SITES.select(start).items() if site.rotation})
+    fitted = km.stored_state(start)
+    moved = sum(int((states["alone"][n] != fitted[n]).sum()) for n in codes)
+    assert moved == first["switched"] + second["switched"]
+    for name in ("one", "two"):
+        assert all(torch.equal(states[name][n], states["alone"][n]) for n in codes), name
+        worst = max(float((states[name][n].double() - t.double()).abs().max()) for n, t in states["alone"].items())
+        assert worst <= 5e-4

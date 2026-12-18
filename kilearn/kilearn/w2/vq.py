@@ -34,23 +34,28 @@ precision (`Storage`) decodes from the kept values in every forward, so the weig
 written file will hold; the gradient passes the rounding straight through to the fp32 parameters, which keep
 training. An exporter writes `FrozenCodes.kept()`, and the decode of what it wrote is the trained decode to the bit.
 
+The codes are held, not fixed for good: `reassign` moves a held parameter's code vectors where the gradient
+of the dense weight points, a capped share of them at a time, and `Reassignment` runs that in rounds over groups of
+held parameters between optimizer steps, with a gate that takes a round back when a held-out measure got worse.
+
 Which format a site takes in a given model is the downstream project's; this module is the mechanism.
 """
 
 from __future__ import annotations
 
+import hashlib
 import math
 import re
 from dataclasses import asdict, dataclass, fields, replace
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping, Sequence
 
 import torch
 from torch import nn
 
 from kilearn import w2
 
-__all__ = ["Affine", "Codebook", "FrozenCodes", "Rotation", "Site", "SiteMap", "Storage", "check", "frozen",
-           "install", "param_groups", "to_plain", "trained_names"]
+__all__ = ["Affine", "Codebook", "FrozenCodes", "Reassignment", "Rotation", "Site", "SiteMap", "Storage", "check",
+           "frozen", "install", "param_groups", "reassign", "to_plain", "trained_names"]
 
 KINDS = ("affine_scales", "affine_mins", "codebook", "row_scales", "rotation")  # optimizer groups, by what they hold
 RECORD_SCHEMA = "kiln.frozen_codes/2"  # a site map as JSON (SiteMap.to_record): what a checkpoint carries
@@ -418,6 +423,26 @@ class FrozenCodes(nn.Module):
             else:
                 self.register_buffer("angles", angles)
             self.block = block
+        # The dense weight's gradient, summed over the backward passes since `collect()`: what `reassign` reads.
+        # Plain attributes, not buffers: they are no part of the model's state.
+        self._collecting, self._gradient, self._backwards = False, None, 0
+
+    def collect(self, on: bool = True) -> None:
+        """Start summing the gradient of the dense weight over every backward pass from here on (from zero), or
+        stop and drop the sum. While it collects, a held parameter keeps one more tensor of the weight's size."""
+        self._collecting, self._gradient, self._backwards = bool(on), None, 0
+
+    def collected(self) -> tuple[torch.Tensor | None, int]:
+        """The summed gradient of the dense weight (None before a first backward) and how many backward passes
+        it is the sum of, since `collect()`."""
+        return self._gradient, self._backwards
+
+    def _collect(self, gradient: torch.Tensor) -> None:
+        if self._gradient is None:
+            self._gradient = gradient.detach().clone()
+        else:
+            self._gradient += gradient
+        self._backwards += 1
 
     # The rotation: x is read as (x · signs) @ B per block, so the dense weight is W' @ Bᵀ · signs, block by block.
     def _rotate_back(self, stored: torch.Tensor) -> torch.Tensor:
@@ -430,9 +455,11 @@ class FrozenCodes(nn.Module):
             dense = torch.einsum("eokj,eij->eoki", stored.unflatten(-1, (-1, block)), b)
         return dense.flatten(-2) * self.signs.to(dense.dtype)
 
-    def _rotate_in(self, weight: torch.Tensor) -> torch.Tensor:
-        """The inverse of `_rotate_back` with the angles as they are: the weight in the rotated basis."""
-        block, angles = self.block, self.angles.detach()
+    def _rotate_in(self, weight: torch.Tensor, angles: torch.Tensor | None = None) -> torch.Tensor:
+        """The inverse of `_rotate_back` with the angles as they are (or `angles`): the weight in the rotated basis.
+        The rotation is orthogonal, so this is also how a gradient of the dense weight becomes the gradient of
+        the stored one."""
+        block, angles = self.block, (self.angles if angles is None else angles).detach()
         w = weight * self.signs.to(weight.dtype)
         if angles.dim() == 2:
             b = w2.butterfly(angles.to(w.dtype), block)
@@ -478,7 +505,10 @@ class FrozenCodes(nn.Module):
 
     def forward(self) -> torch.Tensor:
         stored = self.stored()
-        return stored if self.site.rotation is None else self._rotate_back(stored)
+        dense = stored if self.site.rotation is None else self._rotate_back(stored)
+        if self._collecting and dense.requires_grad:
+            dense.register_hook(self._collect)
+        return dense
 
     @classmethod
     def fit(cls, weight: torch.Tensor, site: Site, *, signs: torch.Tensor | None = None,
@@ -695,6 +725,248 @@ def rotation_moved(model: nn.Module, mesh=None) -> float:
         return largest
     mine = max([float(a.abs().max()) for a in parts if a.numel()], default=0.0)
     return max(largest, *kmesh.gather(mine, mesh))
+
+
+# --- re-assignment: moving held codes along the gradient ------------------------------------------------------------
+
+_PICK_ELEMENTS = 1 << 24  # distances computed at once in `reassign`: vectors x entries x dim, 64 MB in fp32
+
+
+def _check_move(alpha, cap) -> None:
+    numbers = all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in (alpha, cap))
+    if not numbers or not 0 <= alpha < math.inf or not 0 <= cap <= 1:
+        raise ValueError(f"alpha is a finite number, zero or more, and cap a share from 0 to 1; got {alpha!r}, {cap!r}")
+
+
+def _neighbour_gap(book: torch.Tensor) -> float:
+    """The median, over a table's entries, of the distance from an entry to its nearest other entry."""
+    if book.shape[0] < 2:
+        return 0.0
+    apart = torch.cdist(book, book)
+    apart.fill_diagonal_(math.inf)
+    return float(apart.amin(-1).median())
+
+
+@torch.no_grad()
+def reassign(q: FrozenCodes, grad: torch.Tensor, *, alpha: float, cap: float,
+             parts: Mapping[str, torch.Tensor] | None = None) -> tuple[torch.Tensor, dict[str, list[int]]]:
+    """New codes for a parameter on a codebook grid, moved along `grad`, the gradient of its dense weight (the
+    layer's basis; it is rotated into the stored basis here). Nothing of `q` is changed.
+
+    For each code vector, with d its decode (entry times the row scales of its weights) and g the gradient there:
+
+    - the target is t = d − η·g, with η = `alpha` × the table's median gap between neighbouring entries × the
+      |row scale| of each weight of the vector;
+    - the candidate is the entry whose decode is nearest to t (a tie: the lower index);
+    - its gain is the first-order fall of the loss less the move's size, g·(d − d_new) − Σ (d − d_new)² / 2η:
+      the amount by which the candidate is nearer to t than d is, over 2η, where a vector's weights share η.
+
+    A vector switches when its candidate is another entry with a gain above zero and it is among the largest
+    `cap` × (the matrix's vector count) gains of its matrix (an expert of a stacked parameter; a tie in gain: the
+    earlier vector). The target is the gradient's and never the nearest entry to a weight the codes came from:
+    with `alpha` zero or a zero gradient nothing switches, whatever the codes are.
+
+    `grad` is in the units the caller's loss gives it; η is not scaled by its size. `parts` gives the trained
+    tensors to read (codebook, row_scales, and angles where the rotation trains) in place of the module's own,
+    for a model whose parameters this rank holds in part; the storage's rounding is applied to them as in a
+    forward. Returns the codes, in the dtype and shape of `q.codes`, and per matrix the counts `vectors`,
+    `candidates` and `switched`."""
+    grid, site = q.site.grid, q.site
+    if not isinstance(grid, Codebook):
+        raise ValueError(f"re-assignment is built for a codebook grid; this parameter is on {site.name}")
+    _check_move(alpha, cap)
+    if tuple(grad.shape) != q.shape:
+        raise ValueError(f"the gradient of a {list(q.shape)} weight has its shape, got {list(grad.shape)}")
+    parts = dict(parts or {})
+    read = {name: parts.get(name, p).detach() for name, p in q.named_parameters(recurse=False)}
+    if "angles" not in read and hasattr(q, "angles"):
+        read["angles"] = q.angles  # a fixed rotation's: a buffer, whole everywhere
+    if site.storage is not None:
+        read.update({n: site.storage.kept(read[n], scale=n in _SCALES) for n in ("codebook", "row_scales")})
+    out, inp = q.shape[-2:]
+    stacked = len(q.shape) == 3
+    lead = (lambda t: t) if stacked else (lambda t: t.unsqueeze(0))
+    grads, rows, books = lead(grad.detach()), lead(read["row_scales"]), lead(read["codebook"])
+    new = lead(q.codes).clone()
+    tables = grid.tables(out)
+    books = books if tables is not None else books.unsqueeze(1)  # [E, tables, entries, dim]
+    n = new.shape[-1]
+    table_of = (torch.arange(n, device=new.device) // inp * grid.dim // grid.rows_per_table if tables is not None
+                else torch.zeros(n, dtype=torch.long, device=new.device))
+    counts = {"vectors": [], "candidates": [], "switched": []}
+    budget = int(cap * n + 1e-9)  # the share of the count, rounded down; 0.29 of 100 is 29, not 28.99...
+    chunk = max(1, _PICK_ELEMENTS // (grid.entries * grid.dim))
+    for e in range(new.shape[0]):  # a matrix at a time: nothing here is as large as the stacked parameter
+        g = grads[e].to(books.dtype)
+        if site.rotation is not None:
+            angles = read["angles"]
+            g = q._rotate_in(g, angles if angles.dim() == 2 else angles[e])
+        g = _vectors(g, grid)  # [n, dim]
+        scales = _vectors(rows[e].unsqueeze(-1).expand(out, inp), grid)  # each weight's row scale
+        codes = new[e].long()
+        best = torch.zeros(n, dtype=g.dtype, device=g.device)  # a vector's gain; zero where it stays
+        pick = codes.clone()
+        for t in range(books.shape[1]) if alpha > 0 else ():  # with no step every target is where it is
+            book = books[e, t]
+            gap = _neighbour_gap(book)
+            where = (table_of == t).nonzero().squeeze(-1)
+            for part in where.split(chunk):
+                s, ge, now = scales[part], g[part], codes[part]
+                d = s * book[now]
+                eta = alpha * gap * s.abs()
+                target = d - eta * ge
+                nearest_ = ((s.unsqueeze(1) * book.unsqueeze(0) - target.unsqueeze(1)) ** 2).sum(-1).argmin(-1)
+                moved = d - s * book[nearest_]
+                size = torch.where(eta > 0, moved ** 2 / (2 * eta).clamp_min(torch.finfo(eta.dtype).tiny),
+                                   torch.zeros_like(moved))
+                gain = (ge * moved).sum(-1) - size.sum(-1)
+                gain = torch.where((nearest_ != now) & (gain > 0), gain, torch.zeros_like(gain))
+                best[part], pick[part] = gain, nearest_
+        candidates = int((best > 0).sum())
+        if candidates > budget:  # the largest gains; among equal gains the earlier vector
+            keep = torch.sort(best, descending=True, stable=True).indices[:budget]
+            chosen = torch.zeros(n, dtype=torch.bool, device=best.device)
+            chosen[keep] = True
+        else:
+            chosen = best > 0
+        new[e] = torch.where(chosen, pick, codes).to(new.dtype)
+        counts["vectors"].append(n)
+        counts["candidates"].append(candidates)
+        counts["switched"].append(int(chosen.sum()))
+    return (new if stacked else new[0]), counts
+
+
+class Reassignment:
+    """Rounds of `reassign` over groups of held parameters, one group a round, in turn: what a training loop calls
+    between optimizer steps.
+
+        rounds = vq.Reassignment(model, groups, alpha=..., cap=..., gradient="rms", measure=held_out, noise=...)
+        rounds.open()        # the group in turn starts summing its dense gradients
+        ...                  # optimizer steps, as before
+        record = rounds.round()
+
+    `groups` are lists of held parameters' names (`frozen(model)`), each on a codebook grid: the layers of a model
+    in a few groups, the experts alone, whatever the run re-assigns. Only the group in turn collects a gradient,
+    one more tensor of the weight's size for each of its parameters, from `open()` to `round()`.
+
+    `round()` re-assigns each parameter of the group from the mean gradient of the backward passes since `open()`
+    and puts the new codes in place. `gradient` says in what unit `reassign` is given it:
+
+    - "rms": the mean gradient over its root mean square across the parameter (every expert of a stacked one). A
+      weight whose gradient is the typical one then has its target moved by `alpha` gaps, whatever the loss's
+      scale, the batch's size or the number of passes a step is cut into. A parameter whose gradient is zero
+      moves nothing.
+    - "raw": the mean gradient as it is. `alpha` is then in the loss's units, and what it moves changes with how
+      the loss is normalised and how a step is cut into backward passes.
+
+    With `measure` (a function of no argument that returns a number to keep low,
+    such as the divergence from a teacher on a fixed held-out batch) it reads the number before and after, and
+    puts the old codes back when it rose by more than `noise`. Nothing else is touched: the trained parts and the
+    optimizer's state for them carry on through a switch. It returns the round's record and moves the turn on.
+
+    On a mesh (`mesh`: the run's) every rank calls `open()` and `round()` at the same points. The gradient is the
+    mean over every rank's backward passes, the trained parts are read whole, and `measure` must itself return the
+    same number on every rank. After the round the ranks compare a checksum of the group's codes, and a rank that
+    holds other codes than the rest stops the run. `turn` is the index of the group next in turn: a resumed run
+    passes the one it saved."""
+
+    def __init__(self, model: nn.Module, groups: Sequence[Sequence[str]], *, alpha: float, cap: float, gradient: str,
+                 measure: Callable[[], float] | None = None, noise: float = 0.0, mesh=None, turn: int = 0):
+        held = frozen(model)
+        self.groups = [tuple(group) for group in groups]
+        named = [n for group in self.groups for n in group]
+        unknown = sorted(set(named) - set(held))
+        if not self.groups or not all(self.groups) or unknown or len(set(named)) != len(named):
+            raise ValueError("the groups of a re-assignment are non-empty lists of held parameters, each named once"
+                             + (f"; not held: {unknown[:3]}" if unknown else ""))
+        other = sorted(n for n in named if not isinstance(held[n].site.grid, Codebook))
+        if other:
+            raise ValueError(f"re-assignment is built for a codebook grid; not on one: {other[:3]}")
+        if not 0 <= turn < len(self.groups) or noise < 0:
+            raise ValueError(f"turn is a group's index (0 to {len(self.groups) - 1}) and noise zero or more")
+        _check_move(alpha, cap)
+        if gradient not in ("rms", "raw"):
+            raise ValueError(f"gradient is 'rms' (over its root mean square) or 'raw' (as it is), got {gradient!r}")
+        self.model, self.alpha, self.cap, self.measure, self.noise = model, alpha, cap, measure, float(noise)
+        self.gradient = gradient
+        self.mesh, self.turn, self._open = mesh, turn, False
+
+    def _group(self) -> dict[str, FrozenCodes]:
+        held = frozen(self.model)
+        return {name: held[name] for name in self.groups[self.turn]}
+
+    def open(self) -> None:
+        """The group in turn starts summing its dense gradients, from zero."""
+        for q in self._group().values():
+            q.collect()
+        self._open = True
+
+    def close(self) -> None:
+        """Stop collecting and drop what was collected, without a round."""
+        for q in self._group().values():
+            q.collect(False)
+        self._open = False
+
+    @torch.no_grad()
+    def round(self) -> dict[str, Any]:
+        """One round on the group in turn (see the class). The record: `group` (its index), `backwards` (the passes
+        the gradient is the mean of), `vectors`, `candidates` and `switched` (over the group), `before` and
+        `after` (the measure; None without one), `kept` (False: the gate took the round back, and the codes are
+        the old ones) and `checksum` (of the group's codes as the round left them)."""
+        from kilearn import mesh as kmesh  # imported here: see `_sharded`
+
+        if not self._open:
+            raise RuntimeError("a round re-assigns from the gradients collected since open(); open() was not called")
+        mesh, group = self.mesh, self._group()
+        whole = lambda t: t.full_tensor() if kmesh.sharded(t) else t
+        gradients, backwards = {}, None
+        for name, q in group.items():  # the same order on every rank: each reduction is a collective
+            gradient, passes = q.collected()
+            if mesh is not None:
+                gradient = torch.zeros(q.shape, device=q.codes.device) if gradient is None else gradient
+                kmesh.total_(gradient, mesh)
+                passes = int(kmesh.total([passes], mesh)[0])
+            if not passes:
+                raise RuntimeError(f"no backward pass reached {name} since open(): there is no gradient to move along")
+            if backwards not in (None, passes):
+                raise RuntimeError(f"the group's parameters saw different numbers of backward passes ({backwards} "
+                                   f"and {passes}): one gradient would weigh more than another")
+            gradient.div_(passes)  # in place: the sum is not needed again, and it is as large as the weight
+            if self.gradient == "rms":
+                typical = float(gradient.pow(2).mean().sqrt())
+                if typical > 0:
+                    gradient.div_(typical)
+            gradients[name], backwards = gradient, passes
+            q.collect(False)
+        self._open = False
+        before = None if self.measure is None else float(self.measure())
+        old, totals = {}, {"vectors": 0, "candidates": 0, "switched": 0}
+        for name, q in group.items():
+            parts = {n: whole(p) for n, p in q.named_parameters(recurse=False)}
+            codes, counts = reassign(q, gradients.pop(name), alpha=self.alpha, cap=self.cap, parts=parts)
+            old[name] = q.codes.clone()
+            q.codes.copy_(codes)
+            for key in totals:
+                totals[key] += sum(counts[key])
+        after = None if self.measure is None else float(self.measure())
+        kept = after is None or after <= before + self.noise  # a measure that is not a number keeps nothing
+        if not kept:
+            for name, q in group.items():
+                q.codes.copy_(old[name])
+        digest = hashlib.sha256()
+        for name, q in group.items():
+            digest.update(name.encode())
+            digest.update(q.codes.cpu().numpy().tobytes())
+        checksum = digest.hexdigest()
+        if mesh is not None:
+            told = kmesh.gather(checksum, mesh)
+            if len(set(told)) != 1:
+                raise RuntimeError(f"after a round of re-assignment the ranks hold different codes for group "
+                                   f"{self.turn} (checksums {[c[:12] for c in told]}): they are no longer one model")
+        record = {"group": self.turn, "backwards": backwards, **totals, "before": before, "after": after,
+                  "kept": kept, "checksum": checksum}
+        self.turn = (self.turn + 1) % len(self.groups)
+        return record
 
 
 def grid_bits(model: nn.Module) -> float:

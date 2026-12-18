@@ -36,7 +36,7 @@ from kilearn import loop
 from kilearn.signals import Batch, Signal
 
 __all__ = ["full_state", "gather", "join", "leave", "load_optimizer_shards", "local", "optimizer_shards", "rank",
-           "reshard", "rows", "shard", "sharded", "share", "step", "total", "world"]
+           "reshard", "rows", "shard", "sharded", "share", "step", "total", "total_", "world"]
 
 
 # Two ranks' weights for one signal are "the same" within float32 summation of their per-token weights: the weights
@@ -141,6 +141,14 @@ def total(values: Sequence[float] | torch.Tensor, mesh: DeviceMesh, op=dist.Redu
     out = torch.as_tensor(values, dtype=torch.float64).detach().clone().to(kind)
     dist.all_reduce(out, op=op, group=mesh.get_group())
     return out.cpu()
+
+
+def total_(tensor: torch.Tensor, mesh: DeviceMesh, op=dist.ReduceOp.SUM) -> torch.Tensor:
+    """`tensor` reduced over every rank in place, in its own dtype on its own device: `total` for what is too large
+    to copy (a dense gradient). A collective: every rank calls it at the same point with a tensor of the same shape,
+    and every rank is left holding the same values."""
+    dist.all_reduce(tensor, op=op, group=mesh.get_group())
+    return tensor
 
 
 def step(model: nn.Module, run: loop.Run, micro_batches: Sequence[Batch], signals: Sequence[Signal],
