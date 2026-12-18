@@ -59,8 +59,9 @@ from torch import nn
 
 from kilearn import w2
 
-__all__ = ["Affine", "Codebook", "FrozenCodes", "Reassignment", "Rotation", "Site", "SiteMap", "Storage", "check",
-           "decode_in", "frozen", "install", "param_groups", "reassign", "to_plain", "trained_names"]
+__all__ = ["KINDS", "Affine", "Codebook", "FrozenCodes", "Reassignment", "Rotation", "Site", "SiteMap", "Storage",
+           "check", "decode_in", "frozen", "grid_bits", "install", "param_groups", "reassign", "rotation_moved",
+           "to_plain", "trained_names"]
 
 KINDS = ("affine_scales", "affine_mins", "codebook", "row_scales", "rotation")  # optimizer groups, by what they hold
 RECORD_SCHEMA = "kiln.frozen_codes/2"  # a site map as JSON (SiteMap.to_record): what a checkpoint carries
