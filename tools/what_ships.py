@@ -10,8 +10,8 @@ it does when this says the change touches what ships, so that a failure only the
 unseen (otherwise its parts pass without building, so the required checks still report). What
 ships changes when:
 - a `pyproject.toml`, `MANIFEST.in` or `LICENSE` changes, anywhere (metadata, package data, the licence text);
-- `tools/verify_installation.py`, `tools/t0_halves.py`, the `Makefile` or `.github/workflows/t0.yml` changes (how
-  the wheels are built, split into parts and checked);
+- `tools/verify_installation.py`, `tools/t0_halves.py`, its plan `tools/t0_parts.json`, the `Makefile` or
+  `.github/workflows/t0.yml` changes (how the wheels are built, split into parts and checked);
 - a file is added, deleted, renamed, copied or changes type under a package (`kilearn/kilearn/`, `cloud/kilearn_cloud/`,
   `run/kilearn_run/`): the set of modules and data files a wheel holds.
 An edit to the body of a file already shipped changes no file set; the editable suite runs it on every pull request.
@@ -34,7 +34,8 @@ from typing import Iterable
 
 PACKAGES = ("kilearn/kilearn/", "cloud/kilearn_cloud/", "run/kilearn_run/")
 NAMES = ("pyproject.toml", "MANIFEST.in", "LICENSE")
-FILES = ("tools/verify_installation.py", "tools/t0_halves.py", "Makefile", ".github/workflows/t0.yml")
+FILES = ("tools/verify_installation.py", "tools/t0_halves.py", "tools/t0_parts.json", "Makefile",
+         ".github/workflows/t0.yml")
 SUITES = ("kilearn", "cloud", "run")  # each suite's tests are <suite>/tests/
 TEST = re.compile(r"(kilearn|cloud|run)/tests/(?:.+/)?test_[^/]*\.py")
 

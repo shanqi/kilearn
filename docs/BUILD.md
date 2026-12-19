@@ -66,17 +66,17 @@ The unit suites use tiny models and synthetic records. They do not need a datase
 [`.github/workflows/t0.yml`](../.github/workflows/t0.yml) runs the T0 tier
 on GitHub Actions for every push to `main`, every pull request, and on request. Two jobs run in parallel on
 Linux without a GPU, so between them the two supported Python versions and the two ways of installing the packages
-are both covered at the cost of one, and each of the two runs as five parts, so ten jobs in all, beside `ships`, which decides
+are both covered at the cost of one, and each of the two runs as eight parts, so sixteen jobs in all, beside `ships`, which decides
 what runs, and `tests` (both below). `packages` builds and tests the wheels on
 every push to `main`, on a manual run, and on a pull request that changes what the packages ship; on any other pull
-request its five parts start and pass at once without building, so that pull request's work is `suite` (with the
+request its eight parts start and pass at once without building, so that pull request's work is `suite` (with the
 support records, `records.yml`), to halve its share of the account's concurrent jobs. The parts start all the same
 because they are required checks: a matrix job skipped as a whole reports none of them by name, and the pull request
 would stay blocked with every check green.
 A first job, `ships`, decides: for a pull request it reads `git diff --name-status --find-renames` of the merge
 commit against the base, and [`tools/what_ships.py`](../tools/what_ships.py) says true when a `pyproject.toml`,
-`MANIFEST.in` or `LICENSE` changed, or `tools/verify_installation.py`, `tools/t0_halves.py`, the `Makefile` or
-`t0.yml`, or a file was added, deleted,
+`MANIFEST.in` or `LICENSE` changed, or `tools/verify_installation.py`, `tools/t0_halves.py`, its plan
+`tools/t0_parts.json`, the `Makefile` or `t0.yml`, or a file was added, deleted,
 renamed, copied or retyped under `kilearn/kilearn/`, `cloud/kilearn_cloud/` or `run/kilearn_run/`. An edit to the body of a
 file already shipped runs no wheels; the editable suite runs it. `ships` fails when it cannot decide (a failing
 `git diff`, a crash of the tool), so the wheels are never skipped with nothing red. A failure that only the built wheels show could otherwise merge
@@ -102,22 +102,41 @@ The two that run every test:
 
 | Job | Python | Install | Runs |
 |---|---|---|---|
-| `suite`, parts 1 to 5 | 3.13 | editable, from the checkout | `make test` from the root with `--part 1/5` to `--part 5/5`, and `--durations=20` so the slowest cases are in the log |
-| `packages`, parts 1 to 5 | 3.12, the oldest supported | the built wheels with their `dev` extras, into a clean interpreter | `tools/verify_installation.py --require-wheels --part 1/5` to `5/5`: the three suites from a neutral directory, every import, and every read of a package's file, required to come from the installed wheel |
+| `suite`, parts 1 to 8 | 3.13 | editable, from the checkout | `make test` from the root with `--part 1/8` to `--part 8/8`, and `--durations=20` so the slowest cases are in the log |
+| `packages`, parts 1 to 8 | 3.12, the oldest supported | the built wheels with their `dev` extras, into a clean interpreter | `tools/verify_installation.py --require-wheels --part 1/8` to `8/8`: the three suites from a neutral directory, every import, and every read of a package's file, required to come from the installed wheel |
 
 A test file belongs to exactly one part, and which one is a function of the file's name within its suite
-([`tools/t0_halves.py`](../tools/t0_halves.py)): the five parts of a job together run every test of that install
+([`tools/t0_halves.py`](../tools/t0_halves.py)): the eight parts of a job together run every test of that install
 mode once, a file is in the same part in both install modes, a file's tests stay in one process in their usual
 order, and adding a file moves no other. `--part N/M` is the root `conftest.py`'s option and works on any machine;
-the log of a run says which part it is and how many tests it holds. The parts are near equal in time, not equal:
-the split is by name, with one constant chosen from CI times when the number of parts was set.
-One part failing does not cancel the others. More parts is the way to bring a part back under its limit when every
-part has grown, not another constant alone. When the
-count changes, every part is new anyway, so the constant is chosen with it from CI times (`tools/t0_halves.py`).
+the log of a run says which part it is, how many tests it holds, and how many of its files the plan does not name.
+For eight parts the function is a plan, [`tools/t0_parts.json`](../tools/t0_parts.json), written by
+[`tools/t0_plan.py`](../tools/t0_plan.py) from what each test took on CI, so that the parts end together; for any
+other count, and for a file added since the plan, it is the hash of the name (a new file goes to one of the parts the
+plan keeps for new files). One part failing does not cancel the others.
+
+Each part keeps what its tests took, as an artifact of the run named `t0-times-<job>-part-<N>`: every test's own
+seconds, and apart from them each fixture of a wider scope that cost a second or more, and which files use the shared
+ones. A shared fixture costs a part its whole set-up once if any of its tests uses it: the two-bit shape records
+(`kilearn/tests/conftest.py`) take 110 to 230 s by the runner's processor, and until 2026-12-19, when the split was
+by hash alone, every part set them up. The plan keeps the files that use them to six of the eight parts and puts the
+rest beside them. Since the same fixture does the same work on every runner, its set-ups also give each processor's
+pace, and the plan is made at the pace of the median runner. When the parts drift apart as files are added, or one
+nears its limit, write the plan again from a recent run (a run on `main` builds the wheels, so it has both jobs):
+
+```bash
+gh run download RUN --pattern 't0-times-*' --dir times/   # from the checkout
+python3 tools/t0_plan.py times/ --parts 8 --source "T0 run RUN" > tools/t0_parts.json
+```
+
+The plan is for one count of parts, the workflow's; `tools/tests/test_t0_halves.py` fails when the two differ. More
+parts are the way to bring every part back under its limit when every part has grown: change the matrix, the
+`--part` of both jobs and the required checks together, and plan for the new count.
 
 The exception is a file long enough to fill most of a part by itself: the files named in `BY_CASE` in the same tool
 have their tests spread over the parts one by one, each test's part a function of the file's name and the test's id
-within it. Every test still runs once and in the same part in both install modes; such a file's module fixtures are
+within it, among the parts the plan names for the file (for `test_mesh.py` and `test_w2_pilot.py`, which use the shape
+records, the six that set them up) or among all of them. Every test still runs once and in the same part in both install modes; such a file's module fixtures are
 built once in each part that runs its tests. These are `test_mesh.py`, `test_mesh_stages.py` and `test_w2_pilot.py`:
 kept whole, the part holding `test_w2_pilot.py` took 19 min 22 s of its twenty in the built-wheels job while another
 took three. A part that nears its limit because one file has grown
