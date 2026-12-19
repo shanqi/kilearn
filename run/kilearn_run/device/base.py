@@ -44,6 +44,7 @@ class Session:
 class Backend(Protocol):
     name: str
     replicas: int  # how many forward passes it runs at once; a step's rows are packed for that many (`stream.pack`)
+    streams: bool  # it makes a step whose micro-batches come a few at a time (`begin`, `accumulate`, `finish`)
 
     def facts(self) -> dict:
         """Device, memory, dtype support and library versions, for the run manifest."""
@@ -66,6 +67,21 @@ class Backend(Protocol):
              max_grad_norm: float | None, lr: float, gate=None) -> StepMetrics:
         """One optimizer step at `lr`. `gate` (a kilearn.signals.MismatchGate, or None) refuses a step whose trainer
         sits too far from its sampler before anything moves: kilearn's `loop.step(gate=)`, MismatchRefused."""
+        ...
+
+    def begin(self, session: Session, signals: Sequence[Signal], *, max_grad_norm: float | None, gate=None):
+        """One optimizer step whose micro-batches come a few at a time (kilearn's `loop.begin`): `accumulate` each few
+        as they come, then `finish`. Only a backend whose `streams` is true makes one; another (a replicated one)
+        refuses it here."""
+        ...
+
+    def accumulate(self, session: Session, partial, micro_batches: Sequence[Batch]) -> None:
+        """The forward and backward passes of some of the step `begin` started (kilearn's `loop.accumulate`)."""
+        ...
+
+    def finish(self, session: Session, partial, *, lr: float) -> StepMetrics:
+        """The step `begin` started, made at `lr` once its last micro-batch is in (kilearn's `loop.finish`): the same
+        gradient as `step` over all of them, divided by the step's total weight once at the end."""
         ...
 
     def evaluate(self, session: Session, batches: Sequence[Batch]) -> list[float]:

@@ -24,7 +24,8 @@ from kilearn.signals import Batch
 
 from kilearn_run.stages.rows import RoundRows, Row
 
-__all__ = ["ADV", "RLTrainer", "RoundRows", "Row", "SLP", "collate", "load_init_adapter", "pack"]
+__all__ = ["ADV", "RLTrainer", "RoundRows", "RoundUpdate", "Row", "SLP", "WholeRound", "collate", "load_init_adapter",
+           "pack"]
 
 
 ADV, SLP = "advantages", "sampler_logprobs"
@@ -225,6 +226,10 @@ class RLTrainer:
         m = self.backend.step(self.session, batches, signals, max_grad_norm=self.recipe.max_grad_norm, lr=lr,
                               **gated)
         self.backend.synchronize()
+        return self._made(out, m, time.perf_counter() - t0)
+
+    def _made(self, out: dict, m, seconds: float) -> dict:
+        """A step made (m: kilearn's StepMetrics): counted, the gate tightened once, and `out` completed."""
         self.steps += 1
         if self.gate is not None and self.gate.multiple is not None:
             self.gate = self.gate.calibrated(m.mismatch)  # the first round that passed: bounds at its own measure
@@ -237,10 +242,19 @@ class RLTrainer:
         out.update(loss=m.loss.get(self.signal.name), weight=weight, masked=masked,
                    masked_share=masked / weight if weight else None,  # kilearn's weight counts the masked tokens too
                    mismatch=getattr(m, "mismatch", {}).get(self.signal.name), grad_norm=m.grad_norm,
-                   quarantined=list(m.quarantined), seconds=time.perf_counter() - t0, memory=self.backend.memory())
+                   quarantined=list(m.quarantined), seconds=seconds, memory=self.backend.memory())
         if getattr(m, "routing", None):  # the sampler's routing replayed: its positions, and where the trainer differed
             out["routing"] = m.routing
         return out
+
+    def begin(self, *, drop_zero: bool = True) -> RoundUpdate | WholeRound:
+        """One round's update made a part at a time (RoundUpdate): the forward and backward passes of each part of
+        the round's rows as it comes, the update once the last is in. `drop_zero` as `step`'s. A trainer that cannot
+        (aggregation "constant", whose denominator is not the weight; a backend that makes a step from all its
+        micro-batches at once) holds the parts and makes `step` on all of them at the end (WholeRound)."""
+        if self.aggregation in ("token", "sequence") and getattr(self.backend, "streams", False):
+            return RoundUpdate(self, drop_zero=drop_zero)
+        return WholeRound(self, drop_zero=drop_zero)
 
     def sft(self, rr: RoundRows, *, lr: float, epochs: int, rows_per_step: int = 16, seed: int = 0) -> dict:
         """Cross-entropy on the sampled tokens of `rr`'s rows (the warm start), `epochs` passes in a seeded order,
@@ -305,3 +319,107 @@ class RLTrainer:
             self.hold_reference_here()
         return record
 
+
+
+class RoundUpdate:
+    """One round's update made from its rows a part at a time (`RLTrainer.begin`): `add(rows)` runs the forward and
+    backward passes of a part as soon as it is there (packed as `step` packs, within the part); `finish(lr=)` makes
+    the update once the last part is in, and returns what `step` returns, with the number of parts. `discard()` drops
+    a round that will not be finished (refused, stopped): nothing moved.
+
+    The update is `step`'s over all the round's rows: the same loss and normalisation over the whole round, kilearn's
+    `loop.Partial` (each signal's raw sum as the parts come, divided by the round's total at the end). It is rounded in
+    part order, so it is not `step`'s to the last bit; the same parts in the same order give the same bytes whenever
+    each came. A round with nothing to learn from is skipped, as `step` skips it."""
+
+    def __init__(self, trainer: RLTrainer, *, drop_zero: bool = True):
+        if not callable(getattr(trainer.backend, "begin", None)):
+            raise ValueError(f"backend {getattr(trainer.backend, 'name', trainer.backend)!r} cannot make a step a few "
+                             "micro-batches at a time")
+        self.trainer, self.drop_zero = trainer, bool(drop_zero)
+        self.signals = [trainer.signal] + ([trainer.kl] if trainer.kl is not None else [])
+        self.gate = trainer.gate
+        self.partial = trainer.backend.begin(trainer.session, self.signals, max_grad_norm=trainer.recipe.max_grad_norm,
+                                             gate=self.gate)
+        self.parts = self.rows = self.too_long = self.longest = self.passes = 0
+        self.seconds = 0.0
+        self.done = False
+
+    def add(self, rows: Sequence[Row]) -> dict:
+        """The forward and backward passes of one part's rows (rows over seq_len left out and counted)."""
+        if self.done:
+            raise ValueError("this round's update is finished or discarded")
+        recipe, backend = self.trainer.recipe, self.trainer.backend
+        fits = [r for r in rows if len(r.ids) <= recipe.batch.seq_len]
+        batches = pack(fits, positions=recipe.batch.positions, seq_len=recipe.batch.seq_len, drop_zero=self.drop_zero)
+        self.parts += 1
+        self.rows += len(rows)
+        self.too_long += len(rows) - len(fits)
+        self.longest = max([self.longest, *(len(r.ids) for r in rows)])
+        self.passes += len(batches)
+        seconds = 0.0
+        if batches:
+            backend.synchronize()
+            t0 = time.perf_counter()
+            backend.accumulate(self.trainer.session, self.partial, batches)
+            backend.synchronize()
+            seconds = time.perf_counter() - t0
+            self.seconds += seconds
+        return {"rows": len(rows), "forward_passes": len(batches), "seconds": seconds}
+
+    def finish(self, *, lr: float, counts: Mapping | None = None) -> dict:
+        """The update at `lr`, once the round's last part is in: `step`'s record (`counts` in it, as a RoundRows'
+        counts are), and "parts". kilearn.loop.MismatchRefused when the gate refuses it: nothing moved."""
+        if self.done:
+            raise ValueError("this round's update is finished or discarded")
+        self.done = True
+        trainer = self.trainer
+        out: dict = {"step": trainer.steps, "lr": lr, "forward_passes": self.passes, **(counts or {}),
+                     "rows_too_long": self.too_long, "longest_row": self.longest, "parts": self.parts,
+                     "streamed": True}
+        if not self.passes:
+            out["skipped"] = "no row with signal"
+            return out
+        if self.gate is not None:
+            out["gate"] = dataclasses.asdict(self.gate)
+        trainer.backend.synchronize()
+        t0 = time.perf_counter()
+        m = trainer.backend.finish(trainer.session, self.partial, lr=lr)
+        trainer.backend.synchronize()
+        return trainer._made(out, m, self.seconds + time.perf_counter() - t0)
+
+    def discard(self) -> None:
+        """Drop the round: its gradients go, and nothing moved."""
+        if not self.done:
+            self.done = True
+            self.trainer.session.optimizer.zero_grad(set_to_none=True)
+
+
+class WholeRound:
+    """A round's update from all its rows at once (`RLTrainer.step`), its parts held as they come: RoundUpdate's
+    interface for a trainer that cannot make a step a part at a time. The update `step` makes, without the overlap."""
+
+    def __init__(self, trainer: RLTrainer, *, drop_zero: bool = True):
+        self.trainer, self.drop_zero = trainer, bool(drop_zero)
+        self.held: list[Row] = []
+        self.parts = self.rows = 0
+        self.done = False
+
+    def add(self, rows: Sequence[Row]) -> dict:
+        if self.done:
+            raise ValueError("this round's update is finished or discarded")
+        self.held.extend(rows)
+        self.parts += 1
+        self.rows += len(rows)
+        return {"rows": len(rows), "forward_passes": 0, "seconds": 0.0}
+
+    def finish(self, *, lr: float, counts: Mapping | None = None) -> dict:
+        if self.done:
+            raise ValueError("this round's update is finished or discarded")
+        self.done = True
+        out = self.trainer.step(RoundRows(rows=self.held, counts=dict(counts or {})), lr=lr, drop_zero=self.drop_zero)
+        return {**out, "parts": self.parts, "streamed": False}
+
+    def discard(self) -> None:
+        self.done = True
+        self.held = []

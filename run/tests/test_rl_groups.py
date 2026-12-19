@@ -177,6 +177,43 @@ def test_on_group_sees_each_training_group_and_stop_ends_the_waves():
     assert seen == ["a"] and [g.task for g in out.groups] == ["a"]
 
 
+def test_a_group_settles_as_soon_as_its_own_tries_are_in_and_in_draw_order():
+    """c's tries are held until b's group has settled (on_group): a sampler that waited for its whole wave before
+    settling any group would wait the hold out. The hold is bounded, so such a sampler fails the asserts instead of
+    hanging."""
+    b_settled = threading.Event()
+    env = _env(_plan({"a": [True, False], "b": [True, False], "c": [True, False]}))
+    run, held = env.run, {}
+
+    def gated(task, policy, *, attempt, seed, work_dir):
+        if task.id == "c":
+            held[("c", attempt)] = b_settled.wait(timeout=5)
+        return run(task, policy, attempt=attempt, seed=seed, work_dir=work_dir)
+
+    env.run = gated
+    seen = []
+
+    def on_group(g):
+        seen.append((g.task, sorted(k for k, ok in held.items() if ok)))
+        if g.task == "b":
+            b_settled.set()
+
+    out = rg.GroupSampler(env, Fixed([T("a"), T("b"), T("c")]), group_size=2, groups=3, workers=6).collect(
+        0, POLICY, on_group=on_group)
+    assert [t for t, _ in seen] == ["a", "b", "c"] == [g.task for g in out.groups]
+    assert seen[0][1] == [] and seen[1][1] == []  # a and b settled while c's tries were still held
+    assert held == {("c", 0): True, ("c", 1): True}
+
+
+def test_a_group_with_an_infrastructure_failure_runs_it_again_before_the_next_settles():
+    plan = _plan({"a": [["infra", True], False], "b": [True, False]})
+    env = _env(plan)
+    seen = []
+    out = rg.GroupSampler(env, Fixed([T("a"), T("b")]), group_size=2, groups=2, infra_retries=1).collect(
+        0, POLICY, on_group=lambda g: seen.append((g.task, g.tries[0].retried)))
+    assert seen == [("a", ["server down"]), ("b", [])] and out.counts["infra_recovered"] == 1
+
+
 def test_evolved_tasks_are_recorded():
     env = _env(_plan({"a": [True, True]}))
     out = rg.GroupSampler(env, Fixed([T("a")], evolve=lambda t: T(t.id + "+")), group_size=2,

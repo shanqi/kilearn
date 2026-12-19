@@ -140,15 +140,19 @@ module kilearn.gguf.ternary
 
 module kilearn.loop
   MismatchRefused: class kilearn.loop.MismatchRefused(ValueError)(step: 'int', failures: 'Sequence[str]', mismatch: 'dict')
+  Partial: class kilearn.loop.Partial(object)(signals: 'Sequence[Signal]', *, gate: 'ks.MismatchGate | None' = None, max_grad_norm: 'float | None' = None)
   Run: class kilearn.loop.Run(object)(params: 'kp.Whole', precision: 'str', packing: 'bool', next_step: 'int' = 0, quarantined: 'set' = <factory>, admission: 'Any' = None, contributions: 'list' = <factory>, reference_start: 'dict | None' = None, head_chunk: 'int | None' = None) -> None
   StepMetrics: class kilearn.loop.StepMetrics(object)(step: 'int', loss: 'dict[str, float]', weight: 'dict[str, float]', grad_norm: 'float', quarantined: 'tuple[str, ...]' = (), masked: 'dict[str, float]' = <factory>, mismatch: 'dict[str, dict]' = <factory>, routing: 'dict' = <factory>) -> None
+  accumulate: def kilearn.loop.accumulate(model: 'nn.Module', run: 'Run', partial: 'Partial', micro_batches: 'Sequence[Batch]') -> 'None'
+  begin: def kilearn.loop.begin(optimizer: 'torch.optim.Optimizer', signals: 'Sequence[Signal]', *, gate: 'ks.MismatchGate | None' = None, max_grad_norm: 'float | None' = None) -> 'Partial'
   check_gate: def kilearn.loop.check_gate(gate, signals: 'Sequence[Signal]') -> 'None'
   check_head_chunk: def kilearn.loop.check_head_chunk(head_chunk) -> 'None'
   clip_and_quarantine: def kilearn.loop.clip_and_quarantine(model: 'nn.Module', run: 'Run', *, max_grad_norm: 'float | None' = None) -> 'tuple[float, tuple[str, ...]]'
+  finish: def kilearn.loop.finish(model: 'nn.Module', run: 'Run', partial: 'Partial', optimizer: 'torch.optim.Optimizer') -> 'StepMetrics'
   scores: def kilearn.loop.scores(model: 'nn.Module', batch: 'Batch', *, teacher_at: 'Sequence[float]', params: 'kp.Whole' = Full(), precision: 'str' = 'fp32') -> 'tuple[torch.Tensor, dict[float, ks.Sparse]]'
   start: def kilearn.loop.start(model: 'nn.Module', params: 'kp.Whole', precision: 'str', optimizer: 'torch.optim.Optimizer', *, start_step: 'int' = 0, quarantined: 'Iterable[str]' = (), admit: 'Callable[[nn.Module, str], Any] | None' = None, packing: 'bool | None' = None, head_chunk: 'int | None' = None) -> 'Run'
   step: def kilearn.loop.step(model: 'nn.Module', run: 'Run', micro_batches: 'Sequence[Batch]', signals: 'Sequence[Signal]', optimizer: 'torch.optim.Optimizer', *, max_grad_norm: 'float | None' = None, totals: 'dict | None' = None, gate: 'ks.MismatchGate | None' = None) -> 'StepMetrics'
-  step_loss: def kilearn.loop.step_loss(model: 'nn.Module', micro_batches: 'Sequence[Batch]', signals: 'Sequence[Signal]', params: 'kp.Whole' = Full(), precision: 'str' = 'fp32', packing: 'bool' = False, *, totals: 'dict | None' = None, start: 'dict | None' = None, head_chunk: 'int | None' = None) -> 'dict'
+  step_loss: def kilearn.loop.step_loss(model: 'nn.Module', micro_batches: 'Sequence[Batch]', signals: 'Sequence[Signal]', params: 'kp.Whole' = Full(), precision: 'str' = 'fp32', packing: 'bool' = False, *, totals: 'dict | None' = None, start: 'dict | None' = None, head_chunk: 'int | None' = None, partial: 'Partial | None' = None) -> 'dict'
   token_logprobs: def kilearn.loop.token_logprobs(model: 'nn.Module', batch: 'Batch', *, params: 'kp.Whole' = Full(), precision: 'str' = 'fp32', temperature: 'float' = 1.0) -> 'torch.Tensor'
   train: def kilearn.loop.train(model: 'nn.Module', params: 'kp.Whole', data: 'Iterator[Batch]', signals: 'Sequence[Signal]', precision: 'str', *, optimizer: 'torch.optim.Optimizer', steps: 'int', micro_batches: 'int' = 1, max_grad_norm: 'float | None' = None, start_step: 'int' = 0, quarantined: 'Iterable[str]' = (), head_chunk: 'int | None' = None) -> 'list[StepMetrics]'
 
@@ -694,8 +698,11 @@ module kilearn_run.data.stream
 
 module kilearn_run.device
   Backend: class kilearn_run.device.base.Backend(typing.Protocol)(*args, **kwargs)
+    .accumulate(self, session: 'Session', partial, micro_batches: 'Sequence[Batch]') -> 'None'
+    .begin(self, session: 'Session', signals: 'Sequence[Signal]', *, max_grad_norm: 'float | None', gate=None)
     .evaluate(self, session: 'Session', batches: 'Sequence[Batch]') -> 'list[float]'
     .facts(self) -> 'dict'
+    .finish(self, session: 'Session', partial, *, lr: 'float') -> 'StepMetrics'
     .load(self, artifact_dir: 'str | Path', *, base_dtype: 'str') -> 'Loaded'
     .memory(self) -> 'dict'
     .prepare(self, loaded: 'Loaded', *, params: 'ParamsSpec', precision: 'str', optimizer: 'OptimizerSpec', admit: 'Callable[[Any, str], dict]', seed: 'int' = 0, start_step: 'int' = 0, quarantined: 'Sequence[str]' = (), activation_checkpointing: 'bool' = False, deterministic: 'bool' = False, tf32: 'bool' = False, run_options: 'Mapping | None' = None) -> 'Session'
@@ -720,8 +727,11 @@ module kilearn_run.device
 
 module kilearn_run.device.base
   Backend: class kilearn_run.device.base.Backend(typing.Protocol)(*args, **kwargs)
+    .accumulate(self, session: 'Session', partial, micro_batches: 'Sequence[Batch]') -> 'None'
+    .begin(self, session: 'Session', signals: 'Sequence[Signal]', *, max_grad_norm: 'float | None', gate=None)
     .evaluate(self, session: 'Session', batches: 'Sequence[Batch]') -> 'list[float]'
     .facts(self) -> 'dict'
+    .finish(self, session: 'Session', partial, *, lr: 'float') -> 'StepMetrics'
     .load(self, artifact_dir: 'str | Path', *, base_dtype: 'str') -> 'Loaded'
     .memory(self) -> 'dict'
     .prepare(self, loaded: 'Loaded', *, params: 'ParamsSpec', precision: 'str', optimizer: 'OptimizerSpec', admit: 'Callable[[Any, str], dict]', seed: 'int' = 0, start_step: 'int' = 0, quarantined: 'Sequence[str]' = (), activation_checkpointing: 'bool' = False, deterministic: 'bool' = False, tf32: 'bool' = False, run_options: 'Mapping | None' = None) -> 'Session'
@@ -764,6 +774,7 @@ module kilearn_run.device.profiling
 module kilearn_run.device.replicated
   ReplicaError: class kilearn_run.device.replicated.ReplicaError(RuntimeError)
   ReplicatedBackend: class kilearn_run.device.replicated.ReplicatedBackend(kilearn_run.device.torch_backend.TorchBackend)(devices: 'Sequence[str]', *, run_options=None)
+    .begin(self, session: 'Session', signals: 'Sequence[Signal]', *, max_grad_norm: 'float | None', gate=None)
     .close(self) -> 'None'
     .evaluate(self, session: 'Session', batches: 'Sequence[Batch]') -> 'list[float]'
     .facts(self) -> 'dict'
@@ -777,8 +788,11 @@ module kilearn_run.device.replicated
 
 module kilearn_run.device.torch_backend
   TorchBackend: class kilearn_run.device.torch_backend.TorchBackend(object)(device: 'str', *, run_options: 'Mapping | None' = None)
+    .accumulate(self, session: 'Session', partial: 'loop.Partial', micro_batches: 'Sequence[Batch]') -> 'None'
+    .begin(self, session: 'Session', signals: 'Sequence[Signal]', *, max_grad_norm: 'float | None', gate=None) -> 'loop.Partial'
     .evaluate(self, session: 'Session', batches: 'Sequence[Batch]') -> 'list[float]'
     .facts(self) -> 'dict'
+    .finish(self, session: 'Session', partial: 'loop.Partial', *, lr: 'float') -> 'StepMetrics'
     .load(self, artifact_dir: 'str | Path', *, base_dtype: 'str', cached: 'bool' = False) -> 'Loaded'
     .memory(self) -> 'dict'
     .prepare(self, loaded: 'Loaded', *, params: 'ParamsSpec', precision: 'str', optimizer: 'OptimizerSpec', admit: 'Callable[[Any, str], dict]', seed: 'int' = 0, start_step: 'int' = 0, quarantined: 'Sequence[str]' = (), activation_checkpointing: 'bool' = False, deterministic: 'bool' = False, tf32: 'bool' = False, run_options: 'Mapping | None' = None) -> 'Session'
@@ -994,7 +1008,7 @@ module kilearn_run.rl.groups
   task_seed: def kilearn_run.rl.groups.task_seed(seed: 'int', step: 'int', task_id: 'str') -> 'int'
 
 module kilearn_run.rl.rounds
-  Folder: class kilearn_run.rl.rounds.Folder(object)(root: 'str | Path', *, poll: 'float' = 5.0, timeout: 'float' = 7200.0)
+  Folder: class kilearn_run.rl.rounds.Folder(object)(root: 'str | Path', *, poll: 'float' = 1.0, timeout: 'float' = 7200.0)
     .init: property
     .refuse(self, d: 'Path') -> 'None'
     .round(self, r: 'int') -> 'Path'
@@ -1006,14 +1020,17 @@ module kilearn_run.rl.rounds
     .roll(self, r: 'int') -> 'tuple[dict[str, Any], StepTries]'
     .run(self, rounds: 'int') -> 'list[dict[str, Any]]'
     .serve(self, adapter_dir: 'Path', index: 'int') -> 'dict[str, Any]'
+  RoundParts: class kilearn_run.rl.rounds.RoundParts(object)(folder: 'Folder', r: 'int', *, overlap: 'bool' = True)
   SOUP_WEIGHTS: tuple = (0.5, 0.35, 0.15)
   checkpoint_rounds: def kilearn_run.rl.rounds.checkpoint_rounds(applied: 'Sequence[bool]', every: 'int') -> 'list[int]'
   cosine_lr: def kilearn_run.rl.rounds.cosine_lr(step: 'int', steps: 'int', lr: 'float', *, warmup: 'int' = 0, floor: 'float' = 0.0) -> 'float'
   peft_publisher: def kilearn_run.rl.rounds.peft_publisher(*, names=None, template: 'Mapping[str, Any] | None' = None, targets: 'str | None' = None, dtype: 'str' = 'bf16', metadata: 'Mapping[str, str] | None' = None, expected: 'set[str] | None' = None) -> 'Callable[[Path, Path], dict[str, Any]]'
+  read_part: def kilearn_run.rl.rounds.read_part(d: 'Path', index: 'int') -> 'list[Row]'
   read_rows: def kilearn_run.rl.rounds.read_rows(d: 'Path') -> 'list[Row]'
   soup_picks: def kilearn_run.rl.rounds.soup_picks(saved: 'Sequence') -> 'tuple'
   tensor_digest: def kilearn_run.rl.rounds.tensor_digest(adapter_dir: 'str | Path') -> 'str'
-  train_rounds: def kilearn_run.rl.rounds.train_rounds(folder: 'Folder', trainer, *, rounds: 'int', lr: 'float', schedule: 'Mapping[str, Any] | None' = None, null: 'bool' = False, soup_every: 'int | None' = None, soup_form: 'str' = 'exact', publish: 'Callable[[Path, Path], Mapping] | None' = None, refused: 'tuple[type[BaseException], ...]' = (), log: 'Callable[[str], None]' = <built-in function print>) -> 'list[dict]'
+  train_rounds: def kilearn_run.rl.rounds.train_rounds(folder: 'Folder', trainer, *, rounds: 'int', lr: 'float', schedule: 'Mapping[str, Any] | None' = None, null: 'bool' = False, soup_every: 'int | None' = None, soup_form: 'str' = 'exact', publish: 'Callable[[Path, Path], Mapping] | None' = None, refused: 'tuple[type[BaseException], ...]' = (), overlap: 'bool' = True, log: 'Callable[[str], None]' = <built-in function print>) -> 'list[dict]'
+  write_part: def kilearn_run.rl.rounds.write_part(d: 'Path', index: 'int', rows: 'Sequence[Row]') -> 'None'
   write_rows: def kilearn_run.rl.rounds.write_rows(d: 'Path', rows: 'Sequence[Row]') -> 'None'
 
 module kilearn_run.run
@@ -1212,6 +1229,7 @@ module kilearn_run.stages
 module kilearn_run.stages.rollout
   ADV: str = 'advantages'
   RLTrainer: class kilearn_run.stages.rollout.RLTrainer(object)(recipe, backend=None, *, records_dir=None, init_adapter: 'str | Path | None' = None, kl_beta: 'float' = 0.0, kl_form: 'str' = 'exact', kl_clip: 'float | None' = None, aggregation: 'str' = 'token', pg_form: 'str' = 'masked', pg_band: 'tuple[float, float] | None' = None, kl_against: 'str' = 'base', pg_cap: 'float | None' = None, gate: 'ks.MismatchGate | None' = None)
+    .begin(self, *, drop_zero: 'bool' = True) -> 'RoundUpdate | WholeRound'
     .gap(self, rr: 'RoundRows', *, rows: 'int' = 64) -> 'dict'
     .hold_reference_here(self) -> 'None'
     .load_peft(self, peft_dir: 'str | Path', *, names=None, targets: 'str | None' = None) -> 'dict'
@@ -1220,9 +1238,17 @@ module kilearn_run.stages.rollout
     .soup(self, sources: 'Sequence[str | Path]', weights: 'Sequence[float]', out_dir: 'str | Path', *, codec: 'Mapping | None' = None, form: 'str' = 'exact') -> 'dict'
     .step(self, rr: 'RoundRows', *, lr: 'float', drop_zero: 'bool' = True) -> 'dict'
   RoundRows: class kilearn_run.stages.rows.RoundRows(object)(rows: 'list[Row]', counts: 'dict' = <factory>) -> None
+  RoundUpdate: class kilearn_run.stages.rollout.RoundUpdate(object)(trainer: 'RLTrainer', *, drop_zero: 'bool' = True)
+    .add(self, rows: 'Sequence[Row]') -> 'dict'
+    .discard(self) -> 'None'
+    .finish(self, *, lr: 'float', counts: 'Mapping | None' = None) -> 'dict'
   Row: class kilearn_run.stages.rows.Row(object)(ids: 'list[int]', sampled: 'list[bool]', sampler_logprobs: 'list[float]', group: 'str', reward: 'float', episode: 'int', advantage: 'float' = 0.0, routing: 'Any' = None, calls: 'list[int]' = <factory>, truncated: 'bool' = False, finishes: 'list[str]' = <factory>) -> None
     .active: property
   SLP: str = 'sampler_logprobs'
+  WholeRound: class kilearn_run.stages.rollout.WholeRound(object)(trainer: 'RLTrainer', *, drop_zero: 'bool' = True)
+    .add(self, rows: 'Sequence[Row]') -> 'dict'
+    .discard(self) -> 'None'
+    .finish(self, *, lr: 'float', counts: 'Mapping | None' = None) -> 'dict'
   collate: def kilearn_run.stages.rollout.collate(rows: 'Sequence[Row]', *, seq_len: 'int | None' = None) -> 'Batch'
   load_init_adapter: def kilearn_run.stages.rollout.load_init_adapter(model, adapter_dir: 'str | Path', base_manifest: 'Mapping', params) -> 'dict'
   pack: def kilearn_run.stages.rollout.pack(rows: 'Sequence[Row]', *, positions: 'int', seq_len: 'int | None' = None, drop_zero: 'bool' = True) -> 'list[Batch]'

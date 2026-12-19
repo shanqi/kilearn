@@ -2,25 +2,36 @@
 
 The sampling side serves the policy (a LoRA adapter on an OpenAI-compatible server such as vLLM), collects each step's
 groups (`kilearn_run.rl.groups`) and writes their rows; the training side makes one update a round from those rows
-and saves the adapter the sampling side serves next. They share nothing but the folder, so the trainer can span
-several devices (torchrun) while the sampling side stays one process, and either can be stopped by a STOP file.
+and saves the adapter the sampling side serves next. They share nothing but the folder (one run's, started empty), so
+the trainer can run on its own devices while the sampling side stays one process, and either can be stopped by a STOP
+file.
+
+The two sides overlap within a round, and the update stays the one made on all of the round's rows: each group that
+trains is written as a part of the round as soon as it settles (in draw order, `GroupSampler.collect`'s `on_group`),
+and the training side runs the forward and backward passes of each part as it lands (`RoundParts`, `RLTrainer.begin`)
+while the sampler is still drawing, then makes the update once the round is rolled. A round so takes about the longer
+of its sampling and its training instead of their sum; the next round still samples the adapter its predecessor made,
+so the run is as on-policy as it was. `train_rounds(overlap=False)` waits for the whole round first: the same bytes,
+later.
 
     init/adapter, init/load.json, init/TRAINED   training: round 0's adapter (the start adapter, untrained)
     init/served.json, init/probe.json             sampling: what it served as round 0's policy; the server's probe
     NNN/served.json                               sampling: the policy round NNN sampled from (name, version, digest)
-    NNN/rows.jsonl, NNN/routing.npz               sampling: the training rows, checked against that policy
+    NNN/parts/PPP.jsonl, NNN/parts/PPP.npz        sampling: the training rows, checked against that policy: part PPP is
+                                                  the PPP-th group that trains, in draw order, written whole (its
+                                                  routing first, then its rows) as soon as the group settles
     NNN/groups.jsonl                              sampling: every group drawn (task, family, status, passes, rewards)
     NNN/episodes.jsonl                            sampling: every kept try's calls (the last `keep_episodes` rounds)
-    NNN/rollout.json, NNN/ROLLED                  sampling: the round's counts; its rows are complete
+    NNN/rollout.json, NNN/ROLLED                  sampling: the round's counts and parts; its rows are complete
     NNN/adapter, NNN/step.json, NNN/TRAINED       training: the update and the adapter after it
     NNN/REFUSED, STOP                             either: the round was refused, the run ends
     soup/adapter or soup/peft, soup/soup.json     training: the late/mid/early soup, when asked
     done.json                                     sampling: how the run ended
 
 Round r is step r + 1 of the sampler (its task seeds and draws). A round the sampler finds corrupt (a try whose calls
-are not exact) is refused before any row is written; one the trainer's gate refuses moves nothing. Either way the
-round is marked REFUSED and the run STOPs. A round with nothing to learn from saves the same adapter; the sampling side
-sees the same tensors and keeps serving them under the name they have.
+are not exact) is refused before it is rolled, and the training side drops what it had added of it; one the trainer's
+gate refuses moves nothing. Either way the round is marked REFUSED and the run STOPs. A round with nothing to learn
+from saves the same adapter; the sampling side sees the same tensors and keeps serving them under the name they have.
 
 The sampling side imports no torch.
 """
@@ -31,6 +42,7 @@ import dataclasses
 import hashlib
 import json
 import math
+import os
 import shutil
 import time
 from pathlib import Path
@@ -41,9 +53,8 @@ from kilearn_run.serve import Policy
 from kilearn_run.serve.vllm import Server, step_name
 from kilearn_run.stages.rows import RoundRows, Row
 
-__all__ = ["Folder", "Rollouts", "SOUP_WEIGHTS", "checkpoint_rounds", "cosine_lr", "peft_publisher", "read_rows",
-           "soup_picks",
-           "tensor_digest", "train_rounds", "write_rows"]
+__all__ = ["Folder", "RoundParts", "Rollouts", "SOUP_WEIGHTS", "checkpoint_rounds", "cosine_lr", "peft_publisher",
+           "read_part", "read_rows", "soup_picks", "tensor_digest", "train_rounds", "write_part", "write_rows"]
 
 SOUP_WEIGHTS = (0.50, 0.35, 0.15)  # late, mid, early
 
@@ -54,7 +65,7 @@ SOUP_WEIGHTS = (0.50, 0.35, 0.15)  # late, mid, early
 class Folder:
     """A rounds folder's paths and markers."""
 
-    def __init__(self, root: str | Path, *, poll: float = 5.0, timeout: float = 7200.0):
+    def __init__(self, root: str | Path, *, poll: float = 1.0, timeout: float = 7200.0):
         self.root, self.poll, self.timeout = Path(root), float(poll), float(timeout)
 
     @property
@@ -102,29 +113,114 @@ def _write_json(path: Path, payload: Any) -> None:
 ROW_FIELDS = [f.name for f in dataclasses.fields(Row) if f.name != "routing"]
 
 
-def write_rows(d: Path, rows: Sequence[Row]) -> None:
-    """rows.jsonl, and routing.npz (row i's table as "r{i}") when the rows carry routing."""
-    d.mkdir(parents=True, exist_ok=True)
-    with (d / "rows.jsonl").open("w", encoding="utf-8") as f:
-        for row in rows:
-            f.write(json.dumps({k: getattr(row, k) for k in ROW_FIELDS}) + "\n")
+def _write(jsonl: Path, npz: Path, rows: Sequence[Row]) -> None:
+    """Rows as jsonl, and their routing (row i's table as "r{i}") as npz when they carry it; the routing first, and
+    the rows renamed into place last, so rows that can be read are whole."""
+    jsonl.parent.mkdir(parents=True, exist_ok=True)
     tables = {f"r{i}": row.routing for i, row in enumerate(rows) if row.routing is not None}
     if tables:
         import numpy as np
 
-        np.savez(d / "routing.npz", **tables)
+        tmp = npz.with_name(npz.stem + ".tmp.npz")
+        np.savez(tmp, **tables)
+        os.replace(tmp, npz)
+    tmp = jsonl.with_name(jsonl.name + ".tmp")
+    with tmp.open("w", encoding="utf-8") as f:
+        for row in rows:
+            f.write(json.dumps({k: getattr(row, k) for k in ROW_FIELDS}) + "\n")
+    os.replace(tmp, jsonl)
 
 
-def read_rows(d: Path) -> list[Row]:
-    rows = [Row(**json.loads(line)) for line in (d / "rows.jsonl").read_text(encoding="utf-8").splitlines() if line]
-    if (d / "routing.npz").exists():
+def _read(jsonl: Path, npz: Path) -> list[Row]:
+    rows = [Row(**json.loads(line)) for line in jsonl.read_text(encoding="utf-8").splitlines() if line]
+    if npz.exists():
         import numpy as np
 
-        with np.load(d / "routing.npz") as tables:
+        with np.load(npz) as tables:
             for i, row in enumerate(rows):
                 if f"r{i}" in tables:
                     row.routing = tables[f"r{i}"]
     return rows
+
+
+def write_rows(d: Path, rows: Sequence[Row]) -> None:
+    """A round's rows in one piece: rows.jsonl, and routing.npz when they carry routing (the layout before parts)."""
+    _write(d / "rows.jsonl", d / "routing.npz", rows)
+
+
+def write_part(d: Path, index: int, rows: Sequence[Row]) -> None:
+    """Part `index` of round folder `d`: one group's rows (parts/PPP.jsonl, parts/PPP.npz), written whole."""
+    _write(d / "parts" / f"{index:03d}.jsonl", d / "parts" / f"{index:03d}.npz", rows)
+
+
+def read_part(d: Path, index: int) -> list[Row]:
+    return _read(d / "parts" / f"{index:03d}.jsonl", d / "parts" / f"{index:03d}.npz")
+
+
+def read_rows(d: Path) -> list[Row]:
+    """A rolled round's rows, in order: its parts (as many as rollout.json says), or its rows.jsonl."""
+    if not (d / "rows.jsonl").exists():
+        rollout = json.loads((d / "rollout.json").read_text(encoding="utf-8"))
+        return [row for p in range(int(rollout["parts"])) for row in read_part(d, p)]
+    return _read(d / "rows.jsonl", d / "routing.npz")
+
+
+class RoundParts:
+    """Round `r`'s rows as the training side reads them: iterating gives each part's rows in order, each as soon as it
+    is written (`overlap`) or, without it, once the round is rolled. After the last, `rollout` is the round's record
+    (rollout.json), or None when the round was refused or the run stopped first. A round written in one piece
+    (rows.jsonl, no parts in its record) comes as one part. `waited` is the seconds spent waiting for the sampler;
+    `rolled_at` the time.monotonic() at which the round was seen rolled. TimeoutError when nothing new came for the
+    folder's timeout."""
+
+    def __init__(self, folder: Folder, r: int, *, overlap: bool = True):
+        self.folder, self.r, self.overlap = folder, int(r), bool(overlap)
+        self.rollout: dict | None = None
+        self.waited = 0.0
+        self.rolled_at: float | None = None
+        self.parts = 0
+
+    def __iter__(self):
+        d = self.folder.round(self.r)
+        if not self.overlap:
+            t0 = time.monotonic()
+            got = self.folder.wait(d / "ROLLED", d / "REFUSED")
+            self.waited += time.monotonic() - t0
+            if got is None or got.name == "REFUSED":
+                return
+            self.rolled_at = time.monotonic()
+        since = time.monotonic()
+        while True:
+            if (d / "parts" / f"{self.parts:03d}.jsonl").exists():
+                rows = read_part(d, self.parts)
+                self.parts += 1
+                yield rows
+                since = time.monotonic()
+                continue
+            if (d / "ROLLED").exists():
+                if self.rolled_at is None:
+                    self.rolled_at = time.monotonic()
+                record = json.loads((d / "rollout.json").read_text(encoding="utf-8"))
+                if record.get("parts") is None and (d / "rows.jsonl").exists():  # a round in one piece
+                    self.parts += 1
+                    yield read_rows(d)
+                    self.rollout = record
+                    return
+                expected = int(record.get("parts") or 0)
+                if self.parts < expected:  # written before ROLLED: there now
+                    continue
+                if self.parts > expected:
+                    raise RuntimeError(f"round {self.r}: {self.parts} parts read, and its record says {expected}")
+                self.rollout = record
+                return
+            if (d / "REFUSED").exists() or self.folder.stopped:
+                return
+            if time.monotonic() - since > self.folder.timeout:
+                raise TimeoutError(f"round {self.r}: nothing new after part {self.parts} for "
+                                   f"{self.folder.timeout:.0f} s")
+            t0 = time.monotonic()
+            time.sleep(self.folder.poll)
+            self.waited += time.monotonic() - t0
 
 
 def tensor_digest(adapter_dir: str | Path) -> str:
@@ -220,11 +316,18 @@ class Rollouts:
         return self.served
 
     def roll(self, r: int) -> tuple[dict[str, Any], StepTries]:
-        """Collect round `r` (step r + 1) against the served policy and write it (module docstring)."""
+        """Collect round `r` (step r + 1) against the served policy and write it (module docstring): each group that
+        trains as a part as soon as it settles, then the round's records and ROLLED."""
         d = self.folder.round(r)
         d.mkdir(parents=True, exist_ok=True)
         _write_json(d / "served.json", self.served)
-        tries = self.sampler.collect(r + 1, self.policy(), stop=None)
+        parts: list[str] = []
+
+        def landed(group) -> None:  # the training side starts on it at once
+            write_part(d, len(parts), group.rows)
+            parts.append(group.task)
+
+        tries = self.sampler.collect(r + 1, self.policy(), stop=None, on_group=landed)
         with (d / "groups.jsonl").open("w", encoding="utf-8") as f:
             for g in tries.groups:
                 f.write(json.dumps({"task": g.task, "family": g.family, "status": g.status, "passed": g.passed,
@@ -236,7 +339,10 @@ class Rollouts:
         record = {"round": r, "step": r + 1, "policy": self.served["name"], "version": self.served["version"],
                   "groups": len(tries.groups), "contributing": len(tries.contributing()), "rows": len(rows),
                   "active_tokens": sum(row.active for row in rows), "seconds": tries.seconds,
-                  **tries.counts, "row_counts": tries.rows_counts, "corrupt": tries.corrupt}
+                  **tries.counts, "row_counts": tries.rows_counts, "corrupt": tries.corrupt, "parts": len(parts)}
+        if not tries.corrupt and parts != [g.task for g in tries.contributing()]:
+            raise RuntimeError(f"round {r}: the parts written ({len(parts)}) are not the groups that train "
+                               f"({len(tries.contributing())}) in draw order")
         if tries.corrupt:
             _write_json(d / "rollout.json", record)
             self.folder.refuse(d)
@@ -249,7 +355,6 @@ class Rollouts:
             old = self.folder.round(r - self.keep_episodes) / "episodes.jsonl"
             if r >= self.keep_episodes and old.exists():
                 old.unlink()
-        write_rows(d, rows)
         _write_json(d / "rollout.json", record)
         (d / "ROLLED").touch()
         return record, tries
@@ -330,11 +435,16 @@ def soup_picks(saved: Sequence) -> tuple:
 def train_rounds(folder: Folder, trainer, *, rounds: int, lr: float, schedule: Mapping[str, Any] | None = None,
                  null: bool = False, soup_every: int | None = None, soup_form: str = "exact",
                  publish: Callable[[Path, Path], Mapping] | None = None,
-                 refused: tuple[type[BaseException], ...] = (),
+                 refused: tuple[type[BaseException], ...] = (), overlap: bool = True,
                  log: Callable[[str], None] = print) -> list[dict]:
     """The training side (module docstring). `trainer` is a kilearn_run.stages.rollout.RLTrainer (or one with its
-    step, gap, save and soup). `schedule` ({"warmup", "floor", "rounds"}): round n trains at cosine_lr(made, rounds,
-    lr, ...), `made` the updates before it, over the schedule's "rounds" when given, else the run's; None: one rate.
+    begin, gap, save and soup). Each round's update is made a part at a time (`RLTrainer.begin`, RoundUpdate): with
+    `overlap`, each part's forward and backward passes as soon as it is written, while the round is still sampled;
+    without, once the round is rolled. The two give the same bytes. Each round's step.json adds "parts", "waited"
+    (seconds spent waiting for the sampler) and "after_rolled" (seconds from seeing the round rolled to its adapter
+    saved: what the overlap leaves of training). `schedule` ({"warmup", "floor", "rounds"}): round n trains at
+    cosine_lr(made, rounds, lr, ...), `made` the updates before it, over the schedule's "rounds" when given, else the
+    run's; None: one rate.
     `null` zeroes every advantage (the adapter must not move). `refused` are the exceptions with which the trainer
     refuses a round (kilearn.loop.MismatchRefused): the round is marked REFUSED, the run stops, and it is raised.
     `soup_every`: once the last round is trained, the late, mid and early checkpoints (checkpoint_rounds,
@@ -357,25 +467,32 @@ def train_rounds(folder: Folder, trainer, *, rounds: int, lr: float, schedule: M
     out: list[dict] = []
     for r in range(rounds):
         d = folder.round(r)
-        got = folder.wait(d / "ROLLED")
-        if got is None:
-            return out
-        rows = read_rows(d)
-        rollout = json.loads((d / "rollout.json").read_text(encoding="utf-8"))
-        rr = RoundRows(rows=rows, counts=dict(rollout.get("row_counts") or {}))
-        if null:
-            for row in rr.rows:
-                row.advantage = 0.0
-            rr.counts["null"] = True
         made = sum(applied)
         rate = lr if schedule is None else cosine_lr(made, int(schedule.get("rounds") or rounds), lr,
                                                      warmup=int(schedule.get("warmup", 0)),
                                                      floor=float(schedule.get("floor", 0.0)))
-        rec: dict = {"round": r, "policy": rollout.get("policy"), "rows": len(rows)}
+        update = trainer.begin(drop_zero=not null)
+        parts = RoundParts(folder, r, overlap=overlap)
+        gapped: list[Row] = []  # the rows the trainer's gap reads, kept where it is read
+        for rows in parts:
+            if null:
+                for row in rows:
+                    row.advantage = 0.0
+            if r == 0 or null:
+                gapped.extend(rows)
+            update.add(rows)
+        if parts.rollout is None:  # refused by the sampler, or stopped: nothing moves
+            update.discard()
+            return out
+        rollout = parts.rollout
+        counts = dict(rollout.get("row_counts") or {})
+        if null:
+            counts["null"] = True
+        rec: dict = {"round": r, "policy": rollout.get("policy"), "rows": update.rows}
         if r == 0 or null:
-            rec["gap"] = trainer.gap(rr)
+            rec["gap"] = trainer.gap(RoundRows(rows=gapped, counts=counts))
         try:
-            rec.update(trainer.step(rr, lr=rate, drop_zero=not null))
+            rec.update(update.finish(lr=rate, counts=counts))
         except refused as why:
             rec.update(lr=rate, refused=list(getattr(why, "failures", [str(why)])),
                        mismatch=getattr(why, "mismatch", None))
@@ -385,9 +502,10 @@ def train_rounds(folder: Folder, trainer, *, rounds: int, lr: float, schedule: M
         applied.append("skipped" not in rec)
         rec["updates"] = sum(applied)
         trainer.save(d / "adapter")  # the same adapter when the round moved nothing
+        rec.update(waited=round(parts.waited, 3), after_rolled=round(time.monotonic() - parts.rolled_at, 3))
         _write_json(d / "step.json", rec)
         (d / "TRAINED").touch()
-        log(f"round {r:03d}: {len(rows)} rows, lr {rate:.3g}, loss {rec.get('loss')}, updates {rec['updates']}")
+        log(f"round {r:03d}: {update.rows} rows, lr {rate:.3g}, loss {rec.get('loss')}, updates {rec['updates']}")
         out.append(rec)
     if soup_every is not None:
         picked_from = checkpoint_rounds(applied, soup_every)
