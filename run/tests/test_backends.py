@@ -304,6 +304,32 @@ def test_releasing_a_cuda_device_that_was_never_used_is_not_an_error():
     backend.release()
 
 
+def test_a_backend_on_a_cuda_card_makes_it_current_before_its_weights_go_there(monkeypatch):
+    """A replica on card 1 left card 0 its process's current device; at its first update Adam's capture check asked
+    card 0's stream, started a CUDA context there, and ran out of memory on the card replica 0 had filled."""
+    from types import SimpleNamespace
+
+    from kilearn_run.device import torch_backend as tb
+
+    made, at_load = [], []
+    monkeypatch.setattr(torch.cuda, "set_device", lambda device: made.append(torch.device(device)))
+
+    def load(*args, **kwargs):
+        at_load.append(list(made))
+        raise RuntimeError("no weights are read in this test")
+
+    monkeypatch.setattr(tb, "ck", SimpleNamespace(load=load))
+    backend = backend_for("torch:cpu")
+    backend.device = torch.device("cuda:1")
+    with pytest.raises(RuntimeError, match="no weights are read"):
+        backend.load("unused", base_dtype="bf16", cached=True)
+    assert at_load == [[torch.device("cuda:1")]]  # current before the load starts
+    made.clear()
+    for device in ("cpu", "mps", "cuda"):  # nothing to choose: the process is left as it is
+        tb._make_current(torch.device(device))
+    assert made == []
+
+
 def test_a_recipes_ranks_become_the_patterns_kilearn_selects_modules_by(monkeypatch):
     from types import SimpleNamespace
 

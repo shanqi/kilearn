@@ -151,6 +151,7 @@ class TorchBackend:
     def load(self, artifact_dir: str | Path, *, base_dtype: str, cached: bool = False) -> Loaded:
         if base_dtype not in DTYPES:
             raise ValueError(f"base_dtype must be fp32 or bf16, got {base_dtype!r}")
+        _make_current(self.device)  # before anything reaches the card
         seconds: dict = {}
         t0 = time.perf_counter()
         if not cached:  # `cached`: the caller has just read the weights file through, so replicas share one read
@@ -429,6 +430,16 @@ def drop_from_cache(path: str | Path) -> bool:
 def cool(artifact_dir: str | Path) -> bool:
     """Drop an artifact's weights file from the page cache once its model is loaded: `warm`'s counterpart."""
     return drop_from_cache(Path(artifact_dir) / ck.WEIGHTS_FILE)
+
+
+def _make_current(device: torch.device) -> None:
+    """A backend on one CUDA card makes that card its process's current device. Whatever asks the current device
+    rather than a tensor's then asks this card: Adam's check for a graph capture, at every update, asks the current
+    stream. With card 0 left current that question starts a CUDA context on card 0, memory taken on a card another
+    process may have filled; a replica on card 1, beside replica 0 on a full card 0, ran out of memory that way at its
+    first update. On the CPU or MPS, or on "cuda" with no index, the process is left as it is."""
+    if device.type == "cuda" and device.index is not None:
+        torch.cuda.set_device(device)
 
 
 def shares_host_memory(device: torch.device) -> bool:
