@@ -1,9 +1,11 @@
-"""Environment probes: a held-out suite of an environment's tasks scored on an adapter a server serves.
+"""Environment probes: a held-out suite of an environment's tasks scored on an adapter a server serves, or on a model
+it already serves.
 
-`score` loads the adapter (a PEFT folder) on the server under its own name, runs every task `samples` times on a pool
-of workers (each try as the group sampler runs one, `rl.groups.attempt`: classified, graded, a policy failure never
-passing), runs a try that failed for infrastructure again up to `retries` times under the same seed, unloads it, and
-writes the suite's result under `out_dir/<label>`:
+`score` loads the adapter (a PEFT folder) on the server under its own name (or, given `model`, uses that model as the
+server serves it: nothing is loaded, unloaded or reset), runs every task `samples` times on a pool of workers (each try
+as the group sampler runs one, `rl.groups.attempt`: classified, graded, a policy failure never passing), runs a try
+that failed for infrastructure again up to `retries` times under the same seed, unloads the adapter, and writes the
+suite's result under `out_dir/<label>`:
 
   summary.json   the pass rate and its interval (a bootstrap over tasks of their pass rates, evals.stats), the mean
                  reward, tries still failed for infrastructure, retries, policy failures, by family, named subsets of
@@ -88,40 +90,51 @@ def _cached(out: Path, expected: int, keep_episodes: bool) -> dict | None:
     return None
 
 
-def score(env: Environment, tasks: Sequence[Any], server, adapter_dir: str | Path, *, label: str,
-          out_dir: str | Path, samples: int = 3, seed: int = 0, sampling: Mapping[str, Any] | None = None,
+def score(env: Environment, tasks: Sequence[Any], server, adapter_dir: str | Path | None = None, *, label: str,
+          out_dir: str | Path, model: str | None = None, samples: int = 3, seed: int = 0,
+          sampling: Mapping[str, Any] | None = None,
           workers: int = 24, retries: int = 2, subsets: Mapping[str, set[str]] | None = None,
           require: Sequence[str] = (), keep_episodes: bool = True, resamples: int = 10_000,
           interval_seed: int = INTERVAL_SEED, work_dir: str | Path = ".", api_key: str | None = None,
           timeout: float = 600.0, log: Callable[[str], None] = print) -> dict[str, Any]:
-    """Score `tasks` of `env` on the adapter in `adapter_dir` (module docstring). `server` is a
-    kilearn_run.serve.vllm.Server; `require` names other models the environment calls, which must be served too.
+    """Score `tasks` of `env` on the adapter in `adapter_dir`, or on the served `model` (one of the two; module
+    docstring). `server` is a kilearn_run.serve.vllm.Server (for a served model, any server with `base_url` and
+    `models()`); `require` names other models the environment calls, which must be served too.
     Every try of task t in slot s runs under `seed` (the environment derives the try's sampling seed from it and s).
     Returns the summary."""
     if samples < 1 or retries < 0:
         raise ValueError(f"samples is at least 1 and retries at least 0: {samples}, {retries}")
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", label):
         raise ValueError(f"a label is letters, digits, '_', '.', '-': {label!r}")
-    out, adapter_dir = Path(out_dir) / label, Path(adapter_dir)
+    if (adapter_dir is None) == (model is None):
+        raise ValueError("score an adapter (adapter_dir) or a served model (model), one of the two")
+    out = Path(out_dir) / label
     cached = _cached(out, len(tasks) * samples, keep_episodes)
     if cached is not None:
         log(f"[{label}] reused {cached['passed']}/{cached['total']}")
         return cached
-    weights = adapter_dir / "adapter_model.safetensors"
-    sha = _sha256(weights)
-    from kilearn import peft
+    if model is not None:
+        sha = digest = None
+        alias, version = model, model
+    else:
+        adapter_dir = Path(adapter_dir)
+        weights = adapter_dir / "adapter_model.safetensors"
+        sha = _sha256(weights)
+        from kilearn import peft
 
-    digest = peft.digest(weights)
-    alias = f"probe-{label.replace('_', '-')}-{sha[:8]}"
-    server.unload(alias, missing_ok=True)
-    server.load(alias, adapter_dir)
+        digest = peft.digest(weights)
+        alias = f"probe-{label.replace('_', '-')}-{sha[:8]}"
+        version = f"{alias}@{digest[:12]}"
+        server.unload(alias, missing_ok=True)
+        server.load(alias, adapter_dir)
     try:
         served = server.models()
         missing = [m for m in (alias, *require) if m not in served]
         if missing:
             raise RuntimeError(f"not served: {missing} (served: {served})")
-        server.reset_prefix_cache()
-        policy = Policy(base_url=server.base_url, model=alias, version=f"{alias}@{digest[:12]}",
+        if model is None:
+            server.reset_prefix_cache()
+        policy = Policy(base_url=server.base_url, model=alias, version=version,
                         sampling=dict(sampling or {}), api_key=api_key, timeout=timeout)
         t0 = time.monotonic()
 
@@ -143,7 +156,8 @@ def score(env: Environment, tasks: Sequence[Any], server, adapter_dir: str | Pat
                     log(f"[{label}] {i}/{len(futures)} passed {sum(bool(t.grade and t.grade.passed) for t in tries)}")
         wall = time.monotonic() - t0
     finally:
-        server.unload(alias, missing_ok=True)
+        if model is None:
+            server.unload(alias, missing_ok=True)
     tries.sort(key=lambda t: (t.task, t.slot))
     # By the task's id, as each try names its task (rl.groups.attempt); task_key is a fingerprint of the content.
     family = {t.id: env.task_family(t) for t in tasks}
@@ -156,7 +170,8 @@ def score(env: Environment, tasks: Sequence[Any], server, adapter_dir: str | Pat
                           "infra_errors": sum(t.kind == "infra" for t in rows),
                           "policy_failures": sum(t.kind == "policy_failure" for t in rows)}
     summary = {
-        "environment": env.NAME, "label": label, "adapter": str(adapter_dir), "sha256": sha, "tensor_sha256": digest,
+        "environment": env.NAME, "label": label, "adapter": None if adapter_dir is None else str(adapter_dir),
+        "sha256": sha, "tensor_sha256": digest,
         "served_as": alias, "seed": seed, "samples": samples, "sampling": dict(sampling or {}),
         **_metrics(tries, resamples=resamples, seed=interval_seed),
         "mean_reward": sum(t.grade.reward for t in graded) / len(tries) if tries else 0.0,
