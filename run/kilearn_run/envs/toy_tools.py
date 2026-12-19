@@ -9,6 +9,7 @@ or a scripted fake), not to teach anything.
 from __future__ import annotations
 
 import ast
+import dataclasses
 import hashlib
 import json
 import random
@@ -21,7 +22,7 @@ from kilearn_run.envs import Episode, Grade, sampling_seed
 from kilearn_run.serve import Policy, ServeError, chat
 
 __all__ = ["FAMILIES", "MAX_TURNS", "NAME", "SPLITS", "TOOLS", "Task", "cluster", "controls", "evaluate", "evolve", "grade",
-           "make", "mutations", "run", "task_family", "task_key", "tasks"]
+           "make", "mutations", "run", "task_family", "task_from_json", "task_key", "task_to_json", "tasks"]
 
 NAME = "toy-tools"
 FAMILIES = ("add", "mul", "nested")
@@ -91,6 +92,15 @@ def task_family(task: Task) -> str:
 
 def cluster(task: Task) -> str:
     return task.family
+
+
+def task_to_json(task: Task) -> dict[str, Any]:
+    """A task as JSON (the environment protocol's optional pair, with task_from_json)."""
+    return dataclasses.asdict(task)
+
+
+def task_from_json(data: dict[str, Any]) -> Task:
+    return Task(**data)
 
 
 def evolve(task: Task, grades: Sequence[Grade], *, seed: int) -> Task | None:

@@ -28,6 +28,10 @@ and, where it has them:
                                     programs); raises when episodes would be wasted. Runners call it by name: a check
                                     does not depend on which function a runner was handed
     evolve(task, grades, *, seed)   a harder task made from one the policy passed every time, or None
+    task_to_json(task) -> dict      a task as JSON, and back: `task_from_json(task_to_json(t))` is a task equal to
+    task_from_json(data) -> task    `t`, with the same id and content. A rounds folder keeps every task a curriculum
+                                    adds mid-run this way (`rl.rounds`, NNN/tasks.jsonl, read with `read_tasks`);
+                                    without them it keeps their ids only
     controls, task_errors, episode_errors, mutations, script_options
                                     what `kilearn_run.evals.verifier` plays and checks to verify a task's grader
 
@@ -49,8 +53,8 @@ __all__ = ["Environment", "Episode", "Grade", "OPTIONAL", "REQUIRED", "SEED_STRI
            "register", "registered", "sampling_seed"]
 
 REQUIRED = ("NAME", "tasks", "task_key", "task_family", "run", "grade")
-OPTIONAL = ("cluster", "preflight", "evolve", "controls", "task_errors", "episode_errors", "mutations",
-            "script_options")
+OPTIONAL = ("cluster", "preflight", "evolve", "task_to_json", "task_from_json", "controls", "task_errors",
+            "episode_errors", "mutations", "script_options")
 SEED_STRIDE = 9973  # a prime: the tries of a task, k apart, never share a sampling seed with a nearby task's
 
 

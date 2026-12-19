@@ -4,11 +4,13 @@ model served by a vLLM stand-in, the toy words environment, kilearn's trainer) t
 from __future__ import annotations
 
 import json
+import random
 import subprocess
 import sys
 import threading
 import time
 import types
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import numpy as np
@@ -574,6 +576,81 @@ def test_each_side_records_its_settings_and_refuses_a_folder_holding_its_own_ear
     fresh = rd.Folder(tmp_path / "fresh", poll=0.01, timeout=5)
     rolled(fresh, 0, [row(0)])  # the sampling side's records only: the training side's start
     assert len(rd.train_rounds(fresh, FakeTrainer(), rounds=1, lr=0.1, resume=True, log=lambda _: None)) == 1
+
+
+@dataclass(frozen=True)
+class Made:
+    id: str
+    family: str = "f"
+    behavior: str = "b"
+    difficulty: str = "easy"
+
+
+class Harder:
+    """An evolver: a task that graduates is followed by a harder one, its id and "+h"."""
+
+    def seen(self, task):
+        pass
+
+    def harder(self, curriculum, parent):
+        return Made(f"{parent.id}+h", difficulty="hard"), "strictly_harder"
+
+    def replace(self, curriculum, retired):
+        return None
+
+    def diagnose(self, curriculum, state, *, step):
+        return {"validation_ok": True}
+
+    def summary(self):
+        return {}
+
+
+def evolving_env(hooks):
+    """Every try of a task whose id starts with t0 passes (it graduates at once, and its harder task too); t1's are
+    mixed. `hooks`: the environment writes and reads its tasks as JSON."""
+    def run(task, policy, *, attempt, seed, work_dir):
+        calls = [Call(prompt_ids=[1], completion_ids=[2], logprobs=[-0.1], model=policy.model, version=policy.version)]
+        return Episode(task=task.id, attempt=attempt, seed=seed, calls=calls,
+                       record={"p": task.id.startswith("t0") or attempt % 2 == 0})
+
+    env = scripted_env(None)
+    env.run = run
+    if hooks:
+        env.task_to_json, env.task_from_json = asdict, (lambda data: Made(**data))
+    return env
+
+
+@pytest.mark.parametrize("hooks", [True, False])
+def test_the_tasks_a_curriculum_adds_and_its_state_are_kept_each_round(tmp_path, hooks):
+    env = evolving_env(hooks)
+    cur = Curriculum([Made("t0"), Made("t1")], graduate_after=1, evolver=Harder(), seed=11)
+    folder, said = rd.Folder(tmp_path / "r", poll=0.01, timeout=20), []
+    ro = rd.Rollouts(folder, GroupSampler(env, cur, group_size=2, groups=2), FakeServer(), name="pol",
+                     served_dir=tmp_path / "s", log=said.append)
+    thread = threading.Thread(target=lambda: ro.run(2), daemon=True)
+    thread.start()
+    rd.train_rounds(folder, FakeTrainer(), rounds=2, lr=0.1, log=lambda _: None)
+    thread.join(timeout=20)
+    groups = [json.loads(line) for r in range(2)
+              for line in (folder.round(r) / "groups.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [g["evolved"] for g in groups if g["evolved"]] == ["t0+h", "t0+h+h"]  # one each round
+    if hooks:
+        assert rd.read_tasks(folder.round(0), env) == [Made("t0+h", difficulty="hard")]
+        assert rd.read_tasks(folder.round(1), env) == [Made("t0+h+h", difficulty="hard")]
+        assert json.loads((folder.round(0) / "tasks.jsonl").read_text(encoding="utf-8")) == {
+            "id": "t0+h", "parent": "t0", "step": 1, "task": asdict(Made("t0+h", difficulty="hard"))}
+    else:
+        assert not any((folder.round(r) / "tasks.jsonl").exists() for r in range(2))
+        assert len([line for line in said if "has no task_to_json" in line]) == 1  # said once, for two rounds
+        assert rd.read_tasks(folder.round(2), env) == []
+    first = json.loads((folder.round(0) / "curriculum.json").read_text(encoding="utf-8"))
+    state = json.loads((folder.round(1) / "curriculum.json").read_text(encoding="utf-8"))
+    assert first["order"] == ["t0", "t1", "t0+h"] and state["order"] == ["t0", "t1", "t0+h", "t0+h+h"]
+    assert state["states"]["t0+h"]["graduated"] and state["states"]["t0+h+h"]["evolved"]
+    assert state["cursor"] == cur._cursor and state == json.loads(json.dumps(cur.state()))
+    rng = random.Random()
+    rng.setstate((state["rng"][0], tuple(state["rng"][1]), state["rng"][2]))
+    assert rng.getstate() == cur._rng.getstate() and rng.random() == random.Random(11).random()
 
 
 def test_the_sampling_side_imports_no_torch():

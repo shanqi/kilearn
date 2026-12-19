@@ -184,6 +184,7 @@ class Group:
     rows: list[Row] = field(default_factory=list)
     evolved: str | None = None
     problems: list[str] = field(default_factory=list)
+    evolved_task: Any = None  # the task the curriculum added because of this group (its id is `evolved`)
 
     @property
     def passed(self) -> int:
@@ -349,7 +350,7 @@ class GroupSampler:
         out.bump(f"groups_{group.status}")
         evolved = self.curriculum.record(task, sig, grades, step=step, failures=failure_sample(grades))
         if evolved is not None:
-            group.evolved = evolved.id
+            group.evolved, group.evolved_task = evolved.id, evolved
             out.bump("evolved")
         return group
 

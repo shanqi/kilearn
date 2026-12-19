@@ -22,6 +22,11 @@ later.
                                                   the PPP-th group that trains, in draw order, written whole (its
                                                   routing first, then its rows) as soon as the group settles
     NNN/groups.jsonl                              sampling: every group drawn (task, family, status, passes, rewards)
+    NNN/tasks.jsonl                               sampling: each task the curriculum added this round (id, the group
+                                                  it came from, the step, the task as the environment's task_to_json
+                                                  writes it; `read_tasks`); only for an environment with that hook
+    NNN/curriculum.json                           sampling: the curriculum's state after the round (`state()`: each
+                                                  task's, the round-robin cursor, its generator's), where it has one
     NNN/episodes.jsonl                            sampling: every kept try's calls (the last `keep_episodes` rounds)
     NNN/rollout.json, NNN/ROLLED                  sampling: the round's counts and parts; its rows are complete
     NNN/adapter, NNN/step.json, NNN/TRAINED       training: the round's update(s) and the adapter after them
@@ -62,7 +67,8 @@ from kilearn_run.serve.vllm import Server, step_name
 from kilearn_run.stages.rows import RoundRows, Row
 
 __all__ = ["Folder", "RoundParts", "Rollouts", "SOUP_WEIGHTS", "checkpoint_rounds", "cosine_lr", "peft_publisher",
-           "read_part", "read_rows", "soup_picks", "tensor_digest", "train_rounds", "write_part", "write_rows"]
+           "read_part", "read_rows", "read_tasks", "soup_picks", "tensor_digest", "train_rounds", "write_part",
+           "write_rows"]
 
 SOUP_WEIGHTS = (0.50, 0.35, 0.15)  # late, mid, early
 
@@ -244,6 +250,18 @@ def read_rows(d: Path) -> list[Row]:
     return _read(d / "rows.jsonl", d / "routing.npz")
 
 
+def read_tasks(d: Path, env) -> list[Any]:
+    """The tasks the curriculum added in round folder `d` (its tasks.jsonl), in order, read back with the
+    environment's task_from_json; [] when it added none."""
+    path = Path(d) / "tasks.jsonl"
+    if not path.exists():
+        return []
+    if not callable(getattr(env, "task_from_json", None)):
+        raise ValueError(f"environment {getattr(env, 'NAME', env)!r} has no task_from_json to read {path} with")
+    lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
+    return [env.task_from_json(line["task"]) for line in lines]
+
+
 class RoundParts:
     """Round `r`'s rows as the training side reads them: iterating gives each part's rows in order, each as soon as it
     is written (`overlap`) or, without it, once the round is rolled. After the last, `rollout` is the round's record
@@ -373,6 +391,7 @@ class Rollouts:
         self.keep_episodes, self.api_key, self.timeout, self.log = keep_episodes, api_key, timeout, log
         self.served: dict[str, Any] | None = None
         self._ring: list[Path] = []
+        self._ids_only = False  # said once: the environment keeps the tasks its curriculum adds by id only
 
     def settings(self) -> dict[str, Any]:
         """What this side was built with, as plain data (init/run.json): the sampler's and curriculum's settings, the
@@ -430,6 +449,7 @@ class Rollouts:
                 if any(t.error for t in g.tries):  # what a grader raised, where one did
                     line["grade_errors"] = [t.error for t in g.tries]
                 f.write(json.dumps(line) + "\n")
+        self._record_curriculum(d, tries, step=r + 1)
         rows = tries.rows
         record = {"round": r, "step": r + 1, "policy": self.served["name"], "version": self.served["version"],
                   "groups": len(tries.groups), "contributing": len(tries.contributing()), "rows": len(rows),
@@ -453,6 +473,25 @@ class Rollouts:
         _write_json(d / "rollout.json", record)
         (d / "ROLLED").touch()
         return record, tries
+
+    def _record_curriculum(self, d: Path, tries: StepTries, *, step: int) -> None:
+        """The tasks the curriculum added this round, in full where the environment can write them (tasks.jsonl),
+        and its state after the round (curriculum.json), where it has one."""
+        env, curriculum = getattr(self.sampler, "env", None), getattr(self.sampler, "curriculum", None)
+        made = [g for g in tries.groups if g.evolved_task is not None]
+        to_json = getattr(env, "task_to_json", None)
+        if made and callable(to_json):
+            with (d / "tasks.jsonl").open("w", encoding="utf-8") as f:
+                for g in made:
+                    f.write(json.dumps({"id": g.evolved, "parent": g.task, "step": step,
+                                        "task": to_json(g.evolved_task)}) + "\n")
+        elif made and not self._ids_only:
+            self._ids_only = True
+            self.log(f"environment {getattr(env, 'NAME', env)!r} has no task_to_json: the tasks its curriculum adds "
+                     "are recorded by id only (groups.jsonl's \"evolved\")")
+        state = getattr(curriculum, "state", None)
+        if callable(state):
+            _write_json(d / "curriculum.json", state())
 
     def run(self, rounds: int, *, resume: bool = False) -> list[dict[str, Any]]:
         """Serve round 0's adapter once the trainer has saved it, then each round: roll, wait for the update, serve

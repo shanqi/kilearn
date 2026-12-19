@@ -217,6 +217,30 @@ def test_bad_settings_are_refused():
             Curriculum(tasks(1), **kw)
 
 
+def test_the_state_is_json_with_each_tasks_state_the_cursor_and_the_generator():
+    import json
+    import random
+
+    ts = tasks(5)
+    cur = Curriculum(ts, evolver=Evolver())
+    cur.draw(3, step=1)
+    outcome(cur, ts[0], "all_pass", 1)
+    outcome(cur, ts[0], "all_pass", 2)  # graduates, and a harder task joins
+    state = json.loads(json.dumps(cur.state()))
+    assert state["cursor"] == 3 and state["order"] == ["t0", "t1", "t2", "t3", "t4", "t0+h"]
+    assert state["states"]["t0"]["graduated"] and state["states"]["t0"]["all_pass_streak"] == 2
+    assert state["states"]["t0+h"]["evolved"] and state["counts"] == {"graduated": 1}
+    assert state["mastered"] == [["f", "b", "easy"]]
+    picked = Curriculum(tasks(12, families=("a", "b", "c")), adaptive=True, seed=3)
+    for step in (1, 2):
+        picked.draw(4, step=step)
+    state = json.loads(json.dumps(picked.state()))
+    rng = random.Random()
+    rng.setstate((state["rng"][0], tuple(state["rng"][1]), state["rng"][2]))
+    assert [rng.random() for _ in range(3)] == [picked._rng.random() for _ in range(3)]  # it goes on from there
+    assert state["draws"] == 8 and sum(state["family_draws"].values()) == 8 and state["step"] == 2
+
+
 def test_curriculum_imports_no_torch():
     code = "import sys, kilearn_run.rl.curriculum; print('torch' in sys.modules)"
     assert subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,

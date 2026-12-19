@@ -27,6 +27,7 @@ weighted pick, in draw order.
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import random
 from collections import Counter
@@ -101,6 +102,17 @@ class Evolver(Protocol):
         """The record of a task whose groups keep failing; "validation_ok" False retires it as broken."""
 
     def summary(self) -> dict[str, Any]: ...
+
+
+def _json(value: Any) -> Any:
+    """`value` as JSON can hold it: mappings with string keys, sequences as lists, anything else not plain as its text."""
+    if isinstance(value, (str, int, float, bool, type(None))):
+        return value
+    if isinstance(value, dict):
+        return {str(k): _json(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [_json(v) for v in value]
+    return str(value)
 
 
 def _attr(name: str) -> Callable[[Any], Any]:
@@ -179,6 +191,24 @@ class Curriculum:
                                                              f"{type(self.evolver).__qualname__}",
                 "prior": self._prior is not None, "tasks": self.initial_tasks,
                 "task_ids_sha256": hashlib.sha256(ids.encode("utf-8")).hexdigest()}
+
+    def state(self) -> dict[str, Any]:
+        """Everything its next draws depend on, as JSON (a rounds folder's NNN/curriculum.json): each task's state (its
+        task by id), the order, the round-robin cursor, the generator's state (random.getstate(), its tuples as
+        lists: `random.Random().setstate((v, tuple(s), g))` takes it back), the adaptive draws' running counts, and
+        what it has counted."""
+        version, internal, gauss = self._rng.getstate()
+        states = {i: {f.name: _json(getattr(st, f.name)) for f in dataclasses.fields(st) if f.name != "task"}
+                  for i, st in self.states.items()}
+        return {"order": list(self.order), "states": states, "cursor": self._cursor,
+                "rng": [version, list(internal), gauss], "step": self._step, "draws": self._draws,
+                "step_retests": self._step_retests, "explore_acc": self._explore_acc,
+                "graduated_acc": self._graduated_acc, "modes": dict(self._modes),
+                "step_family": dict(self._step_family), "family_draws": dict(self._family_draws),
+                "behavior_draws": sorted([f, b, n] for (f, b), n in self._behavior_draws.items()),
+                "behavior_last": sorted([f, b, n] for (f, b), n in self._behavior_last.items()),
+                "mastered": sorted(list(m) for m in self.mastered), "counts": dict(self.counts),
+                "evolved_kinds": dict(self.evolved_kinds), "zero_diagnostics": _json(self.zero_diagnostics)}
 
     # -- states
 
