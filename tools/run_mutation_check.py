@@ -54,6 +54,7 @@ DASHBOARD = "kilearn_run/run/dashboard.py"
 FETCH, RELEASE = "kilearn_run/hub/fetch.py", "kilearn_run/hub/release.py"
 TEMPLATES, ADMISSION = "kilearn_run/hub/templates.py", "kilearn_run/hub/admission.py"
 PROBES, SCORING, TEXT = "kilearn_run/evals/probes.py", "kilearn_run/evals/scoring.py", "kilearn_run/evals/text.py"
+CALIBRATION = "kilearn_run/evals/calibration.py"
 CLI = "kilearn_run/cli.py"
 MUTATIONS = [
     # The record.
@@ -733,6 +734,18 @@ MUTATIONS = [
     ("stats: the percentile is one rank too high", 'kilearn_run/evals/stats.py',
      'math.ceil(q * len(ordered)) - 1))',
      'math.ceil(q * len(ordered))))'),
+    ("calibration: softmax ignores the temperature", CALIBRATION,
+     't = max(float(temperature), MIN_TEMPERATURE)',
+     't = 1.0'),
+    ("calibration: the temperature search keeps the wrong part of the bracket", CALIBRATION,
+     '        if fc < fd:',
+     '        if fc > fd:'),
+    ("calibration: brier counts only the right choice", CALIBRATION,
+     '(p - (1.0 if i == target else 0.0)) ** 2',
+     '((p - 1.0) ** 2 if i == target else 0.0)'),
+    ("calibration: ece's bins hold their high edge", CALIBRATION,
+     '(lo <= c <= hi if b == bins - 1 else lo <= c < hi)',
+     'lo < c <= hi or c == lo == 0.0'),
     ('env probe: an incomplete summary is reused', 'kilearn_run/evals/env_probe.py',
      '    if summary.get("total") == expected and summary.get("infra_errors", 0) == 0 and \\',
      '    if summary.get("total") is not None and \\'),
