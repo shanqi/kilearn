@@ -351,6 +351,44 @@ def test_a_round_makes_its_later_updates_on_its_parts_again_at_its_rate_without_
     assert rec["loss"] == 0.1 and rec["again"] == [{"loss": 0.1}] * 2 and rec["rows"] == 2
 
 
+class Keeping(FakeTrainer):
+    """A FakeTrainer that keeps an optimizer state: the steps it had made when the state was saved."""
+
+    def save_state(self, path, *, run):
+        from kilearn_run.hashing import sha256_file
+
+        Path(path).write_text(json.dumps({"steps": len(self.steps), "run": str(run)}), encoding="utf-8")
+        return {"file": str(path), **sha256_file(path)}
+
+
+@pytest.mark.parametrize("keep", [False, True])
+def test_the_optimizer_state_is_saved_after_a_rounds_last_update_and_the_latest_only_is_kept(tmp_path, keep):
+    """updates=3: one state a round, saved once the round's last update is made (3 steps a round that learns, 1 for
+    the round with no rows); its hash in step.json (init's in load.json) as written. By default the one before is
+    removed once the next is recorded, so the latest only stays; with keep_train_states, all of them."""
+    from kilearn_run.hashing import sha256_file
+
+    folder = rd.Folder(tmp_path, poll=0.01, timeout=5)
+    for r in range(3):
+        rolled(folder, r, [] if r == 1 else [row(0), row(1)])
+    out = rd.train_rounds(folder, Keeping(), rounds=3, lr=0.1, updates=3, keep_train_states=keep, log=lambda _: None)
+    assert [len(rec.get("again", [])) for rec in out] == [2, 0, 2]
+    training = json.loads((folder.init / "run.json").read_text(encoding="utf-8"))["training"]
+    assert training["updates"] == 3 and training["keep_train_states"] is keep
+    places = [folder.init] + [folder.round(r) for r in range(3)]
+    recorded = [json.loads((d / name).read_text(encoding="utf-8"))["train_state"]
+                for d, name in zip(places, ["load.json"] + ["step.json"] * 3)]
+    assert [(d / "train_state.pt").exists() for d in places] == [keep] * 3 + [True]
+    kept = [d for d in places if (d / "train_state.pt").exists()]
+    assert [json.loads((d / "train_state.pt").read_text(encoding="utf-8"))["steps"] for d in kept] == (
+        [0, 3, 4, 7] if keep else [7])
+    for d, rec in zip(places, recorded):
+        assert rec["file"] == "train_state.pt" and len(rec["sha256"]) == 64
+        if d in kept:
+            assert rec == {"file": "train_state.pt", **sha256_file(d / "train_state.pt")}
+    assert len({rec["sha256"] for rec in recorded}) == 4  # each round's own state, recorded as it was written
+
+
 @pytest.mark.parametrize("updates", [0, True, 1.5, "2"])
 def test_updates_is_a_whole_number_of_at_least_one(tmp_path, updates):
     folder = rd.Folder(tmp_path, poll=0.01, timeout=5)
@@ -557,7 +595,7 @@ def test_each_side_records_its_settings_and_refuses_a_folder_holding_its_own_ear
     assert run["schema"] == "kilearn.rl.run/1" and set(run) == {"schema", "training", "sampling"}
     assert run["training"] == {"rounds": 2, "lr": 0.1, "schedule": {"warmup": 1}, "null": False, "soup_every": None,
                                "soup_form": "exact", "overlap": True, "updates": 1, "publish": None, "refused": [],
-                               "trainer": None}
+                               "keep_train_states": False, "trainer": None}
     sampler = run["sampling"]["sampler"]
     assert run["sampling"]["rounds"] == 2 and run["sampling"]["sampling"] == {"temperature": 1.0}
     assert sampler["env"] == "scripted" and sampler["seed"] == 9 and sampler["group_size"] == 2
@@ -699,13 +737,15 @@ def pg_kind():
 
 
 def run_on_cpu(tmp_path, word_tokenizer, tiny_base, tiny_records, *, rounds, lr, null=False, publish=None,
-               soup=None, overlap=True, slow=0.0, early=None, replicas=1, batch=None, updates=1, trainer_kw=None):
+               soup=None, overlap=True, slow=0.0, early=None, replicas=1, batch=None, updates=1, trainer_kw=None,
+               keep_train_states=False):
     """A whole run on CPU (module docstring). Returns the folder, the training log, the trainer's and server's
     log-probability gaps before every update, and the probability of a passing first token, before and after.
     `overlap` is train_rounds'; `slow` delays each try by up to that many seconds (a random wait, the timing only);
     `early`, a list, gets for each part the trainer adds whether its round was not rolled yet. `replicas` > 1 trains
-    on that many CPU replicas (kilearn_run.device.replicated); `batch` replaces the recipe's. `updates` is
-    train_rounds'; `trainer_kw` goes to the trainer (RLTrainer). The gaps are read before each round's first update."""
+    on that many CPU replicas (kilearn_run.device.replicated); `batch` replaces the recipe's. `updates` and
+    `keep_train_states` are train_rounds'; `trainer_kw` goes to the trainer (RLTrainer). The gaps are read before each
+    round's first update."""
     import torch
     from kilearn import loop
     from kilearn_run.device import backend_for
@@ -793,7 +833,8 @@ def run_on_cpu(tmp_path, word_tokenizer, tiny_base, tiny_records, *, rounds, lr,
         thread.start()
         log = rd.train_rounds(folder, trainer, rounds=rounds, lr=lr, null=null, refused=(loop.MismatchRefused,),
                               soup_form=soup[0] if soup else "exact", soup_every=soup[1] if soup else None,
-                              overlap=overlap, updates=updates, log=lambda _: None)
+                              overlap=overlap, updates=updates, keep_train_states=keep_train_states,
+                              log=lambda _: None)
         thread.join(timeout=60)
         before, after = p_pass("pol"), p_pass(ro.served["name"])
     finally:
@@ -817,14 +858,19 @@ def test_a_whole_run_on_cpu_learns(pg_kind, tmp_path, word_tokenizer, tiny_base,
     from kilearn_run.hashing import sha256_file
     from kilearn_run.run.runner import load_train_state
 
-    for r, d in [(None, folder.init)] + [(r, folder.round(r)) for r in range(rounds)]:  # the optimizer beside each
-        record = json.loads((d / ("load.json" if r is None else "step.json")).read_text(encoding="utf-8"))
-        assert record["train_state"] == {"file": "train_state.pt", **sha256_file(d / "train_state.pt")}
-        state = load_train_state(d)
-        assert list(state) == ["optimizer", "data_position", "step", "quarantined", "run"]
-        assert state["run"] == str(folder.root) and state["data_position"] is None
-        assert state["step"] == (0 if r is None else record["updates"])
-        assert bool(state["optimizer"]["state"]) is (r is not None)  # none before the first update
+    assert json.loads(text)["training"]["keep_train_states"] is False
+    places = [folder.init] + [folder.round(r) for r in range(rounds)]
+    # the optimizer's state beside the latest adapter only; every round's hash recorded as it was written
+    assert [(d / "train_state.pt").exists() for d in places] == [False] * rounds + [True]
+    hashes = [json.loads((d / name).read_text(encoding="utf-8"))["train_state"]
+              for d, name in zip(places, ["load.json"] + ["step.json"] * rounds)]
+    assert all(h["file"] == "train_state.pt" and len(h["sha256"]) == 64 and h["bytes"] > 0 for h in hashes)
+    assert hashes[-1] == {"file": "train_state.pt", **sha256_file(places[-1] / "train_state.pt")}
+    state = load_train_state(places[-1])
+    record = json.loads((places[-1] / "step.json").read_text(encoding="utf-8"))
+    assert list(state) == ["optimizer", "data_position", "step", "quarantined", "run"]
+    assert state["run"] == str(folder.root) and state["data_position"] is None
+    assert state["step"] == record["updates"] and state["optimizer"]["state"]
     served = [json.loads((folder.round(r) / "served.json").read_text(encoding="utf-8"))["name"] for r in range(rounds)]
     assert served[0] == "pol-s0000" and served[-1] == f"pol-s{rounds - 1:04d}"
     assert local.resets >= rounds and {q["temperature"] for q in local.requests} == {1.0}
@@ -910,12 +956,22 @@ def test_the_overlap_gives_the_bytes_of_waiting_for_each_whole_round(pg_kind, tm
         (tmp_path / str(overlap)).mkdir()
         folder, log, gaps, _, before, after = run_on_cpu(
             tmp_path / str(overlap), word_tokenizer, tiny_base, tiny_records, rounds=rounds, lr=0.01, overlap=overlap,
-            slow=0.03 if overlap else 0.0, early=early if overlap else None, replicas=replicas, batch=batch)
+            slow=0.03 if overlap else 0.0, early=early if overlap else None, replicas=replicas, batch=batch,
+            keep_train_states=True)
         runs[overlap] = (records(folder, rounds, tmp_path / str(overlap)), [timeless(rec) for rec in log], gaps,
                          before, after)
     with_overlap, without = runs[True], runs[False]
     assert len(with_overlap[0]) == rounds and with_overlap[0][-1]["step.json"]["updates"] >= 1
+    from kilearn_run.hashing import sha256_file
     from kilearn_run.run.runner import load_train_state
+
+    for o in (True, False):  # with keep_train_states, every round's state stays, as its record says
+        folder = rd.Folder(tmp_path / str(o) / "rounds")
+        assert json.loads((folder.init / "run.json").read_text(encoding="utf-8"))["training"]["keep_train_states"]
+        for d, name in [(folder.init, "load.json")] + [(folder.round(r), "step.json") for r in range(rounds)]:
+            recorded = json.loads((d / name).read_text(encoding="utf-8"))["train_state"]
+            assert recorded == {"file": "train_state.pt", **sha256_file(d / "train_state.pt")}, d
+        assert not load_train_state(folder.init)["optimizer"]["state"]  # none before the first update
 
     def same(a, b):
         if isinstance(a, dict):
@@ -963,3 +1019,10 @@ def test_a_run_on_cpu_with_two_updates_a_round_bounds_the_second_by_its_clip(pg_
     assert all(a["mismatch"]["delta_std"] > calibrated["std"] for a in later)  # a gated second update was refused
     assert any(a["masked_share"] > 0 for a in later) and all(a["masked_share"] < 0.5 for a in later)
     assert after > before + 0.03, (before, after)
+    from kilearn_run.run.runner import load_train_state
+
+    assert json.loads((folder.init / "run.json").read_text(encoding="utf-8"))["training"]["updates"] == 2
+    places = [folder.init] + [folder.round(r) for r in range(8)]
+    assert [d.name for d in places if (d / "train_state.pt").exists()] == ["007"]  # the latest only
+    state = load_train_state(folder.round(7))  # saved after the round's second update: every step made
+    assert state["step"] == log[-1]["again"][-1]["step"] + 1 == sum(1 + len(rec["again"]) for rec in log) == 16

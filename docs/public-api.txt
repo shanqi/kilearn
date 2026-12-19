@@ -1065,7 +1065,7 @@ module kilearn_run.rl.rounds
   read_tasks: def kilearn_run.rl.rounds.read_tasks(d: 'Path', env) -> 'list[Any]'
   soup_picks: def kilearn_run.rl.rounds.soup_picks(saved: 'Sequence') -> 'tuple'
   tensor_digest: def kilearn_run.rl.rounds.tensor_digest(adapter_dir: 'str | Path') -> 'str'
-  train_rounds: def kilearn_run.rl.rounds.train_rounds(folder: 'Folder', trainer, *, rounds: 'int', lr: 'float', schedule: 'Mapping[str, Any] | None' = None, null: 'bool' = False, soup_every: 'int | None' = None, soup_form: 'str' = 'exact', publish: 'Callable[[Path, Path], Mapping] | None' = None, refused: 'tuple[type[BaseException], ...] | None' = None, overlap: 'bool' = True, updates: 'int' = 1, resume: 'bool' = False, log: 'Callable[[str], None]' = <built-in function print>) -> 'list[dict]'
+  train_rounds: def kilearn_run.rl.rounds.train_rounds(folder: 'Folder', trainer, *, rounds: 'int', lr: 'float', schedule: 'Mapping[str, Any] | None' = None, null: 'bool' = False, soup_every: 'int | None' = None, soup_form: 'str' = 'exact', publish: 'Callable[[Path, Path], Mapping] | None' = None, refused: 'tuple[type[BaseException], ...] | None' = None, overlap: 'bool' = True, updates: 'int' = 1, resume: 'bool' = False, keep_train_states: 'bool' = False, log: 'Callable[[str], None]' = <built-in function print>) -> 'list[dict]'
   write_part: def kilearn_run.rl.rounds.write_part(d: 'Path', index: 'int', rows: 'Sequence[Row]') -> 'None'
   write_rows: def kilearn_run.rl.rounds.write_rows(d: 'Path', rows: 'Sequence[Row]') -> 'None'
 

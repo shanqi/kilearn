@@ -30,10 +30,11 @@ later.
     NNN/episodes.jsonl                            sampling: every kept try's calls (the last `keep_episodes` rounds)
     NNN/rollout.json, NNN/ROLLED                  sampling: the round's counts and parts; its rows are complete
     NNN/adapter, NNN/step.json, NNN/TRAINED       training: the round's update(s) and the adapter after them
-    init/train_state.pt, NNN/train_state.pt       training: the optimizer's state beside each adapter, saved with it
+    init/train_state.pt, NNN/train_state.pt       training: the optimizer's state beside the adapter, saved with it
                                                   after the round's last update, where the trainer keeps one
                                                   (RLTrainer.save_state), hashed in load.json and step.json
-                                                  ("train_state")
+                                                  ("train_state"); the latest round's only, unless
+                                                  train_rounds(keep_train_states=True)
     NNN/REFUSED, STOP                             either: the round was refused, the run ends
     FAILED, STOP                                  either: that side died (which side, its error, its traceback); the
                                                   other stops at once rather than wait out the folder's timeout
@@ -596,7 +597,8 @@ def train_rounds(folder: Folder, trainer, *, rounds: int, lr: float, schedule: M
                  null: bool = False, soup_every: int | None = None, soup_form: str = "exact",
                  publish: Callable[[Path, Path], Mapping] | None = None,
                  refused: tuple[type[BaseException], ...] | None = None, overlap: bool = True, updates: int = 1,
-                 resume: bool = False, log: Callable[[str], None] = print) -> list[dict]:
+                 resume: bool = False, keep_train_states: bool = False,
+                 log: Callable[[str], None] = print) -> list[dict]:
     """The training side (module docstring). `trainer` is a kilearn_run.stages.rollout.RLTrainer (or one with its
     begin, gap, save and soup). Each round's update is made a part at a time (`RLTrainer.begin`, RoundUpdate): with
     `overlap`, each part's forward and backward passes as soon as it is written, while the round is still sampled;
@@ -612,6 +614,10 @@ def train_rounds(folder: Folder, trainer, *, rounds: int, lr: float, schedule: M
     stops at once; when the sampling side stops or dies first, this side returns the rounds it trained.
     A folder that holds training records already is refused (module docstring; `resume`). The training settings (these
     and the trainer's `settings()`) go into init/run.json before round 0's adapter is saved.
+    Where the trainer keeps its optimizer's state (`save_state`), train_state.pt is written beside each adapter and
+    its hash recorded in that round's step.json (init's in load.json); once it is, the one before it is removed, so
+    the folder holds the latest only (each is about twice the adapter, in fp32, and nothing reads the older ones).
+    `keep_train_states` keeps every round's.
     `soup_every`: once the last round is trained, the late, mid and early checkpoints (checkpoint_rounds,
     soup_picks) are souped 0.50 / 0.35 / 0.15 in `soup_form`: "exact" or "factors" into soup/adapter
     (kilearn.adapters.soup: the mean of their updates at three times the rank, or of their A and B at their rank), or
@@ -644,7 +650,8 @@ def train_rounds(folder: Folder, trainer, *, rounds: int, lr: float, schedule: M
     try:
         return _train_rounds(folder, trainer, rounds=rounds, lr=lr, schedule=schedule, null=null,
                              soup_every=soup_every, soup_form=soup_form, publish=publish, refusals=refusals,
-                             marked=marked, overlap=overlap, updates=updates, log=log)
+                             marked=marked, overlap=overlap, updates=updates, keep_train_states=keep_train_states,
+                             log=log)
     except BaseException as error:
         if not any(error is m for m in marked):
             folder.fail("training", error)
@@ -661,22 +668,30 @@ def _save_state(trainer, d: Path, folder: Folder) -> dict | None:
     return {"file": "train_state.pt", "sha256": info["sha256"], "bytes": info["bytes"]}
 
 
+def _drop_state(earlier: Path | None, keep: bool) -> None:
+    """The optimizer state saved beside an earlier adapter, removed once a later one is written and recorded, unless
+    every round's is kept (`keep`)."""
+    if earlier is not None and not keep:
+        (earlier / "train_state.pt").unlink(missing_ok=True)
+
+
 def _train_rounds(folder: Folder, trainer, *, rounds: int, lr: float, schedule: Mapping[str, Any] | None,
                   null: bool, soup_every: int | None, soup_form: str, publish: Callable[[Path, Path], Mapping] | None,
                   refusals: tuple[type[BaseException], ...], marked: list[BaseException], overlap: bool,
-                  updates: int, log: Callable[[str], None]) -> list[dict]:
+                  updates: int, keep_train_states: bool, log: Callable[[str], None]) -> list[dict]:
     init = folder.init
     init.mkdir(parents=True, exist_ok=True)
     _record_run(folder, "training", {
         "rounds": rounds, "lr": lr, "schedule": None if schedule is None else dict(schedule), "null": null,
         "soup_every": soup_every, "soup_form": soup_form, "overlap": overlap, "updates": updates,
         "publish": None if publish is None else described(publish), "refused": [described(t) for t in refusals],
-        "trainer": _settings(trainer)})
+        "keep_train_states": keep_train_states, "trainer": _settings(trainer)})
     trainer.save(init / "adapter")
     kept = _save_state(trainer, init, folder)
     _write_json(init / "load.json", {**getattr(trainer, "seconds", {}), "init": getattr(trainer, "init", None),
                                      **({"train_state": kept} if kept else {})})
     (init / "TRAINED").touch()
+    last_state = init if kept else None  # where the latest optimizer state was saved
     applied: list[bool] = []
     out: list[dict] = []
     for r in range(rounds):
@@ -735,6 +750,9 @@ def _train_rounds(folder: Folder, trainer, *, rounds: int, lr: float, schedule: 
             rec["train_state"] = kept
         rec.update(waited=round(parts.waited, 3), after_rolled=round(time.monotonic() - parts.rolled_at, 3))
         _write_json(d / "step.json", rec)
+        if kept:  # this round's state is written and recorded: the one before it goes (`keep_train_states`)
+            _drop_state(last_state, keep_train_states)
+            last_state = d
         (d / "TRAINED").touch()
         more = f", then loss {[a.get('loss') for a in rec['again']]}" if rec.get("again") else ""
         log(f"round {r:03d}: {update.rows} rows, lr {rate:.3g}, loss {rec.get('loss')}{more}, updates {rec['updates']}")
