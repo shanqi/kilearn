@@ -46,6 +46,7 @@ def test_negative_control_a_change_that_ships_nothing_new_runs_no_wheels(line):
     "A\trun/LICENSE",
     "M\ttools/verify_installation.py",
     "M\ttools/t0_halves.py",                    # how the wheels' suites are split into parts
+    "M\ttools/t0_parts.json",                   # and the plan it splits them by
     "M\tMakefile",                              # `make wheels` builds them
     "M\t.github/workflows/t0.yml",
 ])

@@ -33,8 +33,8 @@ What `make test` should report:
 | Where | Expect |
 |---|---|
 | Mac with MPS | every test passes, apart from skips (cases for hardware the machine lacks) and deselected tests (the other support records' gate re-runs, which `make records` runs), in about 16 to 18 minutes |
-| Linux without a GPU | the same tests; MPS cases skip too, as do the locale cases for locales the machine lacks (on GitHub's runners, five parts of 7 to 12 minutes each) |
-| GitHub Actions (`.github/workflows/t0.yml`) | the same suite on Linux CPU: Python 3.13 from the checkout on every push to `main` and every pull request, and the built wheels on Python 3.12 from a neutral directory on every push to `main`, every manual (batch) run and every pull request that changes what the packages ship, each as five parts in parallel jobs (`--part 1/5` to `--part 5/5`); each test step under the twenty-minute budget |
+| Linux without a GPU | the same tests; MPS cases skip too, as do the locale cases for locales the machine lacks (on GitHub's runners, eight parts of 5 to 8 minutes each) |
+| GitHub Actions (`.github/workflows/t0.yml`) | the same suite on Linux CPU: Python 3.13 from the checkout on every push to `main` and every pull request, and the built wheels on Python 3.12 from a neutral directory on every push to `main`, every manual (batch) run and every pull request that changes what the packages ship, each as eight parts in parallel jobs (`--part 1/8` to `--part 8/8`, placed by `tools/t0_parts.json`); each test step under the twenty-minute budget |
 | Anything else | A failure is a finding. Do not "fix" the test; read the message — it names the contract it protects. |
 
 Then, once:
@@ -94,7 +94,7 @@ numbers in the diff.
 | `kilearn/tests/` | the suite; `t0` is the per-commit tier | no |
 | `run/` | kilearn-run, the framework services on kilearn (recipes, runs, device backends, evals, model releases, the `kilearn-run` command); kilearn never imports it | no |
 | `cloud/` | kilearn-cloud, data-only execution contracts with generic providers (`local`, `s3`, `gs`); kilearn does not import it | no |
-| `tools/` | the mutation runner and its registries (`mutation_check.py`, `run_mutation_check.py`), the records page and the example upload's writer, the public API's snapshot (`public_api.py`), the content boundary, the installation check and the CI helpers (`what_ships.py`, `t0_halves.py`) | no |
+| `tools/` | the mutation runner and its registries (`mutation_check.py`, `run_mutation_check.py`), the records page and the example upload's writer, the public API's snapshot (`public_api.py`), the content boundary, the installation check and the CI helpers (`what_ships.py`, `t0_halves.py` and its plan, `t0_plan.py`) | no |
 | `artifacts/` | evidence logs; ignored by git on purpose, so every machine keeps its own | yes |
 
 Read in this order: `kilearn/README.md`, `kilearn/docs/CONTRIBUTING.md`, then the module docstrings of `kilearn.loop`,

@@ -8,16 +8,18 @@
 #             package's file, required to come from the installed wheel (the checkout's package sources are
 #             forbidden roots)
 #
-# Each of the two runs as five parts in parallel, so ten jobs: a test file belongs to exactly one part
-# (tools/t0_halves.py), each part has the twenty-minute limit, and the five parts of a job together run every test
-# of that install mode. One part failing does not cancel the others. More parts are added when every part nears the
-# limit.
+# Each of the two runs as eight parts in parallel, so sixteen jobs: a test file belongs to exactly one part
+# (tools/t0_halves.py, by the plan tools/t0_parts.json), each part has the twenty-minute limit, and the eight parts
+# of a job together run every test of that install mode. One part failing does not cancel the others. Each part
+# keeps what its tests took as an artifact (t0-times-<job>-part-<N>), from which tools/t0_plan.py writes the plan
+# again when the parts have drifted apart.
 #
 # `packages` runs on every push to main, on every manual run (workflow_dispatch), and on a pull request that changes
 # what the packages ship: the first job, `ships`, reads the pull request's diff against its base and asks
-# tools/what_ships.py (a pyproject.toml, MANIFEST.in or LICENSE; verify_installation.py or this file; a file added,
+# tools/what_ships.py (a pyproject.toml, MANIFEST.in or LICENSE; verify_installation.py, t0_halves.py, its plan
+# t0_parts.json, or this file; a file added,
 # deleted, renamed or retyped under kilearn/kilearn/, cloud/kilearn_cloud/ or run/kilearn_run/). Any other pull request runs
-# `suite` and the support records (six jobs, not eleven; seven with the content boundary, its own workflow), so it
+# `suite` and the support records (nine jobs, not seventeen; ten with the content boundary, its own workflow), so it
 # waits less under the account's limit on concurrent jobs. A push to main is grouped by its commit, so every merge gets its own run and a later
 # merge never replaces it; a pull request's or a manual run's newer run replaces its older one.
 #
@@ -122,7 +124,6 @@ jobs:
           T0_TIMES: ${{ runner.temp }}/t0-times
         run: make test PYTHON=python PYTEST_ARGS="-p no:cacheprovider --durations=20 --part ${{ matrix.half }}/8"
       - name: What this part's tests took (tools/t0_plan.py reads it)
-        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: t0-times-suite-part-${{ matrix.half }}
@@ -180,7 +181,7 @@ jobs:
           T0_TIMES: ${{ runner.temp }}/t0-times
         run: python tools/verify_installation.py --require-wheels --part ${{ matrix.half }}/8
       - name: What this part's tests took (tools/t0_plan.py reads it)
-        if: always() && needs.ships.outputs.ships == 'true'
+        if: needs.ships.outputs.ships == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: t0-times-packages-part-${{ matrix.half }}
