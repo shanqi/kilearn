@@ -96,6 +96,24 @@ def test_drgrpo_centres_mixed_groups_and_leaves_the_others_out():
     assert not rg.drgrpo(None, [g(False, 0.0)] * 3).contributes
 
 
+def test_a_floor_keeps_every_failed_try_from_being_rewarded():
+    g = lambda p, r: Grade(passed=p, reward=r)
+    # one pass among 13, eleven penalised failures, one plain failure: the mean falls below 0
+    group = [g(True, 1.0)] + [g(False, -0.1)] * 11 + [g(False, 0.0)]
+    assert rg.drgrpo(None, group).advantages[-1] > 0  # without a floor the plain failure is rewarded
+    sig = rg.drgrpo(None, group, floor=0.0)
+    assert sig.status == "mixed" and sig.contributes and sig.rewards == [float(x.reward) for x in group]
+    assert sig.advantages == [1.0] + [-0.1] * 11 + [0.0]  # the baseline is the floor, the penalties' order is kept
+    # a failure with partial credit above the mean
+    sig = rg.drgrpo(None, [g(True, 1.0), g(False, 0.6), g(False, 0.0), g(False, 0.0)], floor=0.0)
+    assert sig.advantages == [1.0 - 0.4, 0.0, -0.4, -0.4]
+    # a mean at or above the floor and no failure above it: the same as without one
+    usual = [g(True, 1.05), g(False, -0.2), g(False, 0.0), g(True, 1.0), g(False, -0.05), g(False, 0.0)]
+    assert rg.drgrpo(None, usual, floor=0.0) == rg.drgrpo(None, usual)
+    for same in ([g(True, 1.0)] * 3, [g(False, -0.2), g(False, 0.0)]):
+        assert rg.drgrpo(None, same, floor=0.0) == rg.drgrpo(None, same)
+
+
 def test_waves_draw_until_enough_mixed_groups_and_rows_carry_advantages():
     tasks = [T("a"), T("b"), T("c"), T("d")]
     env = _env(_plan({"a": [True, True], "b": [True, False], "c": [False, False], "d": [False, True]}))

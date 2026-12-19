@@ -1003,7 +1003,7 @@ module kilearn_run.rl.groups
     .rows: property
   Try: class kilearn_run.rl.groups.Try(object)(task: 'str', slot: 'int', seed: 'int', episode: 'Episode', grade: 'Grade | None', kind: 'str', retried: 'list[str]' = <factory>) -> None
   attempt: def kilearn_run.rl.groups.attempt(env: 'Environment', task: 'Any', slot: 'int', seed: 'int', policy: 'Policy', work_dir: 'str | Path') -> 'Try'
-  drgrpo: def kilearn_run.rl.groups.drgrpo(task: 'Any', grades: 'Sequence[Grade]') -> 'Signal'
+  drgrpo: def kilearn_run.rl.groups.drgrpo(task: 'Any', grades: 'Sequence[Grade]', *, floor: 'float | None' = None) -> 'Signal'
   failure_sample: def kilearn_run.rl.groups.failure_sample(grades: 'Sequence[Grade]', *, limit: 'int' = 3, width: 'int' = 160) -> 'list[str]'
   task_seed: def kilearn_run.rl.groups.task_seed(seed: 'int', step: 'int', task_id: 'str') -> 'int'
 

@@ -15,7 +15,8 @@ signal (a mixed group: some tries passed, some failed, under the default rule) o
   of the wave runs on: so a group that trains is ready (`on_group`) long before the step ends, and always in the
   same order. Any try's result depends on its task, slot, seed and policy only, never on when it ran.
 - A group counts only when all K tries are valid; otherwise it is skipped. `signal(task, grades)` gives its status,
-  rewards and advantages (`drgrpo` by default: Dr.GRPO, r - mean(r), on mixed groups only).
+  rewards and advantages (`drgrpo` by default: Dr.GRPO, r - mean(r), on mixed groups only; `partial(drgrpo,
+  floor=0.0)` for rewards that penalise failures below 0, so that no failed try is ever rewarded).
 - A group that contributes has its tries' calls made into rows (`stages.rows.episode_rows`), each sampled under the
   served policy's model, version and sampling. Any try whose calls are not exact, or that leaves no sampled token,
   makes the group corrupt: the step stops there (the wave's tries not yet started never start) and
@@ -64,15 +65,25 @@ class Signal:
     contributes: bool
 
 
-def drgrpo(task: Any, grades: Sequence[Grade]) -> Signal:
+def drgrpo(task: Any, grades: Sequence[Grade], *, floor: float | None = None) -> Signal:
     """Dr.GRPO on the grades' rewards: advantage r - mean(r), no division by the spread. Only a mixed group (some
-    passed, some not) trains; a group that all passed or all failed gets zero advantages."""
+    passed, some not) trains; a group that all passed or all failed gets zero advantages.
+
+    With `floor` (0 is the usual one) the baseline is max(mean, floor) and a failed try's advantage is at most 0.
+    Where failures can score below the floor (penalties for the worst ones), a large group with few passes can have
+    its mean fall under it, and r - mean would then reward a failed try for failing less badly than the rest; and a
+    failure with partial credit above the mean is not rewarded either. While the mean is at or above the floor and
+    no failure scores above it, the advantages are r - mean, as without one."""
     passed = sum(g.passed for g in grades)
     rewards = [float(g.reward) for g in grades]
     if passed in (0, len(grades)):
         return Signal("all_pass" if passed else "all_fail", rewards, [0.0] * len(grades), False)
     mean = sum(rewards) / len(rewards)
-    return Signal("mixed", rewards, [r - mean for r in rewards], True)
+    if floor is None:
+        return Signal("mixed", rewards, [r - mean for r in rewards], True)
+    base = max(mean, float(floor))
+    return Signal("mixed", rewards, [r - base if g.passed else min(0.0, r - base) for r, g in zip(rewards, grades)],
+                  True)
 
 
 class Curriculum(Protocol):
