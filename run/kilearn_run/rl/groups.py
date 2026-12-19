@@ -31,10 +31,9 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from types import ModuleType
 from typing import Any, Callable, Protocol, Sequence
 
-from kilearn_run.envs import Episode, Grade
+from kilearn_run.envs import Environment, Episode, Grade
 from kilearn_run.serve import Policy
 from kilearn_run.stages.rows import Row, episode_rows
 
@@ -97,7 +96,7 @@ class Try:
     retried: list[str] = field(default_factory=list)
 
 
-def attempt(env: ModuleType, task: Any, slot: int, seed: int, policy: Policy, work_dir: str | Path) -> Try:
+def attempt(env: Environment, task: Any, slot: int, seed: int, policy: Policy, work_dir: str | Path) -> Try:
     """One try of `task` in `slot` under `seed`: run (an exception is an episode error), classified (the environment's
     `outcome`, else infra on an error), and graded unless infra; a policy failure never passes."""
     t0 = time.monotonic()
@@ -168,7 +167,7 @@ class GroupSampler:
     """Collects a step's groups (module docstring) from `env` (a registered environment module) and `curriculum`.
     `signal` is the group rule; `max_len` and `routing` go to the rows; `work_dir` holds the episodes' work folders."""
 
-    def __init__(self, env: ModuleType, curriculum: Curriculum, *, group_size: int, groups: int,
+    def __init__(self, env: Environment, curriculum: Curriculum, *, group_size: int, groups: int,
                  max_draws: int | None = None, infra_retries: int = 2, workers: int = 8, seed: int = 0,
                  signal: Callable[[Any, Sequence[Grade]], Signal] = drgrpo, max_len: int = 24576,
                  routing: bool = False, routing_left_out: float = 0.0, work_dir: str | Path = "."):

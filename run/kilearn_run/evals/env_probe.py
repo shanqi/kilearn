@@ -26,9 +26,9 @@ from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from types import ModuleType
 from typing import Any
 
+from kilearn_run.envs import Environment
 from kilearn_run.evals import stats
 from kilearn_run.rl.groups import Try, attempt
 from kilearn_run.serve import Policy
@@ -88,7 +88,7 @@ def _cached(out: Path, expected: int, keep_episodes: bool) -> dict | None:
     return None
 
 
-def score(env: ModuleType, tasks: Sequence[Any], server, adapter_dir: str | Path, *, label: str,
+def score(env: Environment, tasks: Sequence[Any], server, adapter_dir: str | Path, *, label: str,
           out_dir: str | Path, samples: int = 3, seed: int = 0, sampling: Mapping[str, Any] | None = None,
           workers: int = 24, retries: int = 2, subsets: Mapping[str, set[str]] | None = None,
           require: Sequence[str] = (), keep_episodes: bool = True, resamples: int = 10_000,

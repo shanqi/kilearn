@@ -5,7 +5,7 @@ policy, served by a server (`kilearn_run.serve`), is called as often as the epis
 the environment keeps, and the environment grades what happened. Reinforcement learning on such episodes
 (`kilearn_run.rl`), scoring a suite of them, and the run folder's records then work on any registered environment.
 
-An environment is a module with, by these names:
+An environment is a module, or any object, with, by these names (`Environment`):
 
     NAME                            what it is called here
     tasks(split)                    its tasks for a split ("train", "test", or names of its own); each task has an `id`
@@ -16,7 +16,8 @@ An environment is a module with, by these names:
     run(task, policy, *, attempt, seed, work_dir) -> Episode
                                     one episode: every model call it made (`serve.Call`) and the environment's own
                                     record of what happened; an infrastructure failure is `Episode.error`, which says
-                                    nothing about the policy
+                                    nothing about the policy. Its calls are sampled under `sampling_seed(seed,
+                                    attempt)`: a group's tries share `seed` and differ by `attempt`
     grade(task, episode) -> Grade   the episode's verdict and reward
 
 and, where it has them:
@@ -40,16 +41,24 @@ import dataclasses
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from types import ModuleType
-from typing import Any, Mapping
+from typing import Any, Mapping, Protocol, Sequence
 
 from kilearn_run.serve import Call, Policy
 
-__all__ = ["Episode", "Grade", "OPTIONAL", "REQUIRED", "environment", "play", "register", "registered"]
+__all__ = ["Environment", "Episode", "Grade", "OPTIONAL", "REQUIRED", "SEED_STRIDE", "environment", "play",
+           "register", "registered", "sampling_seed"]
 
 REQUIRED = ("NAME", "tasks", "task_key", "task_family", "run", "grade")
 OPTIONAL = ("cluster", "preflight", "evolve", "controls", "task_errors", "episode_errors", "mutations",
             "script_options")
+SEED_STRIDE = 9973  # a prime: the tries of a task, k apart, never share a sampling seed with a nearby task's
+
+
+def sampling_seed(seed: int, attempt: int) -> int:
+    """The seed a try's calls are sampled under: the group's `seed` moved by the try's slot. Every try of a group
+    gets the same `seed` (rl.groups.task_seed), so a server that honours seeds would give a group the same sample
+    over and over if an environment sent `seed` as it is."""
+    return int(seed) + int(attempt) * SEED_STRIDE
 
 
 @dataclass
@@ -90,13 +99,30 @@ class Grade:
         return dataclasses.asdict(self)
 
 
-ENVIRONMENTS: dict[str, ModuleType] = {}
+class Environment(Protocol):
+    """The names every environment has (module docstring), for type hints: a module or any object with them matches.
+    The optional ones (OPTIONAL) are looked up by name where they are used."""
+
+    NAME: str
+
+    def tasks(self, split: str) -> Sequence[Any]: ...
+
+    def task_key(self, task: Any) -> str: ...
+
+    def task_family(self, task: Any) -> str: ...
+
+    def run(self, task: Any, policy: Policy, *, attempt: int, seed: int, work_dir: Path) -> Episode: ...
+
+    def grade(self, task: Any, episode: Episode) -> Grade: ...
+
+
+ENVIRONMENTS: dict[str, Environment] = {}
 _BY: dict[str, str] = {}
 
 
-def register(module: ModuleType, *, by: str) -> None:
-    """Add an environment: a module with the names above. Registering the same module again for the same project
-    changes nothing; another module under a name already taken, or the same name from another project, is refused."""
+def register(module: Environment, *, by: str) -> None:
+    """Add an environment: a module, or any object, with the names above. Registering the same one again for the same
+    project changes nothing; another under a name already taken, or the same name from another project, is refused."""
     missing = [name for name in REQUIRED if not hasattr(module, name)]
     if missing:
         raise ValueError(f"an environment module needs {', '.join(missing)}")
@@ -117,14 +143,14 @@ def registered() -> dict[str, str]:
     return dict(_BY)
 
 
-def environment(name: str) -> ModuleType:
+def environment(name: str) -> Environment:
     """The environment of that name."""
     if name not in ENVIRONMENTS:
         raise KeyError(f"unknown environment {name!r}; have {', '.join(ENVIRONMENTS) or 'none'}")
     return ENVIRONMENTS[name]
 
 
-def play(env: ModuleType, task: Any, policy: Policy, *, attempt: int, seed: int,
+def play(env: Environment, task: Any, policy: Policy, *, attempt: int, seed: int,
          work_dir: str | Path) -> tuple[Episode, Grade | None]:
     """One episode of `task` and its grade (None when the episode failed for infrastructure). An exception from the
     environment's `run` is recorded as the episode's error, so one broken try does not end a group of tries."""
