@@ -7,6 +7,7 @@ import json
 import subprocess
 import sys
 import threading
+import time
 import types
 from pathlib import Path
 
@@ -18,7 +19,7 @@ from kilearn_run.rl import rounds as rd
 from kilearn_run.rl.curriculum import Curriculum
 from kilearn_run.rl.groups import GroupSampler
 from kilearn_run.serve import Call
-from kilearn_run.stages.rows import Row
+from kilearn_run.stages.rows import RoundRows, Row
 
 pytestmark = pytest.mark.t0
 
@@ -37,6 +38,95 @@ def test_rows_round_trip_with_and_without_routing(tmp_path):
     rd.write_rows(tmp_path / "b", [row(0, True), row(1, True)])
     back = rd.read_rows(tmp_path / "b")
     assert back[1].routing.tolist() == [[[0, 1]], [[2, 3]]] and back[1].finishes == ["stop"]
+
+
+def test_parts_are_written_whole_and_a_rolled_round_reads_them_in_order(tmp_path):
+    d = tmp_path / "000"
+    rd.write_part(d, 0, [row(0, True)])
+    rd.write_part(d, 1, [row(1), row(2)])
+    (d / "rollout.json").write_text(json.dumps({"parts": 2}), encoding="utf-8")
+    assert [r.group for r in rd.read_rows(d)] == ["g0", "g1", "g2"]
+    assert rd.read_part(d, 0)[0].routing.tolist() == [[[0, 1]], [[2, 3]]] and rd.read_part(d, 1)[0].routing is None
+    assert sorted(p.name for p in (d / "parts").iterdir()) == ["000.jsonl", "000.npz", "001.jsonl"]  # nothing half
+
+
+def landing(folder, r, parts, *, gap=0.2, end="ROLLED"):
+    """A sampling side writing round r's parts `gap` seconds apart, then its record and `end` (ROLLED or REFUSED)."""
+    def write():
+        d = folder.round(r)
+        for i, rows in enumerate(parts):
+            time.sleep(gap)
+            rd.write_part(d, i, rows)
+        time.sleep(gap)
+        rd._write_json(d / "rollout.json", {"policy": f"pol-s{r:04d}", "parts": len(parts), "row_counts": {}})
+        (d / end).touch()
+
+    thread = threading.Thread(target=write, daemon=True)
+    thread.start()
+    return thread
+
+
+@pytest.mark.parametrize("overlap", [True, False])
+def test_a_rounds_parts_come_as_they_land_or_once_it_is_rolled(tmp_path, overlap):
+    folder = rd.Folder(tmp_path, poll=0.005, timeout=5)
+    sampling = landing(folder, 0, [[row(0)], [row(1), row(2)], [row(3)]])
+    parts = rd.RoundParts(folder, 0, overlap=overlap)
+    got = [([r.group for r in rows], (folder.round(0) / "ROLLED").exists()) for rows in parts]
+    sampling.join()
+    assert [groups for groups, _ in got] == [["g0"], ["g1", "g2"], ["g3"]]
+    assert [rolled for _, rolled in got] == [not overlap] * 3  # with the overlap, each before the round is rolled
+    assert parts.rollout["parts"] == parts.parts == 3 and parts.rolled_at is not None and parts.waited > 0.5
+
+
+def test_a_rounds_parts_end_without_a_record_when_it_is_refused_or_the_run_stops(tmp_path):
+    folder = rd.Folder(tmp_path, poll=0.005, timeout=5)
+    landing(folder, 0, [[row(0)]], gap=0.0, end="REFUSED").join()
+    parts = rd.RoundParts(folder, 0)
+    assert [len(rows) for rows in parts] == [1] and parts.rollout is None  # what had landed came, and no record
+    parts = rd.RoundParts(folder, 0, overlap=False)
+    assert list(parts) == [] and parts.rollout is None
+    rd.write_part(folder.round(1), 0, [row(0)])
+    folder.stop()
+    parts = rd.RoundParts(folder, 1)
+    assert [len(rows) for rows in parts] == [1] and parts.rollout is None
+
+
+def test_a_round_in_one_piece_comes_as_one_part(tmp_path):
+    folder = rd.Folder(tmp_path, poll=0.005, timeout=5)
+    rolled(folder, 0, [row(0), row(1)])
+    for overlap in (True, False):
+        parts = rd.RoundParts(folder, 0, overlap=overlap)
+        assert [[r.group for r in rows] for rows in parts] == [["g0", "g1"]] and parts.rollout["policy"] == "pol-s0000"
+
+
+def test_a_round_that_stalls_times_out_and_more_parts_than_its_record_are_refused(tmp_path):
+    folder = rd.Folder(tmp_path, poll=0.005, timeout=0.1)
+    rd.write_part(folder.round(0), 0, [row(0)])
+    parts = iter(rd.RoundParts(folder, 0))
+    assert len(next(parts)) == 1
+    with pytest.raises(TimeoutError, match="nothing new after part 1"):
+        next(parts)
+    rd._write_json(folder.round(0) / "rollout.json", {"parts": 0})
+    (folder.round(0) / "ROLLED").touch()
+    with pytest.raises(RuntimeError, match="1 parts read, and its record says 0"):
+        list(rd.RoundParts(folder, 0))
+
+
+def test_the_training_side_adds_each_part_as_it_lands_and_drops_a_round_refused_midway(tmp_path):
+    folder = rd.Folder(tmp_path, poll=0.005, timeout=5)
+    sampling = landing(folder, 0, [[row(0)], [row(1)]], gap=0.1)
+    tr = FakeTrainer()
+    out = rd.train_rounds(folder, tr, rounds=1, lr=0.1, log=lambda _: None)
+    sampling.join()
+    assert tr.parts == [[["g0"], ["g1"]]] and tr.steps[0][0] == 2
+    rec = json.loads((folder.round(0) / "step.json").read_text(encoding="utf-8"))
+    assert rec["rows"] == 2 and rec["waited"] > 0.1 and rec["after_rolled"] >= 0 and out[0]["round"] == 0
+    refused = rd.Folder(tmp_path / "refused", poll=0.005, timeout=5)
+    landing(refused, 0, [[row(0)]], gap=0.0, end="REFUSED").join()
+    tr = FakeTrainer()
+    assert rd.train_rounds(refused, tr, rounds=2, lr=0.1, log=lambda _: None) == []
+    assert tr.discarded == 1 and tr.steps == [] and tr.parts == []  # its part was added, then dropped
+    assert not (refused.round(0) / "step.json").exists() and not (refused.round(0) / "TRAINED").exists()
 
 
 def tensors_file(path: Path, content: bytes, step: int = 0) -> None:
@@ -145,13 +235,17 @@ def test_a_corrupt_round_is_refused_before_any_row_is_written(tmp_path):
     d = folder.round(0)
     assert len(out) == 1 and out[0]["corrupt"] == ["t0#1: {'mismatch': 1}"]
     assert (d / "REFUSED").exists() and folder.stopped and not (d / "ROLLED").exists()
-    assert not (d / "rows.jsonl").exists()
+    assert not (d / "rows.jsonl").exists() and not (d / "parts").exists()
     assert json.loads((folder.root / "done.json").read_text(encoding="utf-8"))["ended"] == "round 0 corrupt"
 
 
 class FakeTrainer:
     def __init__(self, refuse_at=None):
         self.steps, self.saved, self.souped, self.refuse_at = [], [], None, refuse_at
+        self.parts, self.discarded = [], 0
+
+    def begin(self, *, drop_zero=True):
+        return FakeUpdate(self, drop_zero)
 
     def save(self, d):
         adapter(Path(d), f"w{len(self.steps)}".encode())
@@ -169,6 +263,25 @@ class FakeTrainer:
         self.souped = ([Path(s).parent.name for s in sources], list(weights), form)
         adapter(Path(out), b"soup")
         return {"digest": "d", "adapter": {"rank": 12}}
+
+
+class FakeUpdate:
+    """RoundUpdate's protocol over FakeTrainer.step: the parts in order, stepped on together at finish."""
+
+    def __init__(self, trainer, drop_zero):
+        self.trainer, self.drop_zero, self.got, self.held, self.rows = trainer, drop_zero, [], [], 0
+
+    def add(self, rows):
+        self.got.append([r.group for r in rows])
+        self.held.extend(rows)
+        self.rows += len(rows)
+
+    def finish(self, *, lr, counts=None):
+        self.trainer.parts.append(self.got)
+        return self.trainer.step(RoundRows(rows=self.held, counts=dict(counts or {})), lr=lr, drop_zero=self.drop_zero)
+
+    def discard(self):
+        self.trainer.discarded += 1
 
 
 class Refused(RuntimeError):
@@ -240,9 +353,11 @@ def pg_kind():
 
 
 def run_on_cpu(tmp_path, word_tokenizer, tiny_base, tiny_records, *, rounds, lr, null=False, publish=None,
-               soup=None):
+               soup=None, overlap=True, slow=0.0, early=None):
     """A whole run on CPU (module docstring). Returns the folder, the training log, the trainer's and server's
-    log-probability gaps before every update, and the probability of a passing first token, before and after."""
+    log-probability gaps before every update, and the probability of a passing first token, before and after.
+    `overlap` is train_rounds'; `slow` delays each try by up to that many seconds (a random wait, the timing only);
+    `early`, a list, gets for each part the trainer adds whether its round was not rolled yet."""
     import torch
     from kilearn import loop
     from kilearn_run.device import backend_for
@@ -266,14 +381,39 @@ def run_on_cpu(tmp_path, word_tokenizer, tiny_base, tiny_records, *, rounds, lr,
     side = w @ torch.linalg.svd(w, full_matrices=False).Vh[0]
     passing = sorted(i for i in range(w.shape[0]) if side[i] > side.median())
     env = words_env(max_tokens=1, passing=set(passing))
-    gaps = []
-    step = trainer.step
+    if slow:
+        import random
 
-    def checked(rr, **kw):  # before each update, the server sampled exactly what the trainer holds
-        gaps.append(trainer.gap(rr).get("mean_abs_row_gap"))
-        return step(rr, **kw)
+        run, timing = env.run, random.Random()
 
-    trainer.step = checked
+        def slowed(*a, **kw):
+            time.sleep(timing.uniform(0.0, slow))
+            return run(*a, **kw)
+
+        env.run = slowed
+    gaps, begun = [], []
+    begin = trainer.begin
+
+    def checked(**kw):  # before each update, the server sampled exactly what the trainer holds
+        update = begin(**kw)
+        add, finish, held = update.add, update.finish, []
+        r = len(begun)
+        begun.append(r)
+
+        def add_rows(rows):
+            if early is not None:
+                early.append(not (folder.round(r) / "ROLLED").exists())
+            held.extend(rows)
+            return add(rows)
+
+        def made(**k):
+            gaps.append(trainer.gap(RoundRows(rows=held, counts={})).get("mean_abs_row_gap"))
+            return finish(**k)
+
+        update.add, update.finish = add_rows, made
+        return update
+
+    trainer.begin = checked
     local = LocalServer(serving.loaded, recipe.params, word_tokenizer, name="pol")
 
     def p_pass(name):
@@ -297,7 +437,7 @@ def run_on_cpu(tmp_path, word_tokenizer, tiny_base, tiny_records, *, rounds, lr,
         thread.start()
         log = rd.train_rounds(folder, trainer, rounds=rounds, lr=lr, null=null, refused=(loop.MismatchRefused,),
                               soup_form=soup[0] if soup else "exact", soup_every=soup[1] if soup else None,
-                              log=lambda _: None)
+                              overlap=overlap, log=lambda _: None)
         thread.join(timeout=60)
         before, after = p_pass("pol"), p_pass(ro.served["name"])
     finally:
@@ -349,3 +489,57 @@ def test_a_null_run_on_cpu_moves_nothing(pg_kind, tmp_path, word_tokenizer, tiny
     assert {s["name"] for s in served} == {"pol-s0000"}  # the same tensors keep the name they were served under
     unchanged = json.loads((folder.round(2) / "next.json").read_text(encoding="utf-8"))["unchanged_from"]
     assert unchanged.endswith("002/adapter")
+
+
+TIMING = {"seconds", "memory", "waited", "after_rolled", "swap_s", "load_s", "elapsed"}  # when, not what
+
+
+def timeless(value):
+    """A record without its timings."""
+    if isinstance(value, dict):
+        return {k: timeless(v) for k, v in value.items() if k not in TIMING}
+    if isinstance(value, list):
+        return [timeless(v) for v in value]
+    return value
+
+
+def records(folder, rounds, root):
+    """Every round's records (served, rollout, groups, step, next) without timings, the paths in them under `root`
+    relative, and its adapter's tensor digest."""
+    def read(path):
+        return path.read_text(encoding="utf-8").replace(str(root), "")
+
+    out = []
+    for r in range(rounds):
+        d = folder.round(r)
+        got = {"adapter": rd.tensor_digest(d / "adapter")}
+        for name in ("served.json", "rollout.json", "step.json", "next.json"):
+            if (d / name).exists():
+                got[name] = timeless(json.loads(read(d / name)))
+        got["groups"] = [timeless(json.loads(line)) for line in read(d / "groups.jsonl").splitlines() if line]
+        out.append(got)
+    return out
+
+
+def test_the_overlap_gives_the_bytes_of_waiting_for_each_whole_round(pg_kind, tmp_path, word_tokenizer, tiny_base,
+                                                                     tiny_records):
+    """The same run trained as each group lands, its tries slowed at random so the parts land at other times, and
+    trained once each round is rolled: the same adapter tensors every round, the same records but for their timings,
+    and the same served policy at the end. The overlapped run did add parts before their round was rolled."""
+    rounds, runs, early = 4, {}, []
+    for overlap in (True, False):
+        (tmp_path / str(overlap)).mkdir()
+        folder, log, gaps, _, before, after = run_on_cpu(
+            tmp_path / str(overlap), word_tokenizer, tiny_base, tiny_records, rounds=rounds, lr=0.01, overlap=overlap,
+            slow=0.03 if overlap else 0.0, early=early if overlap else None)
+        runs[overlap] = (records(folder, rounds, tmp_path / str(overlap)), [timeless(rec) for rec in log], gaps,
+                         before, after)
+    with_overlap, without = runs[True], runs[False]
+    assert len(with_overlap[0]) == rounds and with_overlap[0][-1]["step.json"]["updates"] >= 1
+    assert all(rec["step.json"]["streamed"] for rec in with_overlap[0])  # made part by part, not stepped at the end
+    assert with_overlap[0] == without[0] and with_overlap[1] == without[1]
+    assert with_overlap[2:] == without[2:]  # the gaps before each update, and what the served policy passes
+    assert sum(early) >= rounds  # parts trained while their round was still sampled
+    for r, rec in enumerate(with_overlap[0]):  # each group that trains is one part, in draw order
+        trains = [g["task"] for g in rec["groups"] if g["status"] == "mixed"]
+        assert rec["rollout.json"]["parts"] == rec["step.json"]["parts"] == len(trains), r

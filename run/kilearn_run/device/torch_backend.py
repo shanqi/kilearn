@@ -51,6 +51,8 @@ DTYPES = {"fp32": torch.float32, "bf16": torch.bfloat16}
 
 
 class TorchBackend:
+    streams = True  # a step's micro-batches may come a few at a time (begin, accumulate, finish)
+
     def __init__(self, device: str, *, run_options: Mapping | None = None):
         """`run_options` is the recipe's record (`RunOptions` fields), when the backend is built for a recipe. Its CUDA
         allocator setting is applied here: CUDA reads it once, when it starts, which is at `load` at the latest. The
@@ -263,6 +265,21 @@ class TorchBackend:
     def _to_device(self, batch: Batch) -> Batch:
         return Batch(batch.input_ids.to(self.device), batch.labels.to(self.device), batch.loss_mask.to(self.device),
                      {k: v.to(self.device) if isinstance(v, torch.Tensor) else v for k, v in batch.fields.items()})
+
+    def begin(self, session: Session, signals: Sequence[Signal], *, max_grad_norm: float | None,
+              gate=None) -> loop.Partial:
+        return loop.begin(session.optimizer, signals, gate=gate, max_grad_norm=max_grad_norm)
+
+    def accumulate(self, session: Session, partial: loop.Partial, micro_batches: Sequence[Batch]) -> None:
+        batches = [self._to_device(b) for b in micro_batches]
+        with self._around_step(session.loaded.model):
+            loop.accumulate(session.loaded.model, session.run, partial, batches)
+
+    def finish(self, session: Session, partial: loop.Partial, *, lr: float) -> StepMetrics:
+        for group in session.optimizer.param_groups:
+            group["lr"] = lr
+        with self._around_step(session.loaded.model):
+            return loop.finish(session.loaded.model, session.run, partial, session.optimizer)
 
     def step(self, session: Session, micro_batches: Sequence[Batch], signals: Sequence[Signal], *,
              max_grad_norm: float | None, lr: float, gate=None) -> StepMetrics:

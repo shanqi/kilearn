@@ -22,8 +22,8 @@ from kilearn import routing as kr
 from kilearn import signals as ks
 from kilearn.signals import Batch, Signal, check_batch, check_fields, check_finite
 
-__all__ = ["MismatchRefused", "Run", "StepMetrics", "check_gate", "check_head_chunk", "clip_and_quarantine", "scores",
-           "start", "step", "step_loss", "token_logprobs", "train"]
+__all__ = ["MismatchRefused", "Partial", "Run", "StepMetrics", "accumulate", "begin", "check_gate", "check_head_chunk",
+           "clip_and_quarantine", "finish", "scores", "start", "step", "step_loss", "token_logprobs", "train"]
 
 
 @dataclass(frozen=True)
@@ -427,7 +427,8 @@ def _normaliser(signal: Signal, weights: Sequence[dict], groups: Sequence[torch.
 
 def step_loss(model: nn.Module, micro_batches: Sequence[Batch], signals: Sequence[Signal],
               params: kp.Whole = kp.Full(), precision: str = "fp32", packing: bool = False, *,
-              totals: dict | None = None, start: dict | None = None, head_chunk: int | None = None) -> dict:
+              totals: dict | None = None, start: dict | None = None, head_chunk: int | None = None,
+              partial: Partial | None = None) -> dict:
     """Run forward and backward over one optimizer step. The one visible place loss is aggregated.
 
     Each signal is normalised by its own total weight over the whole step, counted before the first forward pass,
@@ -446,11 +447,18 @@ def step_loss(model: nn.Module, micro_batches: Sequence[Batch], signals: Sequenc
     `head_chunk` (None: every position, the model's own forward) scores only the positions some signal weighs, the
     output layer applied `head_chunk` rows at a time (the chunked head, above): the same loss and gradients, without
     the batch's [B, T, V] log-softmax held to the backward pass. A run takes it from what admitted it (G9, `start`).
+
+    `partial` is a step whose micro-batches come a few at a time, before its size is known (`Partial`, `begin`,
+    `accumulate`, `finish`): these passes add each signal's raw weighted loss (every denominator 1) and their counts to
+    it, and its `finish` makes the means. No `totals` with it.
     """
     check_head_chunk(head_chunk)
     if not micro_batches:
         raise ValueError("a step needs at least one micro-batch")
     names = [s.name for s in signals]
+    if partial is not None and names != [s.name for s in partial.signals]:
+        raise ValueError(f"a partial step's passes score its own signals {[s.name for s in partial.signals]}, "
+                         f"not {names}")
     against = {getattr(s, "against", None) for s in signals if getattr(s, "reference", None) is not None}
     if "start" in against and start is None:
         raise ValueError("a reference KL against the start needs the run's start (adapters.snapshot, as "
@@ -495,6 +503,8 @@ def step_loss(model: nn.Module, micro_batches: Sequence[Batch], signals: Sequenc
                     raise ValueError(f"signal {name!r} weights a position of a packed row whose label lies in the next "
                                      "segment: a sequence's last position predicts nothing of its own")
     own = {s.name: _normaliser(s, weights, groups, n) for s in signals}
+    if partial is not None:  # the step's size is not known yet: raw sums now (every denominator 1), means at finish()
+        totals = partial._count(own, n, given=totals)
     if totals is None:
         totals = own
     else:
@@ -525,6 +535,8 @@ def step_loss(model: nn.Module, micro_batches: Sequence[Batch], signals: Sequenc
                 if callable(getattr(s, "mismatch", None)) and totals[s.name].any()}
     teacher_at = sorted({s.temperature for s in signals if getattr(s, "temperature", None) is not None})
     replayed: dict = {}
+    if partial is not None:  # these passes add to what the step's earlier ones summed, counted and measured
+        sums, masked, measured, replayed = partial.sums, partial.masked, partial.measured, partial.replayed
     # A signal that declares `reference` (ReferenceKL) is given the policy's and the reference's scores. The reference
     # is scored only when one is present and has weight this step, so a step without one is the step it always was.
     forms = {s.reference for s in signals if getattr(s, "reference", None) is not None and totals[s.name].any()}
@@ -593,14 +605,30 @@ def step_loss(model: nn.Module, micro_batches: Sequence[Batch], signals: Sequenc
                     loss = loss + (weighted / torch.where(denominator > 0, denominator, 1.0).to(weighted.dtype)).sum()
                 if loss.requires_grad:
                     loss.backward()
-    # A routed slot can have a zero gradient from a masked loss while a neighbor trains. AdamW would still apply
-    # its decay and stored momentum; only grad=None leaves both its parameters and optimizer state untouched.
+    routed = any(kr.ROUTED in b.fields for b in micro_batches)
+    if partial is not None:  # finish() divides by the step's totals, drops what is inactive and makes the means
+        partial.passes += len(micro_batches)
+        partial.routed = partial.routed or routed
+        return {"passes": partial.passes}
+    _drop_inactive(model, params, totals)
+    return _summary(signals, totals, sums, masked, measured, replayed, routed=routed)
+
+
+def _drop_inactive(model: nn.Module, params: kp.Whole, totals: dict) -> None:
+    """A routed slot can have a zero gradient from a masked loss while a neighbor trains. AdamW would still apply its
+    decay and stored momentum; only grad=None leaves both its parameters and optimizer state untouched."""
     active_groups = {g for total in totals.values() for g in (total > 0).nonzero().flatten().tolist()}
     partition_groups = params.partition_groups(model)
     for name, ps in params.partitions(model).items():
         if partition_groups[name] not in active_groups:
             for p in ps:
                 p.grad = None
+
+
+def _summary(signals: Sequence[Signal], totals: dict, sums: dict, masked: dict, measured: dict, replayed: dict, *,
+             routed: bool) -> dict:
+    """A step's report from what its passes summed: each signal's normalised loss, weight, masked weight, the policy
+    gradient's mismatch and the routing it replayed."""
     losses = {}
     for name, total in totals.items():
         active = total > 0
@@ -611,7 +639,7 @@ def step_loss(model: nn.Module, micro_batches: Sequence[Batch], signals: Sequenc
         caps = {s.name: getattr(s, "cap", None) for s in signals}
         out["mismatch"] = {name: ks.mismatch_summary(m, truncation=caps[name] is not None)
                            for name, m in measured.items()}
-    if any(kr.ROUTED in b.fields for b in micro_batches):  # a step without a recording returns what it always did
+    if routed:  # a step without a recording returns what it always did
         out["routing"] = kr.summary(replayed)
     return out
 
@@ -771,6 +799,13 @@ def step(model: nn.Module, run: Run, micro_batches: Sequence[Batch], signals: Se
     optimizer.zero_grad(set_to_none=True)
     out = step_loss(model, micro_batches, signals, run.params, run.precision, run.packing, totals=totals,
                     start=run.reference_start, head_chunk=run.head_chunk)
+    return _update(model, run, out, optimizer, max_grad_norm=max_grad_norm, gate=gate)
+
+
+def _update(model: nn.Module, run: Run, out: dict, optimizer: torch.optim.Optimizer, *,
+            max_grad_norm: float | None, gate: ks.MismatchGate | None) -> StepMetrics:
+    """A step's gradients made (`out` is what step_loss reported): the gate, clipping and quarantine, the update and
+    the step count."""
     mismatch = out.get("mismatch", {})
     if gate is not None:
         failures = gate.failures(mismatch)
@@ -783,6 +818,121 @@ def step(model: nn.Module, run: Run, micro_batches: Sequence[Batch], signals: Se
                           masked=out["masked"], mismatch=mismatch, routing=out.get("routing", {}))
     run.next_step += 1
     return metrics
+
+
+class Partial:
+    """One optimizer step whose micro-batches come a few at a time, before the step's size is known: `begin`, then
+    `accumulate` as each few come, then `finish`. A trainer can then run the forward and backward passes of a step's
+    first rows while its last ones are still being made (an RL round's groups, as each is sampled).
+
+    Each signal is normalised by its total weight over the whole step, as in `step`; the total is known only at the
+    end, so the passes add each signal's raw weighted loss (every denominator 1) and its weight, and `finish` divides
+    the summed gradients by the total. In exact arithmetic that is `step`'s gradient over the same micro-batches; in
+    floating point it is rounded once at the end instead of at each token, and summed in the order the micro-batches
+    came. The same micro-batches in the same order give the same bytes however long apart they came.
+
+    One division is exact only when it is every signal's: every signal that has weight must have the same total (one
+    aggregation, by token or by sequence, over one weight, such as a policy gradient and its reference KL), and the
+    parameters one normalisation group (an adapter or the whole model, not a bank). Anything else is refused before the
+    forward pass of the call that shows it, or at `finish` before anything moves."""
+
+    def __init__(self, signals: Sequence[Signal], *, gate: ks.MismatchGate | None = None,
+                 max_grad_norm: float | None = None):
+        check_max_grad_norm(max_grad_norm)
+        check_gate(gate, signals)
+        for s in signals:
+            if s.aggregation not in ("token", "sequence"):
+                raise ValueError(f"signal {s.name!r}: a step made a few micro-batches at a time divides by its total "
+                                 f"weight at the end, which holds for aggregation by token or by sequence, not "
+                                 f"{s.aggregation!r} (its denominator counts positions without weight too)")
+        self.signals, self.gate, self.max_grad_norm = tuple(signals), gate, max_grad_norm
+        self.totals = {s.name: torch.zeros(1, dtype=torch.float64) for s in signals}
+        # What the passes add into, as step_loss makes them for a whole step; `measured` holds every policy gradient,
+        # and finish() keeps those with weight.
+        self.sums = {s.name: torch.zeros(1, dtype=torch.float64) for s in signals}
+        self.masked = {s.name: 0.0 for s in signals}
+        self.measured = {s.name: torch.zeros(6, dtype=torch.float64) for s in signals
+                         if callable(getattr(s, "mismatch", None))}
+        self.replayed: dict = {}
+        self.passes, self.routed, self.finished = 0, False, False
+
+    def _count(self, own: dict, n: int, *, given: dict | None) -> dict:
+        """Add one call's weights (step_loss's `own`) to the step's totals; the call's denominators: 1 for a signal
+        with weight in it, 0 (skipped, as `step` skips a signal without weight) for one without."""
+        if self.finished:
+            raise ValueError("this step is finished: begin another")
+        if given is not None:
+            raise ValueError("a step made a few micro-batches at a time counts its own totals: give no totals")
+        if n != 1:
+            raise ValueError(f"these micro-batches hold {n} normalisation groups (an adapter bank's): a step made a "
+                             "few micro-batches at a time divides by one total at its end, which holds for one group "
+                             "only")
+        weighed = {name: t for name, t in own.items() if t.any()}
+        first = next(iter(weighed.values()), None)
+        if any(not torch.equal(t, first) for t in weighed.values()):
+            raise ValueError(f"the signals' weights differ in these micro-batches "
+                             f"{ {name: float(t.sum()) for name, t in weighed.items()} }: one division at the end is "
+                             "exact only when every signal with weight has the same total")
+        for name, t in own.items():
+            self.totals[name] += t
+        return {name: (t > 0).to(torch.float64) for name, t in own.items()}
+
+
+def begin(optimizer: torch.optim.Optimizer, signals: Sequence[Signal], *, gate: ks.MismatchGate | None = None,
+          max_grad_norm: float | None = None) -> Partial:
+    """A step whose micro-batches come a few at a time (`Partial`), its gradients starting from nothing. `gate` and
+    `max_grad_norm` are `step`'s, checked now and applied at `finish`."""
+    partial = Partial(signals, gate=gate, max_grad_norm=max_grad_norm)
+    optimizer.zero_grad(set_to_none=True)
+    return partial
+
+
+def accumulate(model: nn.Module, run: Run, partial: Partial, micro_batches: Sequence[Batch]) -> None:
+    """The forward and backward passes of some of a step's micro-batches (`begin`), run as `step` runs them: the
+    run's packing, its start for a reference KL against it, its chunked head. A call that raises ends the step (some
+    of its passes may be in it, others not): begin another."""
+    if partial.finished:
+        raise ValueError("this step is finished: begin another")
+    if any(p.requires_grad and p.dtype == torch.float16 for p in model.parameters()):
+        raise ValueError("a step made a few micro-batches at a time sums raw gradients before its one division, which "
+                         "can overflow fp16 parameters' gradients: train them by `step`")
+    groups = set(run.params.partition_groups(model).values())
+    if len(groups) > 1:
+        raise ValueError(f"these parameters have {len(groups)} normalisation groups (an adapter bank): a step made a "
+                         "few micro-batches at a time divides by one total at its end, which holds for one group only")
+    try:
+        step_loss(model, micro_batches, partial.signals, run.params, run.precision, run.packing, partial=partial,
+                  start=run.reference_start, head_chunk=run.head_chunk)
+    except BaseException:  # some of these passes may be summed and counted, others not: the step cannot be finished
+        partial.finished = True
+        raise
+
+
+def finish(model: nn.Module, run: Run, partial: Partial, optimizer: torch.optim.Optimizer) -> StepMetrics:
+    """The step `begin` started, once its last micro-batch is in: the summed gradients divided by the step's total
+    weight, then as `step`: the gate (MismatchRefused, nothing moved), clipping and quarantine, the update and the
+    step count."""
+    if partial.finished:
+        raise ValueError("this step is finished: begin another")
+    if not partial.passes:
+        raise ValueError("a step needs at least one micro-batch")
+    weighed = [t for t in partial.totals.values() if t.any()]
+    if any(not torch.equal(t, weighed[0]) for t in weighed[1:]):
+        optimizer.zero_grad(set_to_none=True)
+        raise ValueError(f"the signals' total weights differ "
+                         f"{ {name: float(t.sum()) for name, t in partial.totals.items()} }: one division at the end "
+                         "is exact only when every signal with weight has the same total; nothing moved")
+    partial.finished = True
+    if weighed:
+        total = float(weighed[0][0])
+        for p in model.parameters():
+            if p.grad is not None:
+                p.grad.div_(total)
+    _drop_inactive(model, run.params, partial.totals)
+    measured = {name: m for name, m in partial.measured.items() if partial.totals[name].any()}
+    out = _summary(partial.signals, partial.totals, partial.sums, partial.masked, measured, partial.replayed,
+                   routed=partial.routed)
+    return _update(model, run, out, optimizer, max_grad_norm=partial.max_grad_norm, gate=partial.gate)
 
 
 def train(

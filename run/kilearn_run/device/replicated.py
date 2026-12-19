@@ -224,6 +224,8 @@ def _replica(rank: int, world: int, port: int, device: str, threads: int, conn, 
 class ReplicatedBackend(TorchBackend):
     """`torch:cuda:0,1,2,3`: replica 0 on the first device in this process, one process for each of the others."""
 
+    streams = False  # every replica would hold its share of a step across calls, the totals summed at the end
+
     def __init__(self, devices: Sequence[str], *, run_options=None):
         devices = tuple(devices)
         kinds = {d.split(":")[0] for d in devices}
@@ -423,6 +425,10 @@ class ReplicatedBackend(TorchBackend):
                                            lambda: apply(session, mine, signals, max_grad_norm=max_grad_norm))
         self._replica_memory = memory
         return metrics
+
+    def begin(self, session: Session, signals: Sequence[Signal], *, max_grad_norm: float | None, gate=None):
+        raise ValueError("the replicated backend makes a step from all its micro-batches at once: run a step made a "
+                         "few micro-batches at a time on one process")
 
     @torch.no_grad()
     def evaluate(self, session: Session, batches: Sequence[Batch]) -> list[float]:

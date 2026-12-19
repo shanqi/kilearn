@@ -10,12 +10,16 @@ signal (a mixed group: some tries passed, some failed, under the default rule) o
 - A try is "ok", a "policy_failure" (the policy's own fault, kept in its group as a failure: a timeout, say) or
   "infra" (the server or the environment's programs failed; says nothing about the policy). The environment's
   `outcome(task, episode)` decides where it has one; otherwise an episode error is infra. Infra tries are run again,
-  every slot of the wave at once, up to `infra_retries` times, under the same seed.
+  every infra slot of the group at once, up to `infra_retries` times, under the same seed.
+- The wave's groups settle in draw order, each as soon as its own tries (and their retries) are in, while the rest
+  of the wave runs on: so a group that trains is ready (`on_group`) long before the step ends, and always in the
+  same order. Any try's result depends on its task, slot, seed and policy only, never on when it ran.
 - A group counts only when all K tries are valid; otherwise it is skipped. `signal(task, grades)` gives its status,
   rewards and advantages (`drgrpo` by default: Dr.GRPO, r - mean(r), on mixed groups only).
 - A group that contributes has its tries' calls made into rows (`stages.rows.episode_rows`), each sampled under the
   served policy's model, version and sampling. Any try whose calls are not exact, or that leaves no sampled token,
-  makes the group corrupt: the step stops drawing and `StepTries.corrupt` says why (the trainer refuses the round).
+  makes the group corrupt: the step stops there (the wave's tries not yet started never start) and
+  `StepTries.corrupt` says why (the trainer refuses the round).
   With `routing`, a call that comes back without usable routing is left out of the rows and counted, not corrupt;
   the step is corrupt at its end when more than `routing_left_out` of its policy calls were left out so (0 by default:
   any).
@@ -193,7 +197,8 @@ class GroupSampler:
     def collect(self, step: int, policy: Policy, *, stop: threading.Event | None = None,
                 on_group: Callable[[Group], None] | None = None) -> StepTries:
         """The step's groups (module docstring). `stop` ends drawing between waves; `on_group` is called with each
-        group that trains, in draw order, as soon as it is ready."""
+        group that trains, in draw order, as soon as it and every group drawn before it have settled (a group
+        called so may still be followed by a corrupt one: the step is the trainer's only once it has ended)."""
         out = StepTries(step=step)
         t0 = time.monotonic()
         drawn: set[str] = set()
@@ -210,27 +215,26 @@ class GroupSampler:
                 seeds = {t.id: task_seed(self.seed, step, t.id) for t in tasks}
                 futures = {(t.id, k): pool.submit(self._try, t, k, seeds[t.id], policy) for t in tasks
                            for k in range(self.k)}
-                tries = {key: f.result() for key, f in futures.items()}
-                by_id = {t.id: t for t in tasks}
-                for _ in range(self.infra_retries):
-                    again = [key for key, t in tries.items() if t.kind == "infra"]
-                    if not again:
-                        break
-                    retry = {key: pool.submit(self._try, by_id[key[0]], key[1], seeds[key[0]], policy)
-                             for key in again}
-                    for key, f in retry.items():
-                        before = tries[key]
-                        out.bump("infra_retries")
-                        tries[key] = f.result()
-                        tries[key].retried = [*before.retried, before.episode.error or "infra"]
-                        if tries[key].kind != "infra":
-                            out.bump("infra_recovered")
-                for task in tasks:
-                    group = self._group(task, [tries[(task.id, k)] for k in range(self.k)], graduated[task.id],
-                                        step, policy, out)
+                for task in tasks:  # each group in draw order, as soon as its own tries are in
+                    tries = [futures[(task.id, k)].result() for k in range(self.k)]
+                    for _ in range(self.infra_retries):
+                        again = [k for k, t in enumerate(tries) if t.kind == "infra"]
+                        if not again:
+                            break
+                        retry = {k: pool.submit(self._try, task, k, seeds[task.id], policy) for k in again}
+                        for k, f in retry.items():
+                            before = tries[k]
+                            out.bump("infra_retries")
+                            tries[k] = f.result()
+                            tries[k].retried = [*before.retried, before.episode.error or "infra"]
+                            if tries[k].kind != "infra":
+                                out.bump("infra_recovered")
+                    group = self._group(task, tries, graduated[task.id], step, policy, out)
                     out.groups.append(group)
                     if group.status == "corrupt":
                         out.corrupt.extend(group.problems)
+                        for f in futures.values():  # the step ends here: tries not yet started never start
+                            f.cancel()
                         break
                     if group.status == "mixed":
                         mixed += 1

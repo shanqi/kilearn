@@ -373,6 +373,84 @@ def test_a_gated_round_off_policy_is_refused_and_nothing_moves(trainer):
     assert trainer.gate == rl.ks.MismatchGate()
 
 
+def test_a_round_made_part_by_part_is_the_step_on_its_rows_to_rounding(pg_kind, tmp_path, word_tokenizer, tiny_base,
+                                                                        tiny_records):
+    """RLTrainer.begin: a round's rows added a part at a time and the update made at the end, against RLTrainer.step
+    on the same rows from the same start: the same record but for its timings and passes (rows are packed within each
+    part), its loss, gradient norm and mismatch to rounding, and the adapter moved alike."""
+    made = {}
+    for streamed in (True, False):
+        (tmp_path / str(streamed)).mkdir()
+        trainer = rl.RLTrainer(pg_recipe(tmp_path / str(streamed), word_tokenizer, tiny_base),
+                               backend_for("torch:cpu"), records_dir=tiny_records)
+        trainer.gate = rl.ks.MismatchGate()
+        rows = rows_for(trainer)
+        if streamed:
+            update = trainer.begin()
+            assert isinstance(update, rl.RoundUpdate)
+            for part in (rows[:2], rows[2:3], rows[3:]):
+                update.add(part)
+            out = update.finish(lr=1e-2, counts={"calls": 6})
+        else:
+            out = trainer.step(rl.RoundRows(rows, {"calls": 6}), lr=1e-2)
+        made[streamed] = out, lora_state(trainer)
+    (parts, moved), (whole, moved_whole) = made[True], made[False]
+    assert parts["parts"] == 3 and parts["streamed"] is True and parts["forward_passes"] >= whole["forward_passes"]
+    rounding = {"loss", "grad_norm", "mismatch", "gate_calibrated", "seconds", "memory", "forward_passes", "parts",
+                "streamed"}
+    same = {k: v for k, v in whole.items() if k not in rounding}
+    assert {k: v for k, v in parts.items() if k not in rounding} == same
+    assert parts["loss"] == pytest.approx(whole["loss"], rel=1e-5, abs=1e-7)  # here 0 by symmetry, to rounding
+    assert parts["grad_norm"] == pytest.approx(whole["grad_norm"], rel=1e-5)
+    assert parts["mismatch"].keys() == whole["mismatch"].keys()
+    for key, value in whole["mismatch"].items():  # on-policy, all rounding (None where the form makes none)
+        assert parts["mismatch"][key] == (value if value is None else pytest.approx(value, rel=1e-5, abs=1e-6)), key
+    for n, p in moved_whole.items():
+        torch.testing.assert_close(moved[n], p, rtol=0, atol=1e-5, msg=n)
+
+
+def test_a_gated_round_made_part_by_part_and_refused_moves_nothing(trainer):
+    from kilearn import loop
+
+    trainer.gate = rl.ks.MismatchGate()
+    rows = rows_for(trainer)
+    for r in rows:
+        r.sampler_logprobs = [lp - 0.1 for lp in r.sampler_logprobs]
+    before = lora_state(trainer)
+    update = trainer.begin()
+    for part in (rows[:3], rows[3:]):
+        update.add(part)
+    with pytest.raises(loop.MismatchRefused, match="refused before its update"):
+        update.finish(lr=1e-2)
+    assert all(torch.equal(before[n], p) for n, p in lora_state(trainer).items())
+    assert trainer.steps == 0 and trainer.session.run.next_step == 0 and not trainer.session.optimizer.state
+    with pytest.raises(ValueError, match="finished or discarded"):
+        update.add(rows[:1])
+
+
+def test_a_trainer_that_cannot_make_a_round_part_by_part_steps_on_its_whole_rows(pg_kind, tmp_path, word_tokenizer,
+                                                                                  tiny_base, tiny_records):
+    """Constant aggregation divides by every position, weighed or not: its round is held and stepped at the end
+    (WholeRound), the same bytes as RLTrainer.step."""
+    moved = []
+    for held in (True, False):
+        (tmp_path / str(held)).mkdir()
+        trainer = rl.RLTrainer(pg_recipe(tmp_path / str(held), word_tokenizer, tiny_base), backend_for("torch:cpu"),
+                               records_dir=tiny_records, aggregation="constant")
+        rows = rows_for(trainer)
+        if held:
+            update = trainer.begin()
+            assert isinstance(update, rl.WholeRound)
+            for part in (rows[:2], rows[2:]):
+                update.add(part)
+            out = update.finish(lr=1e-2)
+            assert out["parts"] == 2 and out["streamed"] is False
+        else:
+            trainer.step(rl.RoundRows(rows, {}), lr=1e-2)
+        moved.append(lora_state(trainer))
+    assert all(torch.equal(moved[0][n], moved[1][n]) for n in moved[0])
+
+
 def test_the_tis_form_needs_its_cap_and_a_gate_is_a_mismatch_gate(tmp_path, word_tokenizer, tiny_base, tiny_records):
     recipe = pg_recipe(tmp_path, word_tokenizer, tiny_base)
     with pytest.raises(ValueError, match="needs pg_cap"):
