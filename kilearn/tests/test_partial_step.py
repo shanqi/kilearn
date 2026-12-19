@@ -1,6 +1,7 @@
 """T0: a step made a few micro-batches at a time (loop.begin, accumulate, finish). The same micro-batches in the same
 order give the same bytes however they are split into calls, the step's gradient to rounding, and every step that
-one division at the end could not make exactly is refused before anything moves."""
+one division at the end could not make exactly is refused before anything moves. Processes that share one step's
+micro-batches (finish(reduce=)) make one update, the same in each, the one-process step's to rounding."""
 
 import pytest
 import torch
@@ -10,7 +11,7 @@ from kilearn import loop
 from kilearn import model as km
 from kilearn import signals as ks
 
-from kilearn.testing import VOCAB
+from kilearn.testing import VOCAB, finish_shared
 
 pytestmark = pytest.mark.t0
 
@@ -244,3 +245,101 @@ def test_fp16_trainable_parameters_are_refused(config):
     partial = loop.begin(opt, PG_KL)
     with pytest.raises(ValueError, match="fp16"):
         loop.accumulate(model, run, partial, batches[:1])
+
+
+# --- several processes sharing a step (finish(reduce=)): copies of the run stand in for the processes, and
+# kilearn.testing.finish_shared for the collective (each finishes in a thread of its own, summing their tensors).
+
+
+def _shared(config, shares, gate=None, only=None, optimizer="adamw", tamper=None):
+    """One step whose micro-batches two processes share (`shares`: which of the five each runs, in its calls);
+    each process's run, optimizer and what its finish returned or raised."""
+    procs = []
+    for calls in shares:
+        model, run, opt, batches = _run(config, optimizer)
+        partial = loop.begin(opt, PG_KL, gate=gate, max_grad_norm=1.0)
+        for call in calls:
+            loop.accumulate(model, run, partial, [batches[i] for i in call])
+        if tamper is not None:
+            tamper(partial)
+        procs.append({"model": model, "run": run, "opt": opt, "partial": partial, "grads": _recorded(model, opt)
+                      if optimizer == "record" else None})
+    out = finish_shared([(p["model"], p["run"], p["partial"], p["opt"]) for p in procs], only=only)
+    return procs, out
+
+
+def test_two_processes_sharing_a_step_make_the_one_process_step_to_rounding_and_the_same_update(config):
+    """Micro-batches 0, 2, 4 in one process (in two calls) and 1, 3 in the other: both make the same update, bytes
+    for bytes, and it is the one-process step to rounding (the gradient each is given, every metric)."""
+    model, run, opt, batches = _run(config)
+    by_step = _recorded(model, opt)
+    stepped = loop.step(model, run, batches, PG_KL, opt, max_grad_norm=1.0)
+    procs, out = _shared(config, [[[0, 2], [4]], [[1, 3]]], optimizer="record")
+    assert all(isinstance(m, loop.StepMetrics) for m in out), out
+    assert out[0] == out[1]
+    a, b = procs[0]["grads"], procs[1]["grads"]
+    assert a.keys() == b.keys() == by_step.keys() and all(torch.equal(a[n], b[n]) for n in a)
+    for n, g in by_step.items():
+        torch.testing.assert_close(a[n], g, rtol=1e-4, atol=1e-6 * float(g.abs().max()) + 1e-12, msg=n)
+    made = out[0]
+    assert made.weight == stepped.weight and made.masked == stepped.masked and made.step == stepped.step
+    assert made.loss == pytest.approx(stepped.loss, rel=1e-5)
+    assert made.grad_norm == pytest.approx(stepped.grad_norm, rel=1e-5)
+    assert made.mismatch["pg"]["tokens"] == stepped.mismatch["pg"]["tokens"]
+    for key, value in stepped.mismatch["pg"].items():
+        assert made.mismatch["pg"][key] == pytest.approx(value, rel=1e-5, abs=1e-9), key
+    assert all(p["run"].next_step == 1 for p in procs)
+
+
+def test_a_process_with_no_micro_batch_takes_the_others_step_exactly(config):
+    """All five micro-batches in one process, none in the other: the sum adds zeros, so both hold the one-process
+    step's bytes (weights and optimizer state), the process that ran nothing included."""
+    model, run, opt, batches = _run(config)
+    alone = _by_parts(model, run, opt, batches, (5,), max_grad_norm=1.0)
+    w, s = _state(model, opt)
+    procs, out = _shared(config, [[[0, 1, 2, 3, 4]], []])
+    assert out[0] == out[1] == alone
+    for p in procs:
+        w2, s2 = _state(p["model"], p["opt"])
+        assert all(torch.equal(w[n], w2[n]) for n in w)
+        assert s.keys() == s2.keys() and all(torch.equal(s[n][k], s2[n][k]) for n in s for k in s[n])
+
+
+def test_negative_control_processes_that_sum_gradients_but_not_weights_differ(config):
+    """Each process dividing the summed gradient by its own share's weight (the counts left unsummed) is visibly not
+    the step, and the two processes no longer agree, so the comparisons above could see it."""
+    model, run, opt, batches = _run(config)
+    by_step = _recorded(model, opt)
+    loop.step(model, run, batches, PG_KL, opt, max_grad_norm=1.0)
+    procs, out = _shared(config, [[[0, 2, 4]], [[1, 3]]], only=2, optimizer="record")
+    a, b = procs[0]["grads"], procs[1]["grads"]
+    rel = max(float((a[n] - g).norm() / g.norm()) for n, g in by_step.items() if g.norm() > 0)
+    assert rel > 1e-2 and any(not torch.equal(a[n], b[n]) for n in a)
+
+
+def test_a_gate_refuses_a_shared_step_in_every_process_and_nothing_moves(config):
+    tight = ks.MismatchGate(ratio=1e-9, kl=1e-9, std=1e-9, truncated=1e-9, multiple=None)
+    model, _, opt, _ = _run(config)
+    before, _ = _state(model, opt)
+    procs, out = _shared(config, [[[0, 2, 4]], [[1, 3]]], gate=tight)
+    assert all(isinstance(e, loop.MismatchRefused) for e in out), out
+    for p in procs:
+        after, state = _state(p["model"], p["opt"])
+        assert all(torch.equal(before[n], after[n]) for n in before) and not state and p["run"].next_step == 0
+        assert all(q.grad is None for q in p["model"].parameters())
+        with pytest.raises(ValueError, match="finished"):  # summed once: finishing again would count it twice
+            loop.finish(p["model"], p["run"], p["partial"], p["opt"], reduce=lambda tensors: None)
+
+
+def test_a_shared_step_refused_before_its_update_is_finished_in_every_process(config):
+    """Totals that differ over the step are found once summed, in every process, and nothing moves; the step cannot
+    be finished again, which would sum its shares a second time."""
+    def kl_alone(partial):  # as a part weighed by the KL alone would leave them
+        partial.totals["kl_ref"] += 1.0
+
+    procs, out = _shared(config, [[[0, 2, 4]], [[1, 3]]], tamper=kl_alone)
+    assert all(isinstance(e, ValueError) and "total weights differ" in str(e) for e in out), out
+    for p in procs:
+        assert p["run"].next_step == 0 and all(q.grad is None for q in p["model"].parameters())
+        with pytest.raises(ValueError, match="finished"):
+            loop.finish(p["model"], p["run"], p["partial"], p["opt"], reduce=lambda tensors: None)

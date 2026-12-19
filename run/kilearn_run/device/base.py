@@ -71,8 +71,7 @@ class Backend(Protocol):
 
     def begin(self, session: Session, signals: Sequence[Signal], *, max_grad_norm: float | None, gate=None):
         """One optimizer step whose micro-batches come a few at a time (kilearn's `loop.begin`): `accumulate` each few
-        as they come, then `finish`. Only a backend whose `streams` is true makes one; another (a replicated one)
-        refuses it here."""
+        as they come, then `finish`. Only a backend whose `streams` is true makes one; another refuses it here."""
         ...
 
     def accumulate(self, session: Session, partial, micro_batches: Sequence[Batch]) -> None:
@@ -82,6 +81,16 @@ class Backend(Protocol):
     def finish(self, session: Session, partial, *, lr: float) -> StepMetrics:
         """The step `begin` started, made at `lr` once its last micro-batch is in (kilearn's `loop.finish`): the same
         gradient as `step` over all of them, divided by the step's total weight once at the end."""
+        ...
+
+    def discard(self, session: Session, partial) -> None:
+        """Drop the step `begin` started without making it: its gradients go, nothing moved."""
+        ...
+
+    def share(self, session: Session) -> None:
+        """What a caller changed in the session outside a step (a start adapter loaded into its model, the KL reference
+        it took, `Run.reference_start`) made every copy's: a no-op on one process; a replicated backend copies replica
+        0's to the other replicas."""
         ...
 
     def evaluate(self, session: Session, batches: Sequence[Batch]) -> list[float]:

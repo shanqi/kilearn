@@ -1,14 +1,17 @@
 """Deterministic tiny-model helpers shared by tests and the onboarding CLI."""
 
 import struct
+import threading
 
 import torch
 from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
 
+from kilearn import loop
 from kilearn import model as km
 from kilearn import w2
 
-__all__ = ["WORD_LEVEL_WORDS", "tiny_config", "two_bit_start", "word_level_tokenizer", "write_ternary_gguf"]
+__all__ = ["WORD_LEVEL_WORDS", "finish_shared", "tiny_config", "two_bit_start", "word_level_tokenizer",
+           "write_ternary_gguf"]
 
 
 VOCAB = 256
@@ -246,3 +249,42 @@ def two_bit_start(teacher_dir, out, *, tables: bool = False, offset_bits: int = 
     onboard.install(teacher, precision, seed=seed, offsets=offset_start)
     saved = ck.save(teacher, out, precision=precision, parent=manifest["digest"], step=0)
     return {"teacher_digest": manifest["digest"], "precision": precision, "artifact": str(out), "digest": saved["digest"]}
+
+
+def finish_shared(steps, *, only: int | None = None, timeout: float = 120.0) -> list:
+    """`loop.finish(reduce=)` for in-process stand-ins of processes that share one step: `steps` is a list of
+    (model, run, partial, optimizer), one a process, each finished in a thread of its own with a reduce that sums every
+    one's tensors in place, the same sum (in rank order) on each, as an all-reduce does. Returns what each finish
+    returned or raised. `only` (a negative control) sums the first `only` tensors and leaves the rest each one's own."""
+    n = len(steps)
+    slots: list = [None] * n
+    barrier = threading.Barrier(n, timeout=timeout)
+
+    def reduce_for(rank):
+        def summed(tensors):
+            slots[rank] = [t.clone() for t in tensors]
+            barrier.wait()
+            for i, t in enumerate(tensors):
+                if only is None or i < only:
+                    total = slots[0][i].clone()
+                    for other in slots[1:]:
+                        total += other[i]
+                    t.copy_(total)
+            barrier.wait()
+        return summed
+
+    out: list = [None] * n
+
+    def finish(rank):
+        model, run, partial, optimizer = steps[rank]
+        try:
+            out[rank] = loop.finish(model, run, partial, optimizer, reduce=reduce_for(rank))
+        except BaseException as error:  # noqa: BLE001 - what each process raised is its result
+            out[rank] = error
+
+    threads = [threading.Thread(target=finish, args=(rank,), daemon=True) for rank in range(n)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout)
+    return out

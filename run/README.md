@@ -249,12 +249,15 @@ a reward and an advantage), `collate` and `pack` into kilearn batches, and `RLTr
 LoRA adapter with its optimizer across rounds. Turning a rollout system's own records into rows is the caller's. Its
 `pg_form` picks the policy gradient's form ("masked", "ppo" with `pg_band`, "tis" with `pg_cap`), and `gate` (a
 `kilearn.signals.MismatchGate`) refuses a round whose trainer sits too far from its sampler before anything moves,
-tightened once to the first passing round's own measurement. Each round reports what it measured (`mismatch`). The
-replicated backend refuses a gate. A row may carry its sampler's routing (`Row.routing`, the experts a mixture-of-experts
-sampler chose at each position it ran forward); a step and the trainer's scoring replay it (`kilearn.routing`), on all
-of a step's rows or none, and the round reports how many positions it replayed and where the trainer would have chosen
-other experts (`routing`). `RLTrainer.soup` writes the weighted mean of saved adapters' updates, such as the run's own
-rounds, as one adapter (`kilearn.adapters.soup`), from the model it holds, which then trains on as it was.
+tightened once to the first passing round's own measurement. Each round reports what it measured (`mismatch`). On the
+replicated backend a whole step (`step`) takes one signal and refuses a gate; a round made a part at a time
+(`RLTrainer.begin`, what `rl.rounds.train_rounds` makes) takes a KL beside the policy gradient and the gate there too,
+and the trainer shares its start adapter and KL reference with every replica (`share`). A row may carry its sampler's
+routing (`Row.routing`, the experts a mixture-of-experts sampler chose at each position it ran forward); a step and the
+trainer's scoring replay it (`kilearn.routing`), on all of a step's rows or none, and the round reports how many
+positions it replayed and where the trainer would have chosen other experts (`routing`). `RLTrainer.soup` writes the
+weighted mean of saved adapters' updates, such as the run's own rounds, as one adapter (`kilearn.adapters.soup`), from
+the model it holds, which then trains on as it was.
 
 `kilearn_run.testing` holds the helpers kilearn-run's own tests share (a valid recipe and its variants, the copy task, a
 bf16 base, an admission through gated support records); it is part of the package, as `kilearn.testing` is of kilearn's.
@@ -278,12 +281,13 @@ bf16 base, an admission through gated support records); it is part of the packag
 ## Backends (`kilearn_run.device`)
 
 A backend owns where and how kilearn's step runs, never what it computes (`base.Backend`: `facts`, `load`, `prepare`,
-`step`, `evaluate`, `save`, `synchronize`, `release`, `memory`). `backend_for(name)` builds the one a recipe names:
+`step`, `evaluate`, `save`, `synchronize`, `release`, `memory`; a step a few micro-batches at a time, where `streams`:
+`begin`, `accumulate`, `finish`, `discard`; `share`). `backend_for(name)` builds the one a recipe names:
 
 | Name | Backend |
 |---|---|
 | `torch:cpu`, `torch:mps`, `torch:cuda[:N]` | `torch_backend.TorchBackend`: kilearn's loop on one PyTorch device |
-| `torch:cuda:0,1,...` | `replicated.ReplicatedBackend`: a process per device, each running kilearn's `step_loss` on its share of a step's forward passes, one weighted all-reduce a step; the step is the one-process step, and the replicas' parameters are compared before every save |
+| `torch:cuda:0,1,...` | `replicated.ReplicatedBackend`: a process per device, each running kilearn's `step_loss` on its share of a step's forward passes, one weighted all-reduce a step; the step is the one-process step, and the replicas' parameters are compared before every save. A step a few micro-batches at a time shares each call's passes out the same way, and sums the replicas' shares at `finish` (kilearn's `loop.finish(reduce=)`) |
 | `mlx` | refused: a recipe may name it, and it has no passing conformance record yet |
 
 - **`load`** is kilearn's strict load in the stored dtypes (`checkpoint.load(stored_dtypes=True)`): a base stored in bf16

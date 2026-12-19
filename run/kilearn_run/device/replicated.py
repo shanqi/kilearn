@@ -16,6 +16,15 @@ evaluation is shared out too, saving is replica 0's alone.
 A step is two acknowledged phases, `accumulate` and `apply`. The collective is inside `apply`, which every replica
 enters only after all of them have reported a gradient, so a replica that fails in its forward or backward pass
 (out of memory, say) is reported with its traceback while the others wait for a command, not for a peer.
+
+A step can also come a few micro-batches at a time (`begin`, `accumulate`, `finish`; kilearn's `loop.Partial`):
+each call's passes are shared out as a step's are, every replica adds its share's raw weighted sums to its own
+Partial, and `finish` sums the replicas' Partials (`loop.finish(reduce=)`) before the one division. Every replica then
+holds the step's sums and makes kilearn's one-process `finish` from them, the gate, clipping and update included, so
+this step takes what a step on one process takes: several signals of one weight (a policy gradient and its KL) and a
+mismatch gate. Each call is acknowledged by every replica before the next, and `finish`'s collective is entered only
+when every call was, as above. What a caller sets in replica 0 outside a step (a start adapter loaded into it, the KL
+reference taken from it) reaches the others through `share`.
 """
 
 from __future__ import annotations
@@ -34,6 +43,7 @@ from typing import Mapping, Sequence
 
 import torch
 import torch.distributed as dist
+from kilearn import adapters as ka
 from kilearn import loop
 from kilearn.loop import StepMetrics
 from kilearn.signals import Batch, Signal
@@ -133,6 +143,39 @@ def adopt(session: Session) -> None:
             offset += p.numel()
 
 
+def share(session: Session, names: Sequence[str] | None) -> None:
+    """Every replica takes replica 0's trainable parameters and its KL reference (`Run.reference_start`, the tensors
+    `names`, or None for none). A replica makes its reference's tensors from its own adapter (the same names and
+    shapes) and takes replica 0's values into them."""
+    adopt(session)
+    run = session.run
+    if names is None:
+        run.reference_start = None
+        return
+    if dist.get_rank() == 0:
+        reference = run.reference_start
+    else:
+        reference = ka.snapshot(session.loaded.model)
+        if sorted(reference) != list(names):
+            raise ReplicaError(f"replica {dist.get_rank()}'s adapter has other tensors than replica 0's reference")
+    device = _trainable(session)[0].device
+    flat = torch.cat([reference[n].detach().flatten().float().to(device) for n in names])
+    dist.broadcast(flat, src=0)
+    offset = 0
+    with torch.no_grad():
+        for n in names:
+            t = reference[n]
+            t.copy_(flat[offset:offset + t.numel()].view_as(t))
+            offset += t.numel()
+    run.reference_start = reference
+
+
+def _summed(tensors: list[torch.Tensor]) -> None:
+    """kilearn's `finish(reduce=)` over the replicas: each tensor summed in place, the same sum on every replica."""
+    for tensor in tensors:
+        dist.all_reduce(tensor)
+
+
 def fingerprint(session: Session) -> list:
     """What must be equal on every replica: the count, the sum and the sum of squares of the trainable parameters
     in float64, and the next step. The sums are taken where the parameters are, so two numbers cross to the host and
@@ -194,9 +237,32 @@ def _replica(rank: int, world: int, port: int, device: str, threads: int, conn, 
         backend.synchronize()
         return backend.memory()
 
+    def begin(signals, gate, max_grad_norm):
+        held["partial"] = None
+        held["partial"] = backend.begin(held["session"], signals, max_grad_norm=max_grad_norm, gate=gate)
+
+    def add(batches):
+        if batches:  # a call with fewer passes than replicas leaves some with none
+            backend.accumulate(held["session"], held["partial"], batches)
+            backend.synchronize()  # its passes done (or failed) before it answers
+
+    def finished(lr):
+        partial = held.pop("partial")
+        try:
+            backend.finish(held["session"], partial, lr=lr, reduce=_summed)
+        finally:
+            backend.synchronize()
+        return backend.memory()
+
+    def discard():
+        partial = held.pop("partial", None)
+        if partial is not None:
+            backend.discard(held["session"], partial)
+
     commands = {
         "load": load, "prepare": prepare, "release": release, "apply": applied,
-        "adopt": lambda: adopt(held["session"]),
+        "begin": begin, "add": add, "finish": finished, "discard": discard,
+        "adopt": lambda: adopt(held["session"]), "share": lambda names: share(held["session"], names),
         "fingerprint": lambda: fingerprint(held["session"]),
         "accumulate": lambda batches, signals, lr: accumulate(backend, held["session"], batches, signals, lr=lr),
         "evaluate": lambda batches: [backend.evaluate(held["session"], [b]) for b in batches],
@@ -224,7 +290,7 @@ def _replica(rank: int, world: int, port: int, device: str, threads: int, conn, 
 class ReplicatedBackend(TorchBackend):
     """`torch:cuda:0,1,2,3`: replica 0 on the first device in this process, one process for each of the others."""
 
-    streams = False  # every replica would hold its share of a step across calls, the totals summed at the end
+    streams = True  # a step a few micro-batches at a time: every replica holds its share, summed at `finish`
 
     def __init__(self, devices: Sequence[str], *, run_options=None):
         devices = tuple(devices)
@@ -241,6 +307,7 @@ class ReplicatedBackend(TorchBackend):
                      else "torch:" + ",".join(devices))
         self._workers: list[tuple[int, str, multiprocessing.Process, object]] = []
         self._session: Session | None = None
+        self._partial: loop.Partial | None = None  # the step every replica holds a share of (`begin`)
         self._replica_memory: list[dict] = []
 
     # --- the replicas' processes -------------------------------------------------------------------------------------
@@ -286,7 +353,7 @@ class ReplicatedBackend(TorchBackend):
             if process.is_alive():
                 process.terminate()
             conn.close()
-        self._workers, self._session = [], None
+        self._workers, self._session, self._partial = [], None, None
         if dist.is_initialized():
             dist.destroy_process_group()
 
@@ -415,8 +482,10 @@ class ReplicatedBackend(TorchBackend):
              max_grad_norm: float | None, lr: float, gate=None) -> StepMetrics:
         if gate is not None:
             # every replica would have to refuse together, on the mismatch summed over all of them; not built
-            raise ValueError("the replicated backend has no mismatch gate: run a gated step on one process")
+            raise ValueError("the replicated backend's whole step has no mismatch gate: make the step in parts "
+                             "(begin, accumulate, finish), which takes one, or run it on one process")
         self._held(session)
+        self._partial = None  # its passes zero the gradients a step begun in parts holds
         signals = list(signals)
         parts = [[micro_batches[i] for i in indices] for indices in shares(micro_batches, len(self.devices))]
         mine, theirs = self._everywhere("accumulate", [(part, signals, lr) for part in parts[1:]],
@@ -426,9 +495,65 @@ class ReplicatedBackend(TorchBackend):
         self._replica_memory = memory
         return metrics
 
-    def begin(self, session: Session, signals: Sequence[Signal], *, max_grad_norm: float | None, gate=None):
-        raise ValueError("the replicated backend makes a step from all its micro-batches at once: run a step made a "
-                         "few micro-batches at a time on one process")
+    # --- a step a few micro-batches at a time (module docstring) ---------------------------------------------------
+
+    def begin(self, session: Session, signals: Sequence[Signal], *, max_grad_norm: float | None,
+              gate=None) -> loop.Partial:
+        """kilearn's `loop.begin` on every replica; replica 0's Partial is the caller's handle to the step."""
+        self._held(session)
+        signals = list(signals)
+        self._partial = None
+        partial, _ = self._everywhere(
+            "begin", self._same((signals, gate, max_grad_norm)),
+            lambda: super(ReplicatedBackend, self).begin(session, signals, max_grad_norm=max_grad_norm, gate=gate))
+        self._partial = partial
+        return partial
+
+    def _open(self, session: Session, partial: loop.Partial) -> None:
+        self._held(session)
+        if partial is not self._partial:
+            raise ValueError("this step is not the one the replicas hold (finished, discarded, ended by a replica's "
+                             "failure, or another begun since): begin another")
+
+    def accumulate(self, session: Session, partial: loop.Partial, micro_batches: Sequence[Batch]) -> None:
+        """Some of the step's micro-batches, shared out as `step` shares a step's: each replica adds its share."""
+        self._open(session, partial)
+        parts = [[micro_batches[i] for i in indices] for indices in shares(micro_batches, len(self.devices))]
+        try:
+            self._everywhere("add", [(part,) for part in parts[1:]],
+                             lambda: super(ReplicatedBackend, self).accumulate(session, partial, parts[0])
+                             if parts[0] else None)
+        except BaseException:  # some replicas' passes are in their shares, others' not: the step cannot be finished
+            partial.finished, self._partial = True, None
+            raise
+
+    def finish(self, session: Session, partial: loop.Partial, *, lr: float, reduce=None) -> StepMetrics:
+        """The step, every replica's share summed (`loop.finish(reduce=)`): the same refusal or update on each."""
+        if reduce is not None:
+            raise ValueError("the replicated backend sums its replicas' shares itself: give no reduce")
+        self._open(session, partial)
+        self._partial = None
+        metrics, memory = self._everywhere(
+            "finish", self._same((lr,)),
+            lambda: super(ReplicatedBackend, self).finish(session, partial, lr=lr, reduce=_summed))
+        self._replica_memory = memory
+        return metrics
+
+    def discard(self, session: Session, partial: loop.Partial) -> None:
+        """Drop the step on every replica: their gradients go, nothing moved."""
+        self._held(session)
+        if partial is self._partial:
+            self._partial = None
+            self._everywhere("discard", self._same(), lambda: None)
+        super().discard(session, partial)
+
+    def share(self, session: Session) -> None:
+        """Replica 0's trainable parameters and KL reference copied to every replica (`share`), then checked."""
+        self._held(session)
+        reference = session.run.reference_start
+        names = None if reference is None else sorted(reference)
+        self._everywhere("share", self._same((names,)), lambda: share(session, names))
+        self.fingerprints(session)
 
     @torch.no_grad()
     def evaluate(self, session: Session, batches: Sequence[Batch]) -> list[float]:
@@ -447,7 +572,7 @@ class ReplicatedBackend(TorchBackend):
         return super().save(session, out_dir, **kwargs)
 
     def release(self) -> None:
-        self._session, self._replica_memory = None, []
+        self._session, self._partial, self._replica_memory = None, None, []
         if self._workers:
             self._everywhere("release", self._same(), lambda: None)
         super().release()

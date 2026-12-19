@@ -14,6 +14,7 @@ from kilearn import params as kp
 from kilearn import routing as kr
 from kilearn import signals as ks
 from kilearn.cli import onboard as script
+from kilearn.testing import finish_shared
 
 pytestmark = pytest.mark.t0
 
@@ -285,3 +286,36 @@ def test_a_trained_step_reports_its_routing_in_its_metrics(model):
     metrics = loop.step(model, run, [_batch(ids, moved)], [ks.CrossEntropy()], opt)
     assert metrics.routing == {"positions": 2 * 6 * LAYERS, "differ": differ} and differ >= 0.25
     assert loop.step(model, run, [_batch(ids)], [ks.CrossEntropy()], opt).routing == {}
+
+
+def test_processes_sharing_a_step_report_the_routing_they_replayed_together(model):
+    """Two processes, a micro-batch each, each replaying other experts than the model's own: the shared step's
+    routing report sums theirs, as one process stepping on both micro-batches reports it, and both processes make
+    the same update (`loop.finish(reduce=)`)."""
+    import copy
+
+    signals = [ks.CrossEntropy()]
+    batches = []
+    for seed in (3, 4):
+        ids = _ids(positions=7, seed=seed)
+        batches.append(_batch(ids, _shifted(_own(model, ids[:, :-1]))))
+
+    def started():
+        copied = copy.deepcopy(model)
+        opt = torch.optim.SGD(copied.parameters(), lr=0.01)
+        return copied, loop.start(copied, kp.Full(), "fp32", opt), opt
+
+    one, run, opt = started()
+    want = loop.step(one, run, batches, signals, opt)
+    steps = []
+    for b in batches:
+        copied, run, opt = started()
+        partial = loop.begin(opt, signals)
+        loop.accumulate(copied, run, partial, [b])
+        steps.append((copied, run, partial, opt))
+    got = finish_shared(steps)
+    assert all(isinstance(m, loop.StepMetrics) for m in got), got
+    assert got[0] == got[1]
+    assert want.routing["positions"] == 2 * 2 * 6 * LAYERS and want.routing["differ"] > 0
+    assert got[0].routing == want.routing
+    assert got[0].weight == want.weight and got[0].loss == pytest.approx(want.loss, rel=1e-5)

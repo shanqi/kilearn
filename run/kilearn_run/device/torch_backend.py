@@ -275,11 +275,19 @@ class TorchBackend:
         with self._around_step(session.loaded.model):
             loop.accumulate(session.loaded.model, session.run, partial, batches)
 
-    def finish(self, session: Session, partial: loop.Partial, *, lr: float) -> StepMetrics:
+    def finish(self, session: Session, partial: loop.Partial, *, lr: float, reduce=None) -> StepMetrics:
+        """`reduce`: kilearn's `loop.finish(reduce=)`, for a replica of a step several processes share."""
         for group in session.optimizer.param_groups:
             group["lr"] = lr
         with self._around_step(session.loaded.model):
-            return loop.finish(session.loaded.model, session.run, partial, session.optimizer)
+            return loop.finish(session.loaded.model, session.run, partial, session.optimizer, reduce=reduce)
+
+    def discard(self, session: Session, partial: loop.Partial) -> None:
+        partial.finished = True
+        session.optimizer.zero_grad(set_to_none=True)
+
+    def share(self, session: Session) -> None:
+        """One process holds the only copy of what a caller set: nothing to share."""
 
     def step(self, session: Session, micro_batches: Sequence[Batch], signals: Sequence[Signal], *,
              max_grad_norm: float | None, lr: float, gate=None) -> StepMetrics:

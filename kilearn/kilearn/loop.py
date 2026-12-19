@@ -834,7 +834,11 @@ class Partial:
     One division is exact only when it is every signal's: every signal that has weight must have the same total (one
     aggregation, by token or by sequence, over one weight, such as a policy gradient and its reference KL), and the
     parameters one normalisation group (an adapter or the whole model, not a bank). Anything else is refused before the
-    forward pass of the call that shows it, or at `finish` before anything moves."""
+    forward pass of the call that shows it, or at `finish` before anything moves.
+
+    Several processes can share a step's micro-batches, each holding the same parameters and its own `begin` and
+    `accumulate`: what the passes add is a sum over micro-batches in any grouping, so `finish(reduce=)` sums it over
+    the processes before its one division, and every process then makes the same update."""
 
     def __init__(self, signals: Sequence[Signal], *, gate: ks.MismatchGate | None = None,
                  max_grad_norm: float | None = None):
@@ -908,12 +912,22 @@ def accumulate(model: nn.Module, run: Run, partial: Partial, micro_batches: Sequ
         raise
 
 
-def finish(model: nn.Module, run: Run, partial: Partial, optimizer: torch.optim.Optimizer) -> StepMetrics:
+def finish(model: nn.Module, run: Run, partial: Partial, optimizer: torch.optim.Optimizer, *,
+           reduce: Callable[[list[torch.Tensor]], None] | None = None) -> StepMetrics:
     """The step `begin` started, once its last micro-batch is in: the summed gradients divided by the step's total
     weight, then as `step`: the gate (MismatchRefused, nothing moved), clipping and quarantine, the update and the
-    step count."""
+    step count.
+
+    `reduce`, for a step whose micro-batches several processes shared (`Partial`): a function that sums a list of
+    tensors in place over those processes (`torch.distributed.all_reduce` on each, say), which every one of them calls
+    here together. It is given the gradients and everything the passes counted (weights, sums, masked weight, mismatch,
+    replayed routing, passes); after it each process holds the step's sums, and the rest is the one-process `finish`,
+    the same on every process, refusals included. The step is finished once they are summed, whatever follows."""
     if partial.finished:
         raise ValueError("this step is finished: begin another")
+    if reduce is not None:
+        partial.finished = True  # its sums become the step's: summed again, they would count twice
+        _reduce(model, partial, reduce)
     if not partial.passes:
         raise ValueError("a step needs at least one micro-batch")
     weighed = [t for t in partial.totals.values() if t.any()]
@@ -933,6 +947,51 @@ def finish(model: nn.Module, run: Run, partial: Partial, optimizer: torch.optim.
     out = _summary(partial.signals, partial.totals, partial.sums, partial.masked, measured, partial.replayed,
                    routed=partial.routed)
     return _update(model, run, out, optimizer, max_grad_norm=partial.max_grad_norm, gate=partial.gate)
+
+
+def _reduce(model: nn.Module, partial: Partial, reduce: Callable[[list[torch.Tensor]], None]) -> None:
+    """`finish(reduce=)`: this process's share of the step summed with the others'. The trainable parameters'
+    gradients go as one float32 tensor (a parameter without a gradient here adds zeros) with a count of the processes
+    that had one, so a parameter none of them had a gradient for keeps none, as in one process; what the passes
+    counted goes as one float64 tensor, laid out by the signals' order, the same in every process."""
+    params = [p for p in model.parameters() if p.requires_grad]
+    device = params[0].device if params else torch.device("cpu")
+    grads = torch.cat([p.grad.detach().flatten().float().to(device) if p.grad is not None
+                       else torch.zeros(p.numel(), dtype=torch.float32, device=device) for p in params]) \
+        if params else torch.zeros(0, dtype=torch.float32, device=device)
+    held = torch.tensor([float(p.grad is not None) for p in params], dtype=torch.float32, device=device)
+    names = [s.name for s in partial.signals]
+    measured = [n for n in names if n in partial.measured]
+    report = partial.replayed
+    counted = torch.cat([partial.totals[n].flatten() for n in names] + [partial.sums[n].flatten() for n in names]
+                        + [torch.tensor([partial.masked[n] for n in names], dtype=torch.float64)]
+                        + [partial.measured[n].flatten() for n in measured]
+                        + [torch.tensor([report.get("positions", 0), report.get("differ", 0), partial.passes,
+                                         float(partial.routed)], dtype=torch.float64)])
+    counted = counted.to(device=device if device.type != "mps" else "cpu")  # no float64 on that device
+    reduce([grads, held, counted])
+    offset = 0
+    for p, has in zip(params, held.tolist()):
+        p.grad = grads[offset:offset + p.numel()].view_as(p).to(device=p.device, dtype=p.dtype) if has else None
+        offset += p.numel()
+    counted = counted.cpu()
+    at = 0
+
+    def take(n: int) -> torch.Tensor:
+        nonlocal at
+        at += n
+        return counted[at - n:at].clone()
+
+    for n in names:
+        partial.totals[n] = take(partial.totals[n].numel())
+    for n in names:
+        partial.sums[n] = take(partial.sums[n].numel())
+    partial.masked = dict(zip(names, take(len(names)).tolist()))
+    for n in measured:
+        partial.measured[n] = take(6)
+    positions, differ, passes, routed = take(4).tolist()
+    partial.replayed = {"positions": int(positions), "differ": int(differ)} if report or positions else {}
+    partial.passes, partial.routed = int(passes), bool(routed)
 
 
 def train(
