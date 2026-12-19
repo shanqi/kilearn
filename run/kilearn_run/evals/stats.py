@@ -7,6 +7,8 @@
               tie correction and a continuity correction
   bootstrap   the standard error and percentile interval of a mean difference, resampling questions (or whole
               clusters of questions, which are right or wrong together more often than not) with replacement
+  percentile  the nearest-rank percentile of a list (a latency table's p50 and p95): one of the values, never an
+              interpolation between two
 
 Every function returns full precision; a report rounds. The bootstrap is Python's own generator drawn one index at a
 time, so the same seed gives the same interval on any machine and in any release of numpy.
@@ -19,7 +21,7 @@ import random
 import statistics
 from collections.abc import Hashable, Sequence
 
-__all__ = ["bootstrap", "mcnemar", "wilcoxon"]
+__all__ = ["bootstrap", "mcnemar", "percentile", "wilcoxon"]
 
 ZERO = 1e-12  # a difference this small is no difference; two this close are a tie
 
@@ -122,3 +124,14 @@ def bootstrap(values: Sequence[float], *, clusters: Sequence[Hashable] | None = 
     means.sort()
     a = (1.0 - level) / 2.0
     return statistics.pstdev(means), means[int(a * (resamples - 1))], means[int((1.0 - a) * (resamples - 1))]
+
+
+def percentile(values: Sequence[float], q: float) -> float | None:
+    """The nearest-rank `q` quantile of `values` (0 <= q <= 1): the smallest value that at least a `q` share of them
+    are at or below, the sorted values at ceil(q n) - 1 (the smallest for q at or below 1/n); None for no value."""
+    if not 0.0 <= q <= 1.0:
+        raise ValueError(f"q is a share in [0, 1]: {q}")
+    ordered = sorted(float(v) for v in values)
+    if not ordered:
+        return None
+    return ordered[min(len(ordered) - 1, max(0, math.ceil(q * len(ordered)) - 1))]

@@ -63,3 +63,29 @@ def test_bootstrap_of_values_and_of_clusters():
         stats.bootstrap([1.0, 2.0], clusters=["a"])
     with pytest.raises(ValueError):
         stats.bootstrap([1.0, 2.0], resamples=0)
+
+
+
+def test_percentile_is_the_nearest_rank():
+    assert stats.percentile([], 0.5) is None
+    assert stats.percentile([7], 0.0) == stats.percentile([7], 1.0) == 7.0
+    ten = [10, 1, 9, 2, 8, 3, 7, 4, 6, 5]
+    assert stats.percentile(ten, 0.5) == 5.0  # ceil(5) - 1: the fifth smallest, not 5.5
+    assert stats.percentile(ten, 0.95) == 10.0 and stats.percentile(ten, 0.91) == 10.0
+    assert stats.percentile(ten, 0.9) == 9.0
+    assert stats.percentile(ten, 0.0) == stats.percentile(ten, 0.1) == 1.0 and stats.percentile(ten, 1.0) == 10.0
+    assert stats.percentile([3, 1, 2], 0.5) == 2.0 and stats.percentile([4, 1, 3, 2], 0.5) == 2.0
+    for q in (-0.01, 1.01, 50):
+        with pytest.raises(ValueError):
+            stats.percentile(ten, q)
+
+
+def test_percentile_is_a_value_at_least_q_of_them_reach():
+    rng = random.Random(11)
+    for _ in range(500):
+        values = [rng.choice([0.5, 1, 2, 2, 3.25, 10, 100]) * rng.randint(1, 4) for _ in range(rng.randint(1, 40))]
+        q = rng.choice([0.0, 0.05, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99, 1.0, rng.random()])
+        p = stats.percentile(values, q)
+        assert p in values
+        assert sum(v <= p for v in values) >= q * len(values)  # at least a q share at or below it
+        assert all(sum(v <= x for v in values) < q * len(values) for x in values if x < p)  # and none smaller is
