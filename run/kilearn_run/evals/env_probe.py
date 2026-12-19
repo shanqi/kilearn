@@ -145,7 +145,8 @@ def score(env: Environment, tasks: Sequence[Any], server, adapter_dir: str | Pat
     finally:
         server.unload(alias, missing_ok=True)
     tries.sort(key=lambda t: (t.task, t.slot))
-    family = {env.task_key(t): env.task_family(t) for t in tasks}
+    # By the task's id, as each try names its task (rl.groups.attempt); task_key is a fingerprint of the content.
+    family = {t.id: env.task_family(t) for t in tasks}
     graded = [t for t in tries if t.grade is not None]
     by_family: dict[str, dict[str, Any]] = {}
     for fam in sorted(set(family.values())):
