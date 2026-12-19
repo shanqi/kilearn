@@ -169,7 +169,7 @@ class Part:
         self.kept = self.total = self.spread = self.unplanned = 0
         self.folder = os.environ.get(TIMES) or None
         self.names = {}  # a kept test's node id: its name within its suite, `kilearn/test_x.py::test_y[case]`
-        self.uses = {}  # a kept file: the fixtures its tests use
+        self.uses = {}  # a kept file: the fixtures its tests declare, and the scoped ones they set up
         self.seconds = {}  # a test: its set-up, call and tear-down
         self.fixtures = []  # the costly fixtures of a wider scope, each once per set-up
         self._open = []  # the scoped fixtures being set up: the seconds of the scoped fixtures set up inside each
@@ -211,6 +211,8 @@ class Part:
         if took - inside >= COSTLY:
             self.fixtures.append({"fixture": fixturedef.argname, "scope": fixturedef.scope,
                                   "seconds": round(took - inside, 3), "test": self._test})
+        if self._test is not None:  # a fixture asked for by name inside another is in no test's declared fixtures
+            self.uses.setdefault(self._test.split("::", 1)[0], set()).add(fixturedef.argname)
 
     def pytest_runtest_logreport(self, report):
         name = self.names.get(report.nodeid)

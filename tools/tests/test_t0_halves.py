@@ -244,15 +244,18 @@ spec_plan.loader.exec_module(tp)
 
 @pytest.fixture
 def toy_with_a_shared_fixture(tmp_path):
-    """Six files: three quick ones use a session fixture (two through a module fixture of their own), three slower
-    ones do not."""
+    """Six files: three quick ones use a session fixture, three slower ones do not. Of the quick ones, test_f0 sets it
+    up inside a module fixture's own set-up (`late` asks for it by name, so no test declares it; test_f0 is the first
+    file of its part), test_f1 through a module fixture that declares it (pytest sets it up first), and test_f2
+    directly."""
     (tmp_path / "tests").mkdir()
     (tmp_path / "tests" / "conftest.py").write_text(
         "import time, pytest\n"
         "@pytest.fixture(scope='session')\ndef shared():\n    time.sleep(0.15)\n"
-        "@pytest.fixture(scope='module')\ndef built(shared):\n    time.sleep(0.08)\n", encoding="utf-8")
-    for n in range(6):
-        uses, sleep = (("built" if n < 2 else "shared"), 0.002) if n < 3 else ("", 0.1)
+        "@pytest.fixture(scope='module')\ndef built(shared):\n    time.sleep(0.08)\n"
+        "@pytest.fixture(scope='module')\ndef late(request):\n    request.getfixturevalue('shared')\n"
+        "    time.sleep(0.08)\n", encoding="utf-8")
+    for n, (uses, sleep) in enumerate([("late", 0.002), ("built", 0.002), ("shared", 0.002)] + [("", 0.1)] * 3):
         (tmp_path / "tests" / f"test_f{n}.py").write_text(
             "import time, pytest\n@pytest.mark.parametrize('c', [1, 2])\n"
             f"def test_a(c{', ' + uses if uses else ''}):\n    time.sleep({sleep})\n", encoding="utf-8")
@@ -277,8 +280,9 @@ def test_each_part_keeps_what_its_tests_and_its_shared_fixtures_took_and_the_pla
     tests = [name for r in records[:2] for name in r["tests"]]
     assert sorted(tests) == sorted(f"{toy.name}/test_f{n}.py::test_a[{c}]" for n in range(6) for c in (1, 2))
     shared = [f for r in records[:2] for f in r["fixtures"] if f["fixture"] == "shared"]
-    built = [f for r in records[:2] for f in r["fixtures"] if f["fixture"] == "built"]
-    assert len(built) == 2 and all(0.07 < f["seconds"] < 0.14 for f in built)  # its own 0.08 s, not the shared 0.15 s
+    module = [f for r in records[:2] for f in r["fixtures"] if f["fixture"] in ("built", "late")]
+    assert sorted(f["fixture"] for f in module) == ["built", "late"]
+    assert all(0.07 < f["seconds"] < 0.14 for f in module), module  # its own 0.08 s, not the shared 0.15 s inside it
     assert 1 <= len(shared) <= 2 and all(0.14 < f["seconds"] < 0.3 and f["scope"] == "session" for f in shared)
     quick = [s for r in records for name, s in r["tests"].items() if int(name.split("test_f")[1][0]) < 3]
     assert quick and all(s < 0.05 for s in quick)  # no test carries a fixture's set-up
