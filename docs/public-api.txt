@@ -879,6 +879,7 @@ module kilearn_run.evals.serving
 module kilearn_run.evals.stats
   bootstrap: def kilearn_run.evals.stats.bootstrap(values: 'Sequence[float]', *, clusters: 'Sequence[Hashable] | None' = None, resamples: 'int' = 10000, seed: 'int' = 0, level: 'float' = 0.95) -> 'tuple[float, float, float]'
   mcnemar: def kilearn_run.evals.stats.mcnemar(b: 'int', c: 'int') -> 'float'
+  percentile: def kilearn_run.evals.stats.percentile(values: 'Sequence[float]', q: 'float') -> 'float | None'
   wilcoxon: def kilearn_run.evals.stats.wilcoxon(diffs: 'Sequence[float]', *, exact_up_to: 'int' = 25) -> 'float'
 
 module kilearn_run.evals.text
