@@ -10,7 +10,9 @@ signal (a mixed group: some tries passed, some failed, under the default rule) o
 - A try is "ok", a "policy_failure" (the policy's own fault, kept in its group as a failure: a timeout, say) or
   "infra" (the server or the environment's programs failed; says nothing about the policy). The environment's
   `outcome(task, episode)` decides where it has one; otherwise an episode error is infra. Infra tries are run again,
-  every infra slot of the group at once, up to `infra_retries` times, under the same seed.
+  every infra slot of the group at once, up to `infra_retries` times, under the same seed. A try whose `outcome` or
+  `grade` raised is a "grade_error": counted (`tries_grade_error`), not run again, and its group is skipped as one
+  with an infra try is (`skipped_grade_error`); the step goes on.
 - The wave's groups settle in draw order, each as soon as its own tries (and their retries) are in, while the rest
   of the wave runs on: so a group that trains is ready (`on_group`) long before the step ends, and always in the
   same order. Any try's result depends on its task, slot, seed and policy only, never on when it ran.
@@ -45,7 +47,8 @@ from kilearn_run.stages.rows import Row, episode_rows
 __all__ = ["Curriculum", "Group", "GroupSampler", "Signal", "StepTries", "Try", "attempt", "drgrpo",
            "failure_sample", "task_seed"]
 
-KINDS = ("ok", "policy_failure", "infra")
+KINDS = ("ok", "policy_failure", "infra")  # what an environment's `outcome` may say; "grade_error" is the sampler's
+SKIPPED = ("skipped_infra", "skipped_grade_error", "corrupt")  # group statuses that never train
 
 
 def task_seed(seed: int, step: int, task_id: str) -> int:
@@ -99,8 +102,9 @@ class Curriculum(Protocol):
 
 @dataclass
 class Try:
-    """One try of a task: its slot in the group, seed, episode, grade (None for infra), kind, and the earlier tries of
-    the same slot that failed for infrastructure (their errors)."""
+    """One try of a task: its slot in the group, seed, episode, grade (None for infra and grade_error), kind, the
+    earlier tries of the same slot that failed for infrastructure (their errors), and, for a grade_error, what the
+    environment's outcome or grade raised."""
 
     task: str
     slot: int
@@ -109,23 +113,38 @@ class Try:
     grade: Grade | None
     kind: str
     retried: list[str] = field(default_factory=list)
+    error: str | None = None
 
 
-def attempt(env: Environment, task: Any, slot: int, seed: int, policy: Policy, work_dir: str | Path) -> Try:
+def attempt(env: Environment, task: Any, slot: int, seed: int, policy: Policy, work_dir: str | Path, *,
+            grade_errors: bool = False) -> Try:
     """One try of `task` in `slot` under `seed`: run (an exception is an episode error), classified (the environment's
-    `outcome`, else infra on an error), and graded unless infra; a policy failure never passes."""
+    `outcome`, else infra on an error), and graded unless infra; a policy failure never passes.
+
+    With `grade_errors`, an exception from the environment's `outcome` or `grade` makes the try a "grade_error" (no
+    grade; `Try.error` says what was raised) instead of ending the caller's work; without, it is raised, as before."""
     t0 = time.monotonic()
     try:
         episode = env.run(task, policy, attempt=slot, seed=seed, work_dir=Path(work_dir))
     except Exception as exc:  # noqa: BLE001 - one broken try never ends the step
         episode = Episode(task=task.id, attempt=slot, seed=seed, error=f"{type(exc).__name__}: {exc}",
                           seconds=round(time.monotonic() - t0, 3))
-    kind = env.outcome(task, episode) if hasattr(env, "outcome") else ("infra" if episode.error else "ok")
+    try:
+        kind = env.outcome(task, episode) if hasattr(env, "outcome") else ("infra" if episode.error else "ok")
+    except Exception as exc:
+        if not grade_errors:
+            raise
+        return _grade_error(task, slot, seed, episode, "outcome", exc)
     if kind not in KINDS:
         raise ValueError(f"{env.NAME}.outcome returned {kind!r}, not one of {KINDS}")
     grade = None
     if kind != "infra":
-        grade = env.grade(task, episode)
+        try:
+            grade = env.grade(task, episode)
+        except Exception as exc:
+            if not grade_errors:
+                raise
+            return _grade_error(task, slot, seed, episode, "grade", exc)
         if kind == "policy_failure" and grade.passed:
             grade = Grade(passed=False, reward=grade.reward, failures=[*grade.failures, "policy failure: "
                                                                      f"{episode.error or 'did not finish'}"],
@@ -133,11 +152,16 @@ def attempt(env: Environment, task: Any, slot: int, seed: int, policy: Policy, w
     return Try(task=task.id, slot=slot, seed=seed, episode=episode, grade=grade, kind=kind)
 
 
+def _grade_error(task: Any, slot: int, seed: int, episode: Episode, where: str, exc: Exception) -> Try:
+    return Try(task=task.id, slot=slot, seed=seed, episode=episode, grade=None, kind="grade_error",
+               error=f"{where}: {type(exc).__name__}: {exc}"[:2000])
+
+
 @dataclass
 class Group:
     task: str
     family: str
-    status: str  # mixed, all_pass, all_fail, skipped_infra, corrupt
+    status: str  # mixed, all_pass, all_fail, skipped_infra, skipped_grade_error, corrupt
     tries: list[Try]
     graduated: bool = False
     rewards: list[float] = field(default_factory=list)
@@ -164,10 +188,10 @@ class StepTries:
 
     @property
     def rows(self) -> list[Row]:
-        return [r for g in self.groups if g.status not in ("skipped_infra", "corrupt") for r in g.rows]
+        return [r for g in self.groups if g.status not in SKIPPED for r in g.rows]
 
     def contributing(self) -> list[Group]:
-        return [g for g in self.groups if g.rows and g.status not in ("skipped_infra", "corrupt")]
+        return [g for g in self.groups if g.rows and g.status not in SKIPPED]
 
     def bump(self, key: str, n: int = 1) -> None:
         self.counts[key] = self.counts.get(key, 0) + n
@@ -201,7 +225,7 @@ class GroupSampler:
     # -- one try
 
     def _try(self, task: Any, slot: int, seed: int, policy: Policy) -> Try:
-        return attempt(self.env, task, slot, seed, policy, self.work_dir)
+        return attempt(self.env, task, slot, seed, policy, self.work_dir, grade_errors=True)
 
     # -- a step
 
@@ -270,6 +294,10 @@ class GroupSampler:
         group = Group(task=task.id, family=family, status="skipped_infra", tries=tries, graduated=graduated)
         if any(t.kind == "infra" for t in tries):
             out.bump("groups_skipped_infra")
+            return group
+        if any(t.kind == "grade_error" for t in tries):  # skipped as an infra failure is, not run again
+            group.status = "skipped_grade_error"
+            out.bump("groups_skipped_grade_error")
             return group
         grades = [t.grade for t in tries]
         sig = self.signal(task, grades)

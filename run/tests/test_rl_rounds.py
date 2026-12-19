@@ -171,7 +171,16 @@ def test_folder_waits_stops_and_times_out(tmp_path):
     (tmp_path / "x").touch()
     assert f.wait(tmp_path / "never", tmp_path / "x") == tmp_path / "x"
     f.stop()
-    assert f.stopped and f.wait(tmp_path / "never") is None
+    assert f.stopped and f.wait(tmp_path / "never") is None and f.failed is None
+    g = rd.Folder(tmp_path / "g", poll=0.01, timeout=60)
+    try:
+        raise OSError("disk full")
+    except OSError as exc:
+        g.fail("sampling", exc)
+    g.fail("training", RuntimeError("later"))  # the first FAILED stays
+    assert g.stopped and g.wait(tmp_path / "never") is None and g.failed.startswith("sampling: OSError: disk full")
+    (g.root / "STOP").unlink()
+    assert g.stopped  # FAILED alone stops a run too
 
 
 class FakeServer:
@@ -402,6 +411,123 @@ def test_null_rounds_zero_advantages_and_a_refused_round_stops_the_run(tmp_path)
     assert (folder2.round(1) / "REFUSED").exists() and folder2.stopped
     assert json.loads((folder2.round(1) / "step.json").read_text(encoding="utf-8"))["refused"] == ["too far"]
     assert not (folder2.round(1) / "TRAINED").exists()
+
+
+class Dying(FakeTrainer):
+    """A FakeTrainer whose round `at` fails as it begins."""
+
+    def __init__(self, at):
+        super().__init__()
+        self.at, self.began = at, 0
+
+    def begin(self, *, drop_zero=True, **given):
+        self.began += 1
+        if self.began > self.at:
+            raise RuntimeError("the trainer's device went away")
+        return super().begin(drop_zero=drop_zero, **given)
+
+
+def sampling_side(folder, tmp_path, *, draw=None):
+    """Rollouts on the scripted environment (every group mixed), on a thread; `draw` replaces the curriculum's."""
+    def calls(policy, attempt):
+        return [Call(prompt_ids=[1], completion_ids=[2], logprobs=[-0.1], model=policy.model, version=policy.version)]
+
+    curriculum = Curriculum([Task(0), Task(1)])
+    if draw is not None:
+        curriculum.draw = draw
+    sampler = GroupSampler(scripted_env(calls), curriculum, group_size=2, groups=2)
+    ro = rd.Rollouts(folder, sampler, FakeServer(), name="pol", served_dir=tmp_path / "s", log=lambda _: None)
+    errors = []
+
+    def run():
+        try:
+            ro.run(5)
+        except Exception as exc:  # noqa: BLE001 - the test reads it
+            errors.append(exc)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    return thread, errors
+
+
+def test_a_training_side_that_dies_writes_failed_and_the_sampling_side_stops_at_once(tmp_path):
+    folder = rd.Folder(tmp_path / "r", poll=0.01, timeout=60)  # the sampling side must not wait this out
+    thread, errors = sampling_side(folder, tmp_path)
+    t0 = time.monotonic()
+    with pytest.raises(RuntimeError, match="device went away"):
+        rd.train_rounds(folder, Dying(at=1), rounds=5, lr=0.1, log=lambda _: None)
+    thread.join(timeout=20)
+    assert not thread.is_alive() and time.monotonic() - t0 < 20 and errors == []
+    failed = folder.failed
+    assert failed.startswith("training: RuntimeError: the trainer's device went away")
+    assert "Traceback (most recent call last)" in failed and "in begin" in failed
+    assert folder.stopped and (folder.root / "STOP").exists() and (folder.round(0) / "TRAINED").exists()
+    done = json.loads((folder.root / "done.json").read_text(encoding="utf-8"))
+    assert done["ended"] == "training failed"
+
+
+def test_a_sampling_side_that_dies_writes_failed_and_the_training_side_stops_at_once(tmp_path):
+    folder = rd.Folder(tmp_path / "r", poll=0.01, timeout=60)
+    real = Curriculum([Task(0), Task(1)])
+
+    def draw(n, *, exclude=frozenset(), step=None):
+        if step == 2:
+            raise KeyError("the task store went away")
+        return real.draw(n, exclude=exclude, step=step)
+
+    thread, errors = sampling_side(folder, tmp_path, draw=draw)
+    t0 = time.monotonic()
+    out = rd.train_rounds(folder, FakeTrainer(), rounds=5, lr=0.1, log=lambda _: None)
+    thread.join(timeout=20)
+    assert time.monotonic() - t0 < 20 and [rec["round"] for rec in out] == [0]  # round 0 trained, then it stopped
+    assert len(errors) == 1 and isinstance(errors[0], KeyError)
+    assert folder.failed.startswith("sampling: KeyError: 'the task store went away'") and folder.stopped
+    assert not (folder.round(1) / "TRAINED").exists() and not (folder.root / "done.json").exists()
+
+
+def test_the_trainers_own_refusal_is_marked_refused_by_default_and_other_errors_fail(tmp_path):
+    class Gated(FakeTrainer):
+        refusals = (Refused,)
+
+    folder = rd.Folder(tmp_path / "a", poll=0.01, timeout=5)
+    rolled(folder, 0, [row(0)])
+    with pytest.raises(Refused):
+        rd.train_rounds(folder, Gated(refuse_at=0), rounds=1, lr=0.1, log=lambda _: None)  # refused: not passed
+    assert (folder.round(0) / "REFUSED").exists() and folder.stopped and folder.failed is None
+    assert json.loads((folder.round(0) / "step.json").read_text(encoding="utf-8"))["refused"] == ["too far"]
+    folder = rd.Folder(tmp_path / "b", poll=0.01, timeout=5)
+    rolled(folder, 0, [row(0)])
+    with pytest.raises(Refused):
+        rd.train_rounds(folder, Gated(refuse_at=0), rounds=1, lr=0.1, refused=(), log=lambda _: None)
+    assert not (folder.round(0) / "REFUSED").exists() and folder.stopped
+    assert folder.failed.startswith("training: Refused: too far")
+
+
+def test_a_part_rolled_but_not_yet_visible_is_waited_for_with_the_folders_poll_and_timeout(tmp_path):
+    folder = rd.Folder(tmp_path, poll=0.02, timeout=0.3)
+    d = folder.round(0)
+    rd.write_part(d, 0, [row(0)])
+    rd._write_json(d / "rollout.json", {"policy": "pol-s0000", "parts": 2, "row_counts": {}})
+    (d / "ROLLED").touch()  # its record says two parts; the second is not there yet
+    late = threading.Timer(0.1, lambda: rd.write_part(d, 1, [row(1)]))
+    late.start()
+    parts = rd.RoundParts(folder, 0)
+    assert [[r.group for r in rows] for rows in parts] == [["g0"], ["g1"]] and parts.waited >= 0.05
+    late.join()
+    (d / "parts" / "001.jsonl").unlink()
+    parts, raised = rd.RoundParts(folder, 0), []
+
+    def read():
+        try:
+            list(parts)
+        except TimeoutError as exc:
+            raised.append(str(exc))
+
+    reader = threading.Thread(target=read, daemon=True)  # bounded: a reader that never gives up fails, not hangs
+    reader.start()
+    reader.join(timeout=10)
+    assert raised == ["round 0: rolled with 2 parts, and part 1 not there after 0 s"]
+    assert parts.waited >= 0.25  # it slept between looks, and gave up
 
 
 def test_the_sampling_side_imports_no_torch():

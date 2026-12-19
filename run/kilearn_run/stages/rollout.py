@@ -18,6 +18,7 @@ from typing import Mapping, Sequence
 
 import torch
 from kilearn import advantages as kadv
+from kilearn import loop as kloop
 from kilearn import signals as ks
 from kilearn.routing import ROUTED
 from kilearn.signals import Batch
@@ -138,6 +139,8 @@ def load_init_adapter(model, adapter_dir: str | Path, base_manifest: Mapping, pa
 class RLTrainer:
     """The base loaded once; a LoRA adapter and its AdamW state kept across rounds; one update a round, or a few
     (`kilearn_run.rl.rounds.train_rounds(updates=)`)."""
+
+    refusals = (kloop.MismatchRefused,)  # how it refuses a round (its mismatch gate): rl.rounds.train_rounds' default
 
     def __init__(self, recipe, backend=None, *, records_dir=None, init_adapter: str | Path | None = None,
                  kl_beta: float = 0.0, kl_form: str = "exact", kl_clip: float | None = None,

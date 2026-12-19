@@ -160,6 +160,40 @@ def test_a_policy_failure_stays_in_its_group_as_a_failure():
     assert g.tries[1].grade.failures[-1].startswith("policy failure")
 
 
+def test_a_grader_that_raises_skips_its_group_and_the_step_goes_on():
+    """An exception from the environment's grade or outcome is that try's failure (grade_error): counted, not run
+    again, its group skipped as an infra failure's is and never shown to the curriculum; the step draws on."""
+    def outcome(task, episode):
+        if (task.id, episode.attempt) == ("c", 0):
+            raise TypeError("outcome cannot read the record")
+        return "ok"
+
+    env = _env(_plan({"a": [True, False], "b": [True, False], "c": [True, False], "d": [False, True]}),
+               outcome=outcome)
+    grade = env.grade
+
+    def grading(task, episode):
+        if (task.id, episode.attempt) == ("b", 1):
+            raise ZeroDivisionError("the grader divided by zero")
+        return grade(task, episode)
+
+    env.grade = grading
+    cur = Fixed([T("a"), T("b"), T("c"), T("d")])
+    out = rg.GroupSampler(env, cur, group_size=2, groups=2, max_draws=4, infra_retries=2).collect(0, POLICY)
+    assert [(g.task, g.status) for g in out.groups] == [("a", "mixed"), ("b", "skipped_grade_error"),
+                                                         ("c", "skipped_grade_error"), ("d", "mixed")]
+    b, c = out.groups[1], out.groups[2]
+    assert [t.kind for t in b.tries] == ["ok", "grade_error"] and b.tries[1].grade is None and b.rows == []
+    assert b.tries[1].error == "grade: ZeroDivisionError: the grader divided by zero"
+    assert c.tries[0].error == "outcome: TypeError: outcome cannot read the record"
+    assert env.runs[("b", 1)] == 1 and env.runs[("c", 0)] == 1  # not run again
+    assert out.counts["tries_grade_error"] == 2 and out.counts["groups_skipped_grade_error"] == 2
+    assert "infra_retries" not in out.counts and [r[0] for r in cur.recorded] == ["a", "d"]
+    assert [r.group for r in out.rows] == ["a", "a", "d", "d"] and out.corrupt == []
+    with pytest.raises(ZeroDivisionError):  # outside the sampler (an environment probe) it is raised, as before
+        rg.attempt(env, T("b"), 1, 0, POLICY, ".")
+
+
 def test_calls_that_are_not_exact_make_the_group_corrupt_and_stop_the_step():
     def calls(task, slot):
         if task.id == "b" and slot == 1:

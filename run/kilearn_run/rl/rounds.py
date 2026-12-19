@@ -25,6 +25,8 @@ later.
     NNN/rollout.json, NNN/ROLLED                  sampling: the round's counts and parts; its rows are complete
     NNN/adapter, NNN/step.json, NNN/TRAINED       training: the round's update(s) and the adapter after them
     NNN/REFUSED, STOP                             either: the round was refused, the run ends
+    FAILED, STOP                                  either: that side died (which side, its error, its traceback); the
+                                                  other stops at once rather than wait out the folder's timeout
     soup/adapter or soup/peft, soup/soup.json     training: the late/mid/early soup, when asked
     done.json                                     sampling: how the run ended
 
@@ -45,6 +47,7 @@ import math
 import os
 import shutil
 import time
+import traceback
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -63,7 +66,8 @@ SOUP_WEIGHTS = (0.50, 0.35, 0.15)  # late, mid, early
 
 
 class Folder:
-    """A rounds folder's paths and markers."""
+    """A rounds folder's paths and markers. `poll` is how often a side looks for what the other writes; `timeout` how
+    long it waits for something new before it gives up (TimeoutError). A side that sees STOP or FAILED stops at once."""
 
     def __init__(self, root: str | Path, *, poll: float = 1.0, timeout: float = 7200.0):
         self.root, self.poll, self.timeout = Path(root), float(poll), float(timeout)
@@ -77,11 +81,32 @@ class Folder:
 
     @property
     def stopped(self) -> bool:
-        return (self.root / "STOP").exists()
+        """STOP or FAILED is there: the run ends."""
+        return (self.root / "STOP").exists() or (self.root / "FAILED").exists()
+
+    @property
+    def failed(self) -> str | None:
+        """What FAILED says (the side that died, its error and traceback), or None when no side died."""
+        try:
+            return (self.root / "FAILED").read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None
 
     def stop(self) -> None:
         self.root.mkdir(parents=True, exist_ok=True)
         (self.root / "STOP").touch()
+
+    def fail(self, side: str, error: BaseException) -> None:
+        """`side` ("sampling" or "training") died of `error`: FAILED (which side, the error, its traceback), then
+        STOP, so the other side stops at once instead of waiting out its timeout. The first FAILED stays."""
+        self.root.mkdir(parents=True, exist_ok=True)
+        text = (f"{side}: {type(error).__name__}: {error}\n\n"
+                + "".join(traceback.format_exception(type(error), error, error.__traceback__)))
+        if not (self.root / "FAILED").exists():
+            tmp = self.root / f"FAILED.{side}.tmp"
+            tmp.write_text(text, encoding="utf-8")
+            os.replace(tmp, self.root / "FAILED")
+        self.stop()
 
     def refuse(self, d: Path) -> None:
         (d / "REFUSED").touch()
@@ -207,7 +232,13 @@ class RoundParts:
                     self.rollout = record
                     return
                 expected = int(record.get("parts") or 0)
-                if self.parts < expected:  # written before ROLLED: there now
+                if self.parts < expected:  # written before ROLLED, and not visible yet on every file system
+                    if time.monotonic() - since > self.folder.timeout:
+                        raise TimeoutError(f"round {self.r}: rolled with {expected} parts, and part {self.parts} not "
+                                           f"there after {self.folder.timeout:.0f} s")
+                    t0 = time.monotonic()
+                    time.sleep(self.folder.poll)
+                    self.waited += time.monotonic() - t0
                     continue
                 if self.parts > expected:
                     raise RuntimeError(f"round {self.r}: {self.parts} parts read, and its record says {expected}")
@@ -330,11 +361,14 @@ class Rollouts:
         tries = self.sampler.collect(r + 1, self.policy(), stop=None, on_group=landed)
         with (d / "groups.jsonl").open("w", encoding="utf-8") as f:
             for g in tries.groups:
-                f.write(json.dumps({"task": g.task, "family": g.family, "status": g.status, "passed": g.passed,
-                                    "graduated": g.graduated, "rewards": g.rewards, "advantages": g.advantages,
-                                    "kinds": [t.kind for t in g.tries], "retried": [len(t.retried) for t in g.tries],
-                                    "seconds": [t.episode.seconds for t in g.tries], "rows": len(g.rows),
-                                    "evolved": g.evolved, "problems": g.problems}) + "\n")
+                line = {"task": g.task, "family": g.family, "status": g.status, "passed": g.passed,
+                        "graduated": g.graduated, "rewards": g.rewards, "advantages": g.advantages,
+                        "kinds": [t.kind for t in g.tries], "retried": [len(t.retried) for t in g.tries],
+                        "seconds": [t.episode.seconds for t in g.tries], "rows": len(g.rows),
+                        "evolved": g.evolved, "problems": g.problems}
+                if any(t.error for t in g.tries):  # what a grader raised, where one did
+                    line["grade_errors"] = [t.error for t in g.tries]
+                f.write(json.dumps(line) + "\n")
         rows = tries.rows
         record = {"round": r, "step": r + 1, "policy": self.served["name"], "version": self.served["version"],
                   "groups": len(tries.groups), "contributing": len(tries.contributing()), "rows": len(rows),
@@ -361,7 +395,24 @@ class Rollouts:
 
     def run(self, rounds: int) -> list[dict[str, Any]]:
         """Serve round 0's adapter once the trainer has saved it, then each round: roll, wait for the update, serve
-        it. Ends after `rounds`, at STOP, or at a refused round. Returns each round's record."""
+        it. Ends after `rounds`, at STOP, at FAILED (the training side died), or at a refused round. Returns each
+        round's record. An error that ends this side writes FAILED and STOP (Folder.fail) before it goes on, so the
+        training side stops at once."""
+        try:
+            return self._run(rounds)
+        except BaseException as error:
+            self.folder.fail("sampling", error)
+            raise
+
+    def _ended(self) -> str:
+        """Why a stopped run ended, for done.json: "stop", or the side that failed."""
+        failed = self.folder.failed
+        if failed is None:
+            return "stop"
+        self.log(f"the run stopped: {failed.splitlines()[0]}")
+        return f"{failed.split(':', 1)[0]} failed"
+
+    def _run(self, rounds: int) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         init = self.folder.init
         if self.folder.wait(init / "TRAINED") is None:
@@ -373,7 +424,7 @@ class Rollouts:
         ended = "rounds"
         for r in range(rounds):
             if self.folder.stopped:
-                ended = "stop"
+                ended = self._ended()
                 break
             rec, tries = self.roll(r)
             out.append(rec)
@@ -385,7 +436,7 @@ class Rollouts:
                      f"{rec['active_tokens']} sampled tokens, {rec['seconds']:.0f} s, served {rec['policy']}")
             got = self.folder.wait(self.folder.round(r) / "TRAINED", self.folder.round(r) / "REFUSED")
             if got is None or got.name == "REFUSED":
-                ended = "stop" if got is None else f"round {r} refused"
+                ended = self._ended() if got is None else f"round {r} refused"
                 break
             _write_json(self.folder.round(r) / "next.json", self.serve(self.folder.round(r) / "adapter", r + 1))
         _write_json(self.folder.root / "done.json", {"rounds": len(out), "ended": ended, "served": self.served})
@@ -435,7 +486,7 @@ def soup_picks(saved: Sequence) -> tuple:
 def train_rounds(folder: Folder, trainer, *, rounds: int, lr: float, schedule: Mapping[str, Any] | None = None,
                  null: bool = False, soup_every: int | None = None, soup_form: str = "exact",
                  publish: Callable[[Path, Path], Mapping] | None = None,
-                 refused: tuple[type[BaseException], ...] = (), overlap: bool = True, updates: int = 1,
+                 refused: tuple[type[BaseException], ...] | None = None, overlap: bool = True, updates: int = 1,
                  log: Callable[[str], None] = print) -> list[dict]:
     """The training side (module docstring). `trainer` is a kilearn_run.stages.rollout.RLTrainer (or one with its
     begin, gap, save and soup). Each round's update is made a part at a time (`RLTrainer.begin`, RoundUpdate): with
@@ -446,7 +497,10 @@ def train_rounds(folder: Folder, trainer, *, rounds: int, lr: float, schedule: M
     cosine_lr(made, rounds, lr, ...), `made` the updates before it, over the schedule's "rounds" when given, else the
     run's; None: one rate.
     `null` zeroes every advantage (the adapter must not move). `refused` are the exceptions with which the trainer
-    refuses a round (kilearn.loop.MismatchRefused): the round is marked REFUSED, the run stops, and it is raised.
+    refuses a round: the round is marked REFUSED, the run stops, and it is raised. None, the default, takes the
+    trainer's own (`trainer.refusals`: an RLTrainer's are kilearn.loop.MismatchRefused, its mismatch gate's); () none.
+    Any other error that ends this side writes FAILED and STOP (Folder.fail) before it goes on, so the sampling side
+    stops at once; when the sampling side stops or dies first, this side returns the rounds it trained.
     `soup_every`: once the last round is trained, the late, mid and early checkpoints (checkpoint_rounds,
     soup_picks) are souped 0.50 / 0.35 / 0.15 in `soup_form`: "exact" or "factors" into soup/adapter
     (kilearn.adapters.soup: the mean of their updates at three times the rank, or of their A and B at their rank), or
@@ -473,6 +527,22 @@ def train_rounds(folder: Folder, trainer, *, rounds: int, lr: float, schedule: M
                          "ppo form (its clip) or the masked form (its band)")
     if soup_every is not None:
         checkpoint_rounds([], soup_every)  # a bad interval is refused before anything runs
+    refusals = tuple(getattr(trainer, "refusals", ())) if refused is None else tuple(refused)
+    marked: list[BaseException] = []  # a refusal this side marked REFUSED: the run ended, nothing died
+    try:
+        return _train_rounds(folder, trainer, rounds=rounds, lr=lr, schedule=schedule, null=null,
+                             soup_every=soup_every, soup_form=soup_form, publish=publish, refusals=refusals,
+                             marked=marked, overlap=overlap, updates=updates, log=log)
+    except BaseException as error:
+        if not any(error is m for m in marked):
+            folder.fail("training", error)
+        raise
+
+
+def _train_rounds(folder: Folder, trainer, *, rounds: int, lr: float, schedule: Mapping[str, Any] | None,
+                  null: bool, soup_every: int | None, soup_form: str, publish: Callable[[Path, Path], Mapping] | None,
+                  refusals: tuple[type[BaseException], ...], marked: list[BaseException], overlap: bool,
+                  updates: int, log: Callable[[str], None]) -> list[dict]:
     init = folder.init
     init.mkdir(parents=True, exist_ok=True)
     trainer.save(init / "adapter")
@@ -501,6 +571,8 @@ def train_rounds(folder: Folder, trainer, *, rounds: int, lr: float, schedule: M
             update.add(rows)
         if parts.rollout is None:  # refused by the sampler, or stopped: nothing moves
             update.discard()
+            if folder.failed is not None:
+                log(f"round {r:03d}: not trained, {folder.failed.splitlines()[0]}")
             return out
         rollout = parts.rollout
         counts = dict(rollout.get("row_counts") or {})
@@ -511,11 +583,12 @@ def train_rounds(folder: Folder, trainer, *, rounds: int, lr: float, schedule: M
             rec["gap"] = trainer.gap(RoundRows(rows=gapped, counts=counts))
         try:
             rec.update(update.finish(lr=rate, counts=counts))
-        except refused as why:
+        except refusals as why:
             rec.update(lr=rate, refused=list(getattr(why, "failures", [str(why)])),
                        mismatch=getattr(why, "mismatch", None))
             _write_json(d / "step.json", rec)
             folder.refuse(d)
+            marked.append(why)
             raise
         if updates > 1 and "skipped" not in rec:
             again = []
