@@ -27,6 +27,10 @@ check, not its prediction.
 """
 from __future__ import annotations
 
+import json
+import os
+import platform
+import time
 import zlib
 from pathlib import Path
 
@@ -78,12 +82,39 @@ def parse(spec: str) -> tuple[int, int]:
     return int(number) - 1, int(count)
 
 
+# With this set to a directory, each part writes there what its tests took (times-<N>of<M>-<pid>.json, one per pytest
+# process):
+# every test's seconds, set-up and tear-down included, less the fixtures of a wider scope than the test, which are
+# timed apart by what they cost themselves (a fixture inside another counts once), and which files use the costly
+# ones. The T0 workflow keeps them as the run's artifacts; tools/t0_plan.py reads them.
+TIMES = "T0_TIMES"
+COSTLY = 1.0  # seconds: a fixture of a wider scope that took less is left in the time of the test that set it up
+
+
+def _cpu() -> str:
+    """The processor's model name, which sets the pace of a runner (Linux), or the platform's own name for it."""
+    try:
+        for line in Path("/proc/cpuinfo").read_text(encoding="utf-8").splitlines():
+            if line.startswith("model name"):
+                return line.split(":", 1)[1].strip()
+    except OSError:
+        pass
+    return platform.processor() or platform.machine()
+
+
 class Part:
     """The pytest plugin: deselect every test whose file is in another part, and say in the header what ran."""
 
     def __init__(self, spec: str):
         self.index, self.count = parse(spec)
         self.kept = self.total = self.spread = 0
+        self.folder = os.environ.get(TIMES) or None
+        self.names = {}  # a kept test's node id: its name within its suite, `kilearn/test_x.py::test_y[case]`
+        self.uses = {}  # a kept file: the fixtures its tests use
+        self.seconds = {}  # a test: its set-up, call and tear-down
+        self.fixtures = []  # the costly fixtures of a wider scope, each once per set-up
+        self._open = []  # the scoped fixtures being set up: the seconds of the scoped fixtures set up inside each
+        self._test = None
 
     @pytest.hookimpl(trylast=True)  # after the suites' own deselection, so the counts are of tests that would run
     def pytest_collection_modifyitems(self, config, items):
@@ -92,9 +123,55 @@ class Part:
         dropped = [item for item, keep in zip(items, mine) if not keep]
         self.kept, self.total = len(kept), len(items)
         self.spread = len({key(item.path) for item in kept} & BY_CASE)
+        for item in kept:
+            self.names[item.nodeid] = f"{key(item.path)}::{case_of(item)}"
+            self.uses.setdefault(key(item.path), set()).update(item.fixturenames)
         if dropped:
             config.hook.pytest_deselected(items=dropped)
             items[:] = kept
+
+    @pytest.hookimpl(hookwrapper=True)
+    def pytest_runtest_protocol(self, item, nextitem):
+        self._test = self.names.get(item.nodeid)
+        yield
+        self._test = None
+
+    @pytest.hookimpl(hookwrapper=True)
+    def pytest_fixture_setup(self, fixturedef, request):
+        if self.folder is None or fixturedef.scope == "function":
+            yield
+            return
+        self._open.append(0.0)
+        start = time.perf_counter()
+        yield
+        took = time.perf_counter() - start
+        inside = self._open.pop()
+        if self._open:
+            self._open[-1] += took
+        if took - inside >= COSTLY:
+            self.fixtures.append({"fixture": fixturedef.argname, "scope": fixturedef.scope,
+                                  "seconds": round(took - inside, 3), "test": self._test})
+
+    def pytest_runtest_logreport(self, report):
+        name = self.names.get(report.nodeid)
+        if self.folder is not None and name is not None:
+            self.seconds[name] = self.seconds.get(name, 0.0) + report.duration
+
+    def pytest_sessionfinish(self, session):
+        if self.folder is None:
+            return
+        own = dict(self.seconds)
+        for fixture in self.fixtures:
+            if fixture["test"] in own:
+                own[fixture["test"]] -= fixture["seconds"]
+        shared = {f["fixture"] for f in self.fixtures if f["scope"] in ("session", "package")}
+        record = {"part": f"{self.index + 1}/{self.count}", "python": platform.python_version(), "cpu": _cpu(),
+                  "tests": {name: round(max(seconds, 0.0), 3) for name, seconds in sorted(own.items())},
+                  "fixtures": self.fixtures,
+                  "uses": {file: sorted(names & shared) for file, names in sorted(self.uses.items()) if names & shared}}
+        folder = Path(self.folder)
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / f"times-{self.index + 1}of{self.count}-{os.getpid()}.json").write_text(json.dumps(record, indent=1) + "\n", encoding="utf-8")
 
     def pytest_report_collectionfinish(self, config, items):
         files = len({item.path for item in items})
