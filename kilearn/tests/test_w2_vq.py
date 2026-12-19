@@ -830,7 +830,10 @@ if moving is not None:
         logits = model(held_out).logits
         if mesh is not None:
             kmesh.reshard(model)
-        return float(torch.nn.functional.cross_entropy(logits[:, :-1].flatten(0, 1), held_out[:, 1:].flatten()))
+        # In float64: the round moves this mean by about 5e-7, under one float32 step at 5.5, and in float32 the
+        # order a CPU's kernel sums the tokens in decides whether before and after round to the same number.
+        logits = logits[:, :-1].flatten(0, 1).double()
+        return float(torch.nn.functional.cross_entropy(logits, held_out[:, 1:].flatten()))
     experts = sorted(n for n in vq.frozen(model) if ".experts." in n)
     layers = sorted({n.split(".")[2] for n in experts})
     groups = [[n for n in experts if n.split(".")[2] in part] for part in (layers[::2], layers[1::2])]
@@ -1618,7 +1621,7 @@ def test_a_round_on_two_ranks_leaves_the_codes_a_round_in_one_process_leaves(tmp
     assert first["switched"] > 0 and second["switched"] > 0 and first["candidates"] > first["switched"]
     assert set(reference["changed"]) <= set(reference["groups"][0])  # the first round: its group's codes alone
     assert sum(reference["changed"].values()) == first["switched"]
-    assert first["before"] != first["after"]
+    assert first["before"] != first["after"]  # the measure after the round read the new codes on the held-out rows
     for name in ("one", "two"):
         for facts in said[name]:
             for mine, wanted in zip(facts["rounds"], reference["rounds"]):
