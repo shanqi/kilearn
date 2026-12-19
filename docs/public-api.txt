@@ -262,9 +262,9 @@ module kilearn.peft
     .trained(self, name: 'str') -> 'str'
   SOUP_FILE: str = 'soup.json'
   WEIGHTS_FILE: str = 'adapter_model.safetensors'
-  digest: def kilearn.peft.digest(path: 'str | Path') -> 'str'
+  digest: def kilearn.tensorfile.digest(path: 'str | Path') -> 'str'
   export: def kilearn.peft.export(adapter_dir: 'str | Path', out_dir: 'str | Path', *, names: 'Names' = Names(ours='', theirs=''), template: 'Mapping[str, Any] | None' = None, targets: 'str | None' = None, dtype: 'str' = 'bf16', metadata: 'Mapping[str, str] | None' = None, expected: 'set[str] | None' = None) -> 'dict[str, Any]'
-  header: def kilearn.peft.header(path: 'str | Path') -> 'tuple[dict[str, Any], int]'
+  header: def kilearn.tensorfile.header(path: 'str | Path') -> 'tuple[dict[str, Any], int]'
   load: def kilearn.peft.load(model: 'torch.nn.Module', peft_dir: 'str | Path', *, names: 'Names' = Names(ours='', theirs=''), targets: 'str | None' = None) -> 'dict[str, Any]'
   modules: def kilearn.peft.modules(names, targets: 'str | None' = None) -> 'int'
   same: def kilearn.peft.same(peft_dir: 'str | Path', adapter_dir: 'str | Path', *, names: 'Names' = Names(ours='', theirs='')) -> 'dict[str, Any]'
@@ -387,6 +387,10 @@ module kilearn.teacher
   targets: def kilearn.teacher.targets(model: 'nn.Module', batch: 'ks.Batch', *, k: 'int', temperature: 'float', precision: 'str' = 'fp32') -> 'ks.Teacher'
   tokens_sha256: def kilearn.teacher.tokens_sha256(rows: 'torch.Tensor') -> 'str'
   write: def kilearn.teacher.write(path: 'str | Path', ids: 'torch.Tensor', logprobs: 'torch.Tensor', tail: 'torch.Tensor', *, temperature: 'float', rows: 'torch.Tensor', teacher_digest: 'str', vocab_size: 'int') -> 'dict'
+
+module kilearn.tensorfile
+  digest: def kilearn.tensorfile.digest(path: 'str | Path') -> 'str'
+  header: def kilearn.tensorfile.header(path: 'str | Path') -> 'tuple[dict[str, Any], int]'
 
 module kilearn.testing
   WORD_LEVEL_WORDS: list

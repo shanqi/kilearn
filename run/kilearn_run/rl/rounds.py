@@ -49,7 +49,8 @@ are not exact) is refused before it is rolled, and the training side drops what 
 gate refuses moves nothing. Either way the round is marked REFUSED and the run STOPs. A round with nothing to learn
 from saves the same adapter; the sampling side sees the same tensors and keeps serving them under the name they have.
 
-The sampling side imports no torch.
+The sampling side imports no torch, and serving each round's adapter with the default publish (a copy, its digest
+read by kilearn.tensorfile) loads none either; `peft_publisher` exports with kilearn.peft, which does.
 """
 
 from __future__ import annotations
@@ -331,18 +332,19 @@ class RoundParts:
 
 
 def tensor_digest(adapter_dir: str | Path) -> str:
-    """The digest of an adapter folder's tensors: kilearn.peft.digest (names, dtypes, shapes, bytes; not the header's
-    notes) of each *.safetensors file, by name. The same for the same weights, whatever the step that wrote them."""
-    from kilearn import peft
+    """The digest of an adapter folder's tensors: kilearn.tensorfile.digest, kilearn.peft's (names, dtypes, shapes,
+    bytes; not the header's notes), of each *.safetensors file, by name. The same for the same weights, whatever the
+    step that wrote them. Read without torch."""
+    from kilearn import tensorfile
 
     files = sorted(Path(adapter_dir).rglob("*.safetensors"))
     if not files:
         raise FileNotFoundError(f"{adapter_dir} holds no .safetensors")
     if len(files) == 1:
-        return peft.digest(files[0])
+        return tensorfile.digest(files[0])
     h = hashlib.sha256()
     for p in files:
-        h.update(p.relative_to(adapter_dir).as_posix().encode() + b"\0" + peft.digest(p).encode())
+        h.update(p.relative_to(adapter_dir).as_posix().encode() + b"\0" + tensorfile.digest(p).encode())
     return h.hexdigest()
 
 

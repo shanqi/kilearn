@@ -22,6 +22,7 @@ import dataclasses
 import http.client
 import http.server
 import json
+import logging
 import secrets
 import threading
 import time
@@ -34,6 +35,9 @@ from typing import Any, Callable, Mapping, Sequence
 from kilearn_run.serve import Call, Policy, ServeError, _headers, _http_failure, complete, opener
 
 __all__ = ["Exchange", "Failure", "Relay", "Route", "sse"]
+
+_log = logging.getLogger(__name__)
+GONE = (BrokenPipeError, ConnectionResetError)  # a client that hung up before its answer was written
 
 
 @dataclass(frozen=True)
@@ -138,7 +142,8 @@ class Relay:
     answer's form when a request does not say (`stream`), and the first of `models` the model an answer names when the
     request named none. `raw_paths` are other POST paths sent on as they are to `upstream` (a server's own endpoints a
     program uses). The program must send `Authorization: Bearer <token>` unless `open_`. `retries` applies to every
-    forwarded call. `failures` keeps every call a server failed."""
+    forwarded call. `failures` keeps every call a server failed. A client that hangs up before its answer is written
+    is no error: it is counted (`gone`), with one debug line, and its exchange stays recorded."""
 
     def __init__(self, route: Callable[[dict[str, Any]], Route], *, models: Sequence[str] = (),
                  deliver: Callable[[dict[str, Any], Route], tuple[dict[str, Any], str | None]] | None = None,
@@ -152,6 +157,7 @@ class Relay:
         self.failures: list[Failure] = []
         self.errors: list[str] = []
         self.refused = 0
+        self.gone = 0
         self.in_flight = 0
         self.last_activity = time.monotonic()
         self.probed = threading.Event()
@@ -203,6 +209,13 @@ class Relay:
         """Something that went wrong in the relay itself (not the server's failure)."""
         with self._lock:
             self.errors.append(text)
+
+    def _gone(self, path: str, exc: BaseException) -> None:
+        """A client went away before its answer was written: counted, one debug line, no traceback."""
+        with self._lock:
+            self.gone += 1
+            n = self.gone
+        _log.debug("relay: a client hung up before the answer to %s (%s; %d so far)", path, type(exc).__name__, n)
 
     def _failed(self, role: str, exc: ServeError) -> None:
         with self._lock:
@@ -288,14 +301,25 @@ class Relay:
             def log_message(self, *_args: Any) -> None:
                 pass
 
+            def handle(self) -> None:
+                try:
+                    super().handle()
+                except GONE as exc:  # hung up while its request was read: nothing to answer
+                    self.close_connection = True
+                    relay._gone(getattr(self, "path", "?"), exc)
+
             def _send(self, status: int, ctype: str, data: bytes) -> None:
-                self.send_response(status)
-                self.send_header("Content-Type", ctype)
-                if ctype == "text/event-stream":
-                    self.send_header("Cache-Control", "no-cache")
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
+                try:
+                    self.send_response(status)
+                    self.send_header("Content-Type", ctype)
+                    if ctype == "text/event-stream":
+                        self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                except GONE as exc:  # the client went away first: nobody to answer, and no relay error
+                    self.close_connection = True
+                    relay._gone(self.path, exc)
 
             def _json(self, status: int, payload: Any) -> None:
                 self._send(status, "application/json", json.dumps(payload).encode())

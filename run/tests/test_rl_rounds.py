@@ -659,6 +659,28 @@ def test_the_sampling_side_imports_no_torch():
                           check=True).stdout.strip() == "False"
 
 
+def test_serving_an_adapter_loads_no_torch(tmp_path):
+    """The sampling side's own work on an adapter, in a fresh process: its copy and digest (the default publish) and
+    the swap to serve it. None of it may load torch, which a sampling node need not have."""
+    adapter(tmp_path / "a", b"weights")
+    code = (
+        "import sys, json\n"
+        "from pathlib import Path\n"
+        "from kilearn_run.rl import rounds as rd\n"
+        "class Server:\n"
+        "    base_url = 'http://unused/v1'\n"
+        "    def swap(self, name, path, *, previous=None, reset_cache=True):\n"
+        "        return [name]\n"
+        "root = Path(sys.argv[1])\n"
+        "copied = rd._copy_published(root / 'a', root / 'copy')\n"
+        "ro = rd.Rollouts(rd.Folder(root / 'r'), sampler=None, server=Server(), name='pol', served_dir=root / 's')\n"
+        "served = ro.serve(root / 'a', 0)\n"
+        "print(json.dumps([copied['digest'], served['digest'], 'torch' in sys.modules]))\n")
+    out = subprocess.run([sys.executable, "-c", code, str(tmp_path)], capture_output=True, text=True, check=True)
+    copied, served, torch_loaded = json.loads(out.stdout)
+    assert copied == served == rd.tensor_digest(tmp_path / "a") and torch_loaded is False
+
+
 # ------------------------------------------------------------------------------------------------ a whole run on CPU
 
 

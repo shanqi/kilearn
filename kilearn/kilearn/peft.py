@@ -16,7 +16,8 @@ trains (a multimodal release puts the text layers one level deeper, say). This m
   soup     PEFT folders of one run -> one folder, each A and B the weighted mean of theirs (adapters.soup's "factors"
            arithmetic, on what the server serves; no model needed)
   digest   a safetensors file's tensors (names, dtypes, shapes, bytes) hashed without its metadata, so two writes of
-           the same tensors with different notes in the header digest alike
+           the same tensors with different notes in the header digest alike (kilearn.tensorfile's, which needs no
+           torch; `header` too)
 
 `Names` maps kilearn's module names to the server's by a prefix swap; `Names()` maps every name to itself.
 """
@@ -28,7 +29,6 @@ import json
 import os
 import re
 import shutil
-import struct
 import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -37,6 +37,8 @@ from typing import Any
 
 import torch
 from safetensors.torch import load_file, save_file
+
+from kilearn.tensorfile import digest, header  # torch-free, so a sampling process reads digests without torch
 
 __all__ = ["CONFIG_FILE", "DTYPES", "Names", "SOUP_FILE", "WEIGHTS_FILE", "digest", "export", "header", "load",
            "modules", "same", "save", "soup", "write"]
@@ -73,46 +75,6 @@ class Names:
 
 
 # ---------------------------------------------------------------------------------------------- safetensors files
-
-
-def header(path: str | Path) -> tuple[dict[str, Any], int]:
-    """A safetensors file's header (its tensors' dtypes, shapes and offsets, and `__metadata__`) and where its data
-    starts, without reading the data."""
-    path = Path(path)
-    with path.open("rb") as f:
-        raw = f.read(8)
-        if len(raw) != 8:
-            raise ValueError(f"{path}: truncated header length")
-        size = struct.unpack("<Q", raw)[0]
-        text = f.read(size)
-        if len(text) != size:
-            raise ValueError(f"{path}: truncated header")
-    return json.loads(text.decode("utf-8")), 8 + size
-
-
-def digest(path: str | Path) -> str:
-    """The sha256 of a safetensors file's tensors in name order: for each, its name, dtype and shape (compact JSON,
-    length first) and then its bytes. The metadata is left out, so it changes when and only when a tensor does."""
-    path = Path(path)
-    head, start = header(path)
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for name in sorted(n for n in head if n != "__metadata__"):
-            info = head[name]
-            tag = json.dumps([name, str(info["dtype"]), [int(d) for d in info["shape"]]],
-                             separators=(",", ":")).encode("utf-8")
-            h.update(struct.pack("<I", len(tag)))
-            h.update(tag)
-            lo, hi = (int(x) for x in info["data_offsets"])
-            f.seek(start + lo)
-            left = hi - lo
-            while left > 0:
-                chunk = f.read(min(left, 1 << 20))
-                if not chunk:
-                    raise ValueError(f"{path}: {name!r} is truncated")
-                h.update(chunk)
-                left -= len(chunk)
-    return h.hexdigest()
 
 
 def _sha256_file(path: Path) -> str:
