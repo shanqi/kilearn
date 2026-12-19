@@ -11,6 +11,11 @@ distribution. Log-probabilities of the distribution sampled from (vLLM's `proces
 a gap between two tokens scales by T_low / T_high; raw ones (`raw_logprobs`) do not move. With the trainer's own
 log-probabilities for the same prompt, the probe also checks that no top-p, top-k or min-p cut the server's distribution
 (its top tokens would then carry more probability than the trainer gives them).
+
+`check_startup` reads the server's startup log (and `Server.info`'s record) for what it was actually started with: the
+engine's own configuration line, not the command line's echo of the arguments given. A run that needs routing needs
+the engine to return it; a model's generation_config.json must not have replaced vLLM's default sampling; the
+log-probabilities must be the mode asked for; prefix caching, where the caller states it, must be as stated.
 """
 
 from __future__ import annotations
@@ -26,7 +31,7 @@ from typing import Any, Callable, Mapping
 
 from kilearn_run.serve import opener, routed
 
-__all__ = ["MODES", "NEUTRAL", "ProbeError", "Server", "probe_logprobs", "step_name"]
+__all__ = ["MODES", "NEUTRAL", "ProbeError", "Server", "StartupError", "check_startup", "probe_logprobs", "step_name"]
 
 MODES = ("processed_logprobs", "raw_logprobs")
 # Sampling that leaves the model's distribution as it is: on-policy rows need the sampler's own probabilities.
@@ -36,6 +41,16 @@ NEUTRAL: dict[str, Any] = {"temperature": 1.0, "top_p": 1.0, "top_k": -1, "min_p
 
 class ProbeError(RuntimeError):
     """The server's log-probabilities, or its routing, are not what a policy step needs."""
+
+
+class StartupError(RuntimeError):
+    """The server was not started with the settings a policy's rows need (its startup log, or /server_info, says)."""
+
+
+def _commit(version: str | None) -> str | None:
+    """The git commit in a development build's version string (`0.1.dev26393+gf247de72b`), or None."""
+    found = re.search(r"\+g([0-9a-f]{6,40})", version or "")
+    return found.group(1) if found else None
 
 
 def step_name(base: str, index: int) -> str:
@@ -107,9 +122,9 @@ class Server:
                 out["server_info"] = got
             if got.get("version") and "version" not in out:
                 out["version"] = str(got["version"])
-        commit = re.search(r"\+g([0-9a-f]{6,40})", out.get("version", ""))
+        commit = _commit(out.get("version"))
         if commit:
-            out["git_commit"] = commit.group(1)
+            out["git_commit"] = commit
         return out
 
     def load(self, name: str, path: str | Path) -> None:
@@ -293,3 +308,73 @@ def probe_logprobs(server: Server, model: str, *, mode: str = "processed_logprob
             "gap_ratio": None if ratio is None else round(ratio, 6), "lp_low": round(at_low[first], 6),
             "lp_high": round(at_high[first], 6), "token_ids": ids_low and ids_high,
             "routing": None if decoded is None else list(decoded.shape), "sampling": dict(sampling), **measured}
+
+
+def _flag(info: Mapping[str, Any] | None, key: str, sections: tuple[str, ...]) -> bool | None:
+    """A true/false setting `/server_info` reports (`Server.info`'s record), at its top or in one of `sections`."""
+    found = (info or {}).get("server_info")
+    if not isinstance(found, Mapping):
+        return None
+    for place in (found, *(found.get(s) for s in sections)):
+        if isinstance(place, Mapping) and isinstance(place.get(key), bool):
+            return place[key]
+    return None
+
+
+def _values(log: str, key: str) -> list[str]:
+    """Every value the log gives `key`, as `'key': 'value'` (the arguments' echo) or `key=value` (engine config)."""
+    found = re.findall(rf"""(?:['"]{key}['"]\s*:\s*['"]([^'"]+)['"]|\b{key}=['"]?([A-Za-z0-9_.-]+)['"]?)""", log)
+    return sorted({a or b for a, b in found})
+
+
+def check_startup(log: str, *, mode: str = "processed_logprobs", routing: bool = False,
+                  prefix_caching: bool | None = None, info: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Check what a vLLM server was started with, from its startup log and `info` (`Server.info()`'s record, whose
+    /server_info counts where the log is silent); raise StartupError naming every problem, else return what was read.
+
+    - `routing`: the engine returns each token's routing: its configuration line has
+      `AuxOutputConfig(enable_return_routed_experts=True ...)` (the arguments' echo alone is not enough), or /server_info
+      says so; nowhere says False.
+    - `prefix_caching` (None: not checked): the engine configuration's `enable_prefix_caching` is the one given, and
+      nothing says the other. vLLM returns routing through the prefix cache's connector, so `routing` needs it True.
+    - sampling: `generation_config` is 'vllm' wherever the log gives it, and vLLM did not report that a model's
+      generation_config.json overrode its default sampling (that would sample off the policy's distribution).
+    - `mode`: the log gives `logprobs_mode` as `mode` and nothing else; for vLLM's default ('raw_logprobs') it may give
+      none.
+    """
+    if mode not in MODES:
+        raise ValueError(f"mode is one of {', '.join(MODES)}, not {mode!r}")
+    if routing and prefix_caching is False:
+        raise ValueError("routing needs prefix caching: vLLM returns routing through its prefix cache's connector")
+    problems: list[str] = []
+    if routing:
+        said = _flag(info, "enable_return_routed_experts", ("aux_output_config", "vllm_config"))
+        if said is False or re.search(
+                r"\benable_return_routed_experts=False\b|['\"]enable_return_routed_experts['\"]\s*:\s*False\b", log):
+            problems.append("enable_return_routed_experts=False: the engine does not return routing")
+        elif not (said or re.search(r"AuxOutputConfig\([^)]*\benable_return_routed_experts=True\b", log)):
+            problems.append("the engine's configuration does not show AuxOutputConfig(enable_return_routed_experts=True)")
+    wanted = True if routing else prefix_caching
+    if wanted is not None:
+        said = _flag(info, "enable_prefix_caching", ("cache_config", "vllm_config"))
+        other = re.search(rf"\benable_prefix_caching={not wanted}\b|['\"]enable_prefix_caching['\"]\s*:\s*{not wanted}\b", log)
+        if said is (not wanted) or other:
+            problems.append(f"enable_prefix_caching={not wanted}: prefix caching must be {'on' if wanted else 'off'}")
+        elif not (said is wanted or re.search(rf"\benable_prefix_caching={wanted}\b", log)):
+            problems.append(f"the engine's configuration does not show enable_prefix_caching={wanted}")
+    if "Default vLLM sampling parameters have been overridden" in log:
+        problems.append("Default vLLM sampling parameters have been overridden (a model's generation_config.json)")
+    given = _values(log, "generation_config")
+    if given != ["vllm"]:
+        problems.append(f"generation_config is not 'vllm' alone (the log gives {given})")
+    given = _values(log, "logprobs_mode")
+    if (given != [mode]) if mode != "raw_logprobs" else any(v != mode for v in given):
+        problems.append(f"logprobs_mode is not {mode!r} alone (the log gives {given})")
+    if problems:
+        raise StartupError("vLLM was not started as a policy's rows need: " + "; ".join(problems))
+    version = (info or {}).get("version")
+    if version is None:
+        found = re.search(r"Initializing a V1 LLM engine \(v([^)\s]+)\)", log)
+        version = found.group(1) if found else None
+    return {"routing": routing, "prefix_caching": wanted, "generation_config": "vllm", "logprobs_mode": mode,
+            "version": version, "git_commit": _commit(version)}

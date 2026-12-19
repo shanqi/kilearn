@@ -1157,6 +1157,8 @@ module kilearn_run.serve.vllm
     .swap(self, name: 'str', path: 'str | Path', *, previous: 'str | None' = None, reset_cache: 'bool' = True) -> 'list[str]'
     .unload(self, name: 'str', *, missing_ok: 'bool' = True) -> 'bool'
     .wait_ready(self, *, timeout: 'float' = 300.0, poll: 'float' = 2.0) -> 'list[str]'
+  StartupError: class kilearn_run.serve.vllm.StartupError(RuntimeError)
+  check_startup: def kilearn_run.serve.vllm.check_startup(log: 'str', *, mode: 'str' = 'processed_logprobs', routing: 'bool' = False, prefix_caching: 'bool | None' = None, info: 'Mapping[str, Any] | None' = None) -> 'dict[str, Any]'
   probe_logprobs: def kilearn_run.serve.vllm.probe_logprobs(server: 'Server', model: 'str', *, mode: 'str' = 'processed_logprobs', sampling: 'Mapping[str, Any]' = {'temperature': 1.0, 'top_p': 1.0, 'top_k': -1, 'min_p': 0.0, 'presence_penalty': 0.0, 'frequency_penalty': 0.0, 'repetition_penalty': 1.0}, temps: 'tuple[float, float]' = (1.0, 2.0), gap_tol: 'float' = 0.08, raw_tol: 'float' = 0.01, top: 'int' = 20, trainer_logprobs: 'Callable[..., Mapping[int, float]] | None' = None, mass_tol: 'float' = 0.03, routing: 'bool' = False, prompt: 'str' = 'Pick one random digit from 0 to 9 and reply with only that digit.', extra: 'Mapping[str, Any] | None' = None) -> 'dict[str, Any]'
   step_name: def kilearn_run.serve.vllm.step_name(base: 'str', index: 'int') -> 'str'
 
