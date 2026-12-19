@@ -194,6 +194,15 @@ class RLTrainer:
         self.steps = 0
         if self.kl is not None and kl_against == "start":
             self.hold_reference_here()
+        elif self.init is not None:
+            self._shared()
+
+    def _shared(self) -> None:
+        """What this trainer set in its session outside a step (its start adapter, its KL reference) made every
+        replica's, on a backend that holds several (`share`)."""
+        share = getattr(self.backend, "share", None)
+        if callable(share):
+            share(self.session)
 
     def hold_reference_here(self) -> None:
         """The adapter as it is now becomes the KL reference (against "start") for every later step. Taken at
@@ -204,6 +213,7 @@ class RLTrainer:
         if self.kl is None or self.kl.against != "start":
             raise ValueError("this trainer's KL is not against the start: there is no start reference to hold")
         self.session.run.reference_start = ka.snapshot(self.loaded.model)
+        self._shared()
 
     def step(self, rr: RoundRows, *, lr: float, drop_zero: bool = True) -> dict:
         # A row longer than seq_len is left out and counted, so one long episode cannot end the run.
@@ -317,6 +327,8 @@ class RLTrainer:
         record = peft.load(self.loaded.model, peft_dir, names=names or peft.Names(), targets=targets)
         if self.kl is not None and self.kl.against == "start":
             self.hold_reference_here()
+        else:
+            self._shared()
         return record
 
 
@@ -392,7 +404,7 @@ class RoundUpdate:
         """Drop the round: its gradients go, and nothing moved."""
         if not self.done:
             self.done = True
-            self.trainer.session.optimizer.zero_grad(set_to_none=True)
+            self.trainer.backend.discard(self.trainer.session, self.partial)
 
 
 class WholeRound:

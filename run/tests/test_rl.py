@@ -72,11 +72,11 @@ def rows_for(trainer, n=6, seed=0, adv=None):
     return out
 
 
-def pg_recipe(tmp_path, word_tokenizer, base):
+def pg_recipe(tmp_path, word_tokenizer, base, *, batch=None):
     """An fp32 tiny base, so the test's own forward pass gives the trainer's log-probabilities exactly."""
     return adapter_recipe(tmp_path, word_tokenizer, signals=[{"kind": "pg"}], base=str(base), precision="fp32",
                           base_dtype="fp32", activation_checkpointing=False,
-                          batch={"rows": 4, "micro_batches": 1, "seq_len": 64, "positions": 256})
+                          batch=batch or {"rows": 4, "micro_batches": 1, "seq_len": 64, "positions": 256})
 
 
 @pytest.fixture
@@ -595,3 +595,163 @@ def test_scoring_a_round_refuses_a_recording_the_model_cannot_replay(qwen4_train
     rows[1].routing[3, 2, 1] = rows[1].routing[3, 2, 0]  # one position names an expert twice
     with pytest.raises(ValueError, match="an expert twice"):
         qwen4_trainer.gap(rl.RoundRows(rows))
+
+
+# --- two replicas (kilearn_run.device.replicated): a round made part by part, each part's passes shared out over the
+# replicas and their shares summed at the update. Two CPU replicas over gloo stand in for two GPUs over NCCL.
+
+TWO_A_PASS = {"rows": 4, "micro_batches": 1, "seq_len": 16, "positions": 24}  # 12-token rows: two a pass
+
+
+def grads_of(trainer):
+    """The gradient the last update was given (replica 0's: every replica is given the same)."""
+    return {n: p.grad.detach().clone() for n, p in trainer.loaded.model.named_parameters() if p.grad is not None}
+
+
+def close_to(got, want, rel=1e-5):
+    """Two updates' records the same but for rounding: counts and weights equal, losses, the gradient norm and the
+    mismatch to `rel` (or 1e-6 absolute, where an on-policy value is rounding around 0)."""
+    rounding = {"loss", "grad_norm", "mismatch", "gate_calibrated", "seconds", "memory", "forward_passes", "parts",
+                "streamed", "kl"}
+    assert {k: v for k, v in got.items() if k not in rounding} == {k: v for k, v in want.items() if k not in rounding}
+    assert got["loss"] == pytest.approx(want["loss"], rel=rel, abs=1e-7)
+    # The mean KL is ~2e-5 here, a difference of near-equal float32 log-probabilities: a round that starts from
+    # parameters equal to rounding measures it to ~1e-3 relative (from equal parameters, to the bit).
+    assert got.get("kl") == (None if want.get("kl") is None else pytest.approx(want["kl"], rel=rel, abs=1e-7))
+    assert got["grad_norm"] == pytest.approx(want["grad_norm"], rel=rel)
+    if want.get("mismatch") is None:  # the replicated step measures none
+        return
+    assert got["mismatch"].keys() == want["mismatch"].keys()
+    for key, value in want["mismatch"].items():
+        assert got["mismatch"][key] == (value if value is None else pytest.approx(value, rel=rel, abs=1e-6)), key
+
+
+def same_gradient(got, want):
+    assert got and got.keys() == want.keys()
+    for n, g in want.items():
+        torch.testing.assert_close(got[n], g, rtol=1e-4, atol=1e-6 * float(g.abs().max()) + 1e-12, msg=n)
+
+
+@pytest.mark.slow
+def test_two_replicas_make_a_round_part_by_part_as_their_whole_round_step(pg_kind, tmp_path, word_tokenizer,
+                                                                          tiny_base, tiny_records):
+    """A round's rows added a part at a time on two replicas (each part's passes shared out, the shares summed at
+    the end) against the replicated step on all of them: the gradient each update is given within 1e-4, the record
+    to rounding, every replica holding the same adapter."""
+    from kilearn_run.device.replicated import ReplicatedBackend
+
+    made = {}
+    for streamed in (True, False):
+        (tmp_path / str(streamed)).mkdir()
+        backend = ReplicatedBackend(["cpu", "cpu"])
+        try:
+            trainer = rl.RLTrainer(pg_recipe(tmp_path / str(streamed), word_tokenizer, tiny_base, batch=TWO_A_PASS),
+                                   backend, records_dir=tiny_records)
+            rows = rows_for(trainer, n=8)
+            if streamed:
+                update = trainer.begin()
+                assert isinstance(update, rl.RoundUpdate)
+                for part in (rows[:3], rows[3:4], rows[4:]):
+                    update.add(part)
+                out = update.finish(lr=1e-2)
+            else:
+                out = trainer.step(rl.RoundRows(rows, {}), lr=1e-2)
+            made[streamed] = out, grads_of(trainer), lora_state(trainer)
+            backend.fingerprints(trainer.session)  # every replica holds replica 0's adapter
+        finally:
+            backend.close()
+    (parts, g_parts, moved), (whole, g_whole, moved_whole) = made[True], made[False]
+    assert parts["streamed"] is True and parts["parts"] == 3 and parts["forward_passes"] == 5  # 2 + 1 + 2 passes
+    assert whole["forward_passes"] == 4
+    assert whole["mismatch"] is None and parts["mismatch"]["tokens"] > 0  # the replicated step measures none
+    close_to(parts, whole)
+    same_gradient(g_parts, g_whole)
+    for n, p in moved_whole.items():
+        torch.testing.assert_close(moved[n], p, rtol=0, atol=1e-5, msg=n)
+
+
+@pytest.mark.slow
+def test_two_replicas_make_the_rounds_one_process_makes_with_a_kl_a_gate_and_a_start_adapter(
+        pg_kind, tmp_path, word_tokenizer, tiny_base, tiny_records):
+    """What a run on two cards trains: a policy gradient (tis) and a KL against the start, the mismatch gate, from a
+    saved adapter. The replicated step refuses the first two (one signal, no gate); a round made part by part takes
+    them. Two rounds on two replicas against the same rounds on one process: the same rows, the gradient within 1e-4,
+    the records to rounding, the KL training in the second round (each replica holds the start as its reference)."""
+    from kilearn_run.device.replicated import ReplicatedBackend
+
+    recipe = pg_recipe(tmp_path, word_tokenizer, tiny_base, batch=TWO_A_PASS)
+    first = rl.RLTrainer(recipe, backend_for("torch:cpu"), records_dir=tiny_records)
+    first.step(rl.RoundRows(rows_for(first), {}), lr=5e-3)  # a start away from the fresh adapter
+    first.save(tmp_path / "start")
+    options = dict(records_dir=tiny_records, init_adapter=tmp_path / "start", kl_beta=0.04, kl_against="start",
+                   pg_form="tis", pg_cap=2.0, gate=rl.ks.MismatchGate())
+    backend = ReplicatedBackend(["cpu", "cpu"])
+    try:
+        one = rl.RLTrainer(recipe, backend_for("torch:cpu"), **options)
+        two = rl.RLTrainer(recipe, backend, **options)
+        backend.fingerprints(two.session)
+        assert all(torch.equal(p, lora_state(one)[n]) for n, p in lora_state(two).items())
+        for r in range(2):
+            rows = rows_for(one, n=8, seed=r)
+            for i, row in enumerate(rows):  # a sampler a little off the trainer, so the mismatch measures something
+                row.sampler_logprobs = [lp - 0.01 * ((i + j) % 3) for j, lp in enumerate(row.sampler_logprobs)]
+            outs, grads = [], []
+            for trainer in (one, two):
+                update = trainer.begin()
+                assert isinstance(update, rl.RoundUpdate)
+                for part in (rows[:3], rows[3:5], rows[5:]):
+                    update.add([dataclasses.replace(row) for row in part])
+                outs.append(update.finish(lr=1e-2))
+                grads.append(grads_of(trainer))
+            close_to(outs[1], outs[0])
+            same_gradient(grads[1], grads[0])
+            assert outs[1]["mismatch"]["tokens"] == outs[0]["mismatch"]["tokens"] > 0
+            if r == 1:
+                assert outs[1]["kl"] > 1e-6  # the adapter left its start: the KL trains on both replicas
+            backend.fingerprints(two.session)
+        for n, p in lora_state(one).items():
+            torch.testing.assert_close(lora_state(two)[n], p, rtol=0, atol=1e-5, msg=n)
+    finally:
+        backend.close()
+
+
+@pytest.mark.slow
+def test_on_two_replicas_a_refused_round_and_a_replica_that_fails_midway_move_nothing(
+        pg_kind, tmp_path, word_tokenizer, tiny_base, tiny_records):
+    """The gate refuses on every replica together (the mismatch is the sum of their shares), nothing moved on any;
+    a replica that fails in its passes ends the step before the collective (no replica is left waiting for a peer),
+    and the next round trains."""
+    from kilearn import loop
+    from kilearn_run.device.replicated import ReplicaError, ReplicatedBackend
+
+    backend = ReplicatedBackend(["cpu", "cpu"])
+    try:
+        trainer = rl.RLTrainer(pg_recipe(tmp_path, word_tokenizer, tiny_base, batch=TWO_A_PASS), backend,
+                               records_dir=tiny_records, gate=rl.ks.MismatchGate())
+        before, start = lora_state(trainer), backend.fingerprints(trainer.session)
+        rows = rows_for(trainer, n=8)
+        off = [dataclasses.replace(r, sampler_logprobs=[lp - 0.1 for lp in r.sampler_logprobs]) for r in rows]
+        update = trainer.begin()
+        for part in (off[:3], off[3:]):
+            update.add(part)
+        with pytest.raises(loop.MismatchRefused, match="refused before its update"):
+            update.finish(lr=1e-2)
+        assert backend.fingerprints(trainer.session) == start and trainer.steps == 0
+        assert all(torch.equal(before[n], p) for n, p in lora_state(trainer).items())
+
+        update = trainer.begin()
+        good, bad = rl.collate(rows[:2]), rl.collate(rows[2:3])
+        bad = rl.ks.Batch(bad.input_ids, bad.labels, bad.loss_mask, {rl.SLP: bad.fields[rl.SLP]})  # no advantages
+        with pytest.raises(ReplicaError, match="replica 1"):  # the smaller pass goes to replica 1
+            backend.accumulate(trainer.session, update.partial, [good, bad])
+        with pytest.raises(ValueError, match="not the one the replicas hold"):
+            backend.finish(trainer.session, update.partial, lr=1e-2)
+        update.discard()
+        assert backend.fingerprints(trainer.session) == start
+
+        update = trainer.begin()
+        update.add(rows)
+        out = update.finish(lr=1e-2)
+        assert out["streamed"] and backend.fingerprints(trainer.session) != start
+    finally:
+        backend.close()

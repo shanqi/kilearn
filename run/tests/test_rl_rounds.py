@@ -353,11 +353,12 @@ def pg_kind():
 
 
 def run_on_cpu(tmp_path, word_tokenizer, tiny_base, tiny_records, *, rounds, lr, null=False, publish=None,
-               soup=None, overlap=True, slow=0.0, early=None):
+               soup=None, overlap=True, slow=0.0, early=None, replicas=1, batch=None):
     """A whole run on CPU (module docstring). Returns the folder, the training log, the trainer's and server's
     log-probability gaps before every update, and the probability of a passing first token, before and after.
     `overlap` is train_rounds'; `slow` delays each try by up to that many seconds (a random wait, the timing only);
-    `early`, a list, gets for each part the trainer adds whether its round was not rolled yet."""
+    `early`, a list, gets for each part the trainer adds whether its round was not rolled yet. `replicas` > 1 trains
+    on that many CPU replicas (kilearn_run.device.replicated); `batch` replaces the recipe's."""
     import torch
     from kilearn import loop
     from kilearn_run.device import backend_for
@@ -370,8 +371,14 @@ def run_on_cpu(tmp_path, word_tokenizer, tiny_base, tiny_records, *, rounds, lr,
                                         "up_proj", "down_proj"], "rank": 8, "alpha": 16.0}
     recipe = adapter_recipe(tmp_path, word_tokenizer, signals=[{"kind": "pg"}], base=str(tiny_base), precision="fp32",
                             base_dtype="fp32", activation_checkpointing=False, params=lora,
-                            batch={"rows": 8, "micro_batches": 1, "seq_len": 64, "positions": 512})
-    trainer = RLTrainer(recipe, backend_for("torch:cpu"), records_dir=tiny_records)
+                            batch=batch or {"rows": 8, "micro_batches": 1, "seq_len": 64, "positions": 512})
+    if replicas > 1:
+        from kilearn_run.device.replicated import ReplicatedBackend
+
+        backend = ReplicatedBackend(["cpu"] * replicas)
+    else:
+        backend = backend_for("torch:cpu")
+    trainer = RLTrainer(recipe, backend, records_dir=tiny_records)
     serving = RLTrainer(recipe, backend_for("torch:cpu"), records_dir=tiny_records)  # the server's own copy
     # A target the model can reach: the half of the vocabulary on the positive side of its output matrix's main
     # direction, which one direction of the last hidden state raises together (a random half, such as the even ids,
@@ -442,6 +449,8 @@ def run_on_cpu(tmp_path, word_tokenizer, tiny_base, tiny_records, *, rounds, lr,
         before, after = p_pass("pol"), p_pass(ro.served["name"])
     finally:
         local.close()
+        if replicas > 1:
+            backend.close()
     return folder, log, gaps, local, before, after
 
 
@@ -521,17 +530,21 @@ def records(folder, rounds, root):
     return out
 
 
+@pytest.mark.parametrize("replicas", [1, 2])
 def test_the_overlap_gives_the_bytes_of_waiting_for_each_whole_round(pg_kind, tmp_path, word_tokenizer, tiny_base,
-                                                                     tiny_records):
+                                                                     tiny_records, replicas):
     """The same run trained as each group lands, its tries slowed at random so the parts land at other times, and
     trained once each round is rolled: the same adapter tensors every round, the same records but for their timings,
-    and the same served policy at the end. The overlapped run did add parts before their round was rolled."""
+    and the same served policy at the end. The overlapped run did add parts before their round was rolled. On two
+    replicas each part's passes are shared out (two of a group's six rows a pass: three passes a part, two to one
+    replica and one to the other) and their shares summed at the update: the same, on both replicas."""
     rounds, runs, early = 4, {}, []
+    batch = {"rows": 8, "micro_batches": 1, "seq_len": 16, "positions": 18} if replicas > 1 else None
     for overlap in (True, False):
         (tmp_path / str(overlap)).mkdir()
         folder, log, gaps, _, before, after = run_on_cpu(
             tmp_path / str(overlap), word_tokenizer, tiny_base, tiny_records, rounds=rounds, lr=0.01, overlap=overlap,
-            slow=0.03 if overlap else 0.0, early=early if overlap else None)
+            slow=0.03 if overlap else 0.0, early=early if overlap else None, replicas=replicas, batch=batch)
         runs[overlap] = (records(folder, rounds, tmp_path / str(overlap)), [timeless(rec) for rec in log], gaps,
                          before, after)
     with_overlap, without = runs[True], runs[False]
@@ -540,6 +553,8 @@ def test_the_overlap_gives_the_bytes_of_waiting_for_each_whole_round(pg_kind, tm
     assert with_overlap[0] == without[0] and with_overlap[1] == without[1]
     assert with_overlap[2:] == without[2:]  # the gaps before each update, and what the served policy passes
     assert sum(early) >= rounds  # parts trained while their round was still sampled
+    if replicas > 1:
+        assert all(rec["step.json"]["forward_passes"] == 3 * rec["step.json"]["parts"] for rec in with_overlap[0])
     for r, rec in enumerate(with_overlap[0]):  # each group that trains is one part, in draw order
         trains = [g["task"] for g in rec["groups"] if g["status"] == "mixed"]
         assert rec["rollout.json"]["parts"] == rec["step.json"]["parts"] == len(trains), r
