@@ -242,9 +242,10 @@ def test_a_corrupt_round_is_refused_before_any_row_is_written(tmp_path):
 class FakeTrainer:
     def __init__(self, refuse_at=None):
         self.steps, self.saved, self.souped, self.refuse_at = [], [], None, refuse_at
-        self.parts, self.discarded = [], 0
+        self.parts, self.discarded, self.begun = [], 0, []
 
-    def begin(self, *, drop_zero=True):
+    def begin(self, *, drop_zero=True, **given):
+        self.begun.append(given)  # what train_rounds passed beyond drop_zero
         return FakeUpdate(self, drop_zero)
 
     def save(self, d):
@@ -304,6 +305,7 @@ def test_the_training_side_steps_each_round_on_a_schedule_and_soups(tmp_path):
     out = rd.train_rounds(folder, tr, rounds=6, lr=1.0, schedule={"warmup": 1, "floor": 0.0}, soup_every=1,
                           soup_form="factors", log=lambda _: None)
     assert [rec["updates"] for rec in out] == [1, 2, 2, 3, 4, 5]
+    assert tr.begun == [{}] * 6 and not any("again" in rec for rec in out)  # one update a round, begun as it always was
     assert [s[1] for s in tr.steps][:2] == [1.0, round(rd.cosine_lr(1, 6, 1.0, warmup=1), 6)]
     assert tr.steps[2][1] == tr.steps[3][1]  # a round that made no update does not advance the schedule
     assert "gap" in out[0] and "gap" not in out[1]
@@ -311,6 +313,79 @@ def test_the_training_side_steps_each_round_on_a_schedule_and_soups(tmp_path):
     assert tr.souped == (["005", "004", "001"], [0.5, 0.35, 0.15], "factors")  # of the checkpoints 0, 1, 3, 4, 5
     soup = json.loads((folder.root / "soup" / "soup.json").read_text(encoding="utf-8"))
     assert soup["steps"] == [5, 4, 2] and soup["form"] == "factors"
+
+
+def test_a_round_makes_its_later_updates_on_its_parts_again_at_its_rate_without_the_gate(tmp_path):
+    """updates=3: a round with rows to learn from makes three updates on them, its parts again in the order they came,
+    all at the round's one rate; the first begun as before, the other two ungated. A round with nothing to learn from
+    makes no more. The schedule counts rounds that moved, not updates."""
+    folder = rd.Folder(tmp_path, poll=0.01, timeout=5)
+    d = folder.round(0)
+    for i in range(2):
+        rd.write_part(d, i, [row(i)])
+    (d / "rollout.json").write_text(json.dumps({"policy": "pol-s0000", "parts": 2, "row_counts": {}}), encoding="utf-8")
+    (d / "ROLLED").touch()
+    rolled(folder, 1, [])
+    rolled(folder, 2, [row(0), row(1)])
+    tr = FakeTrainer()
+    out = rd.train_rounds(folder, tr, rounds=3, lr=1.0, schedule={"warmup": 0, "floor": 0.0}, updates=3,
+                          log=lambda _: None)
+    again = {"gated": False}
+    assert tr.begun == [{}, again, again, {}, {}, again, again]
+    assert tr.parts == [[["g0"], ["g1"]]] * 3 + [[[]]] + [[["g0", "g1"]]] * 3
+    rate = round(rd.cosine_lr(1, 3, 1.0), 6)
+    assert [s[:2] for s in tr.steps] == [(2, 1.0)] * 3 + [(0, rate)] + [(2, rate)] * 3
+    assert [rec["updates"] for rec in out] == [1, 1, 2] and [len(rec.get("again", [])) for rec in out] == [2, 0, 2]
+    rec = json.loads((folder.round(2) / "step.json").read_text(encoding="utf-8"))
+    assert rec["loss"] == 0.1 and rec["again"] == [{"loss": 0.1}] * 2 and rec["rows"] == 2
+
+
+@pytest.mark.parametrize("updates", [0, True, 1.5, "2"])
+def test_updates_is_a_whole_number_of_at_least_one(tmp_path, updates):
+    folder = rd.Folder(tmp_path, poll=0.01, timeout=5)
+    with pytest.raises(ValueError, match="updates"):
+        rd.train_rounds(folder, FakeTrainer(), rounds=1, lr=0.1, updates=updates, log=lambda _: None)
+    assert not folder.init.exists()  # refused before anything is written
+
+
+def test_more_than_one_update_a_round_is_refused_in_the_tis_form(tmp_path):
+    """The tis form's ratio is against each step's own forward: a round's second update would be bounded by
+    nothing. One update a round in that form is as it was."""
+    folder = rd.Folder(tmp_path, poll=0.01, timeout=5)
+    tr = FakeTrainer()
+    tr.signal = types.SimpleNamespace(form="tis")
+    with pytest.raises(ValueError, match="tis form"):
+        rd.train_rounds(folder, tr, rounds=1, lr=0.1, updates=2, log=lambda _: None)
+    assert not folder.init.exists()
+    rolled(folder, 0, [row(0)])
+    assert rd.train_rounds(folder, tr, rounds=1, lr=0.1, log=lambda _: None)[0]["updates"] == 1
+    tr.signal = types.SimpleNamespace(form="ppo")
+    rolled(rd.Folder(tmp_path / "ppo"), 0, [row(0)])
+    out = rd.train_rounds(rd.Folder(tmp_path / "ppo", poll=0.01, timeout=5), tr, rounds=1, lr=0.1, updates=2,
+                          log=lambda _: None)
+    assert len(out[0]["again"]) == 1
+
+
+def test_an_ungated_update_leaves_the_gate_as_it_was():
+    """RLTrainer._made tightens a gate that has a multiple after a gated step only. An ungated step (a round's later
+    update, whose mismatch is the trainer's own move) neither calibrates the gate nor fails in its calibration,
+    which refuses a step that would not have passed."""
+    from kilearn import signals as ks
+    from kilearn_run.stages.rollout import RLTrainer
+
+    t = RLTrainer.__new__(RLTrainer)  # _made only: no model
+    t.steps, t.kl, t.gate = 0, None, ks.MismatchGate()
+    t.signal = ks.PolicyGradient(form="ppo", low=0.8, high=1.28)
+    t.backend = types.SimpleNamespace(memory=lambda: {})
+    moved = {"pg": {"tokens": 10, "mean_ratio": 1.2, "delta_mean": 0.15, "delta_std": 0.5, "k3": 0.02,
+                    "truncated_share": None}}
+    m = types.SimpleNamespace(mismatch=moved, loss={"pg": 0.1}, weight={"pg": 10.0}, masked={"pg": 3.0},
+                              grad_norm=1.0, quarantined=[])
+    out = t._made({}, m, 0.0, gated=False)
+    assert t.gate == ks.MismatchGate() and "gate_calibrated" not in out and t.steps == 1
+    assert out["masked_share"] == 0.3 and out["mismatch"] == moved["pg"]
+    with pytest.raises(ValueError, match="calibrated on a step that passed"):
+        t._made({}, m, 0.0)  # the same step gated: the calibration refuses it
 
 
 def test_null_rounds_zero_advantages_and_a_refused_round_stops_the_run(tmp_path):
@@ -353,12 +428,13 @@ def pg_kind():
 
 
 def run_on_cpu(tmp_path, word_tokenizer, tiny_base, tiny_records, *, rounds, lr, null=False, publish=None,
-               soup=None, overlap=True, slow=0.0, early=None, replicas=1, batch=None):
+               soup=None, overlap=True, slow=0.0, early=None, replicas=1, batch=None, updates=1, trainer_kw=None):
     """A whole run on CPU (module docstring). Returns the folder, the training log, the trainer's and server's
     log-probability gaps before every update, and the probability of a passing first token, before and after.
     `overlap` is train_rounds'; `slow` delays each try by up to that many seconds (a random wait, the timing only);
     `early`, a list, gets for each part the trainer adds whether its round was not rolled yet. `replicas` > 1 trains
-    on that many CPU replicas (kilearn_run.device.replicated); `batch` replaces the recipe's."""
+    on that many CPU replicas (kilearn_run.device.replicated); `batch` replaces the recipe's. `updates` is
+    train_rounds'; `trainer_kw` goes to the trainer (RLTrainer). The gaps are read before each round's first update."""
     import torch
     from kilearn import loop
     from kilearn_run.device import backend_for
@@ -378,7 +454,7 @@ def run_on_cpu(tmp_path, word_tokenizer, tiny_base, tiny_records, *, rounds, lr,
         backend = ReplicatedBackend(["cpu"] * replicas)
     else:
         backend = backend_for("torch:cpu")
-    trainer = RLTrainer(recipe, backend, records_dir=tiny_records)
+    trainer = RLTrainer(recipe, backend, records_dir=tiny_records, **(trainer_kw or {}))
     serving = RLTrainer(recipe, backend_for("torch:cpu"), records_dir=tiny_records)  # the server's own copy
     # A target the model can reach: the half of the vocabulary on the positive side of its output matrix's main
     # direction, which one direction of the last hidden state raises together (a random half, such as the even ids,
@@ -401,8 +477,10 @@ def run_on_cpu(tmp_path, word_tokenizer, tiny_base, tiny_records, *, rounds, lr,
     gaps, begun = [], []
     begin = trainer.begin
 
-    def checked(**kw):  # before each update, the server sampled exactly what the trainer holds
+    def checked(**kw):  # before each round's first update, the server sampled exactly what the trainer holds
         update = begin(**kw)
+        if not kw.get("gated", True):  # a later update of the same round: the trainer has moved since
+            return update
         add, finish, held = update.add, update.finish, []
         r = len(begun)
         begun.append(r)
@@ -444,7 +522,7 @@ def run_on_cpu(tmp_path, word_tokenizer, tiny_base, tiny_records, *, rounds, lr,
         thread.start()
         log = rd.train_rounds(folder, trainer, rounds=rounds, lr=lr, null=null, refused=(loop.MismatchRefused,),
                               soup_form=soup[0] if soup else "exact", soup_every=soup[1] if soup else None,
-                              overlap=overlap, log=lambda _: None)
+                              overlap=overlap, updates=updates, log=lambda _: None)
         thread.join(timeout=60)
         before, after = p_pass("pol"), p_pass(ro.served["name"])
     finally:
@@ -558,3 +636,30 @@ def test_the_overlap_gives_the_bytes_of_waiting_for_each_whole_round(pg_kind, tm
     for r, rec in enumerate(with_overlap[0]):  # each group that trains is one part, in draw order
         trains = [g["task"] for g in rec["groups"] if g["status"] == "mixed"]
         assert rec["rollout.json"]["parts"] == rec["step.json"]["parts"] == len(trains), r
+
+
+
+@pytest.mark.parametrize("aggregation", ["token", "constant"])
+def test_a_run_on_cpu_with_two_updates_a_round_bounds_the_second_by_its_clip(pg_kind, tmp_path, word_tokenizer,
+                                                                             tiny_base, tiny_records, aggregation):
+    """updates=2 in the ppo form, with a gate whose calibrated bounds are tight. Each round's second update starts
+    where the first left the trainer, away from what the sampler served: its mismatch is that move, past the gate's
+    bounds, and it is made anyway (ungated), with the clip taking out tokens where the move is large; the first
+    update's clip takes none. The next round samples the adapter after both: its first update measures no mismatch,
+    and its gate passes it. The run learns. Part by part (token aggregation) and stepped at the end (constant)."""
+    from kilearn import signals as ks
+
+    gate = ks.MismatchGate(floors=(1e-5, 1e-5, 1e-5))
+    folder, log, gaps, local, before, after = run_on_cpu(
+        tmp_path, word_tokenizer, tiny_base, tiny_records, rounds=8, lr=0.05, updates=2,
+        trainer_kw={"pg_form": "ppo", "pg_band": (0.8, 1.28), "gate": gate, "aggregation": aggregation})
+    calibrated = log[0]["gate_calibrated"]
+    assert calibrated["std"] < 1e-4 and all(rec["gate"] == calibrated for rec in log[1:])
+    assert all(len(rec["again"]) == 1 and rec["streamed"] == (aggregation == "token") for rec in log)
+    assert gaps and all(g == pytest.approx(0.0, abs=1e-5) for g in gaps)  # each round served what the trainer held
+    assert all(rec["mismatch"]["delta_std"] < 1e-5 and rec["masked_share"] == 0.0 for rec in log)
+    later = [rec["again"][0] for rec in log]
+    assert all("gate" not in a and "gate_calibrated" not in a for a in later)
+    assert all(a["mismatch"]["delta_std"] > calibrated["std"] for a in later)  # a gated second update was refused
+    assert any(a["masked_share"] > 0 for a in later) and all(a["masked_share"] < 0.5 for a in later)
+    assert after > before + 0.03, (before, after)

@@ -1050,7 +1050,7 @@ module kilearn_run.rl.rounds
   read_rows: def kilearn_run.rl.rounds.read_rows(d: 'Path') -> 'list[Row]'
   soup_picks: def kilearn_run.rl.rounds.soup_picks(saved: 'Sequence') -> 'tuple'
   tensor_digest: def kilearn_run.rl.rounds.tensor_digest(adapter_dir: 'str | Path') -> 'str'
-  train_rounds: def kilearn_run.rl.rounds.train_rounds(folder: 'Folder', trainer, *, rounds: 'int', lr: 'float', schedule: 'Mapping[str, Any] | None' = None, null: 'bool' = False, soup_every: 'int | None' = None, soup_form: 'str' = 'exact', publish: 'Callable[[Path, Path], Mapping] | None' = None, refused: 'tuple[type[BaseException], ...]' = (), overlap: 'bool' = True, log: 'Callable[[str], None]' = <built-in function print>) -> 'list[dict]'
+  train_rounds: def kilearn_run.rl.rounds.train_rounds(folder: 'Folder', trainer, *, rounds: 'int', lr: 'float', schedule: 'Mapping[str, Any] | None' = None, null: 'bool' = False, soup_every: 'int | None' = None, soup_form: 'str' = 'exact', publish: 'Callable[[Path, Path], Mapping] | None' = None, refused: 'tuple[type[BaseException], ...]' = (), overlap: 'bool' = True, updates: 'int' = 1, log: 'Callable[[str], None]' = <built-in function print>) -> 'list[dict]'
   write_part: def kilearn_run.rl.rounds.write_part(d: 'Path', index: 'int', rows: 'Sequence[Row]') -> 'None'
   write_rows: def kilearn_run.rl.rounds.write_rows(d: 'Path', rows: 'Sequence[Row]') -> 'None'
 
@@ -1252,23 +1252,23 @@ module kilearn_run.stages
 module kilearn_run.stages.rollout
   ADV: str = 'advantages'
   RLTrainer: class kilearn_run.stages.rollout.RLTrainer(object)(recipe, backend=None, *, records_dir=None, init_adapter: 'str | Path | None' = None, kl_beta: 'float' = 0.0, kl_form: 'str' = 'exact', kl_clip: 'float | None' = None, aggregation: 'str' = 'token', pg_form: 'str' = 'masked', pg_band: 'tuple[float, float] | None' = None, kl_against: 'str' = 'base', pg_cap: 'float | None' = None, gate: 'ks.MismatchGate | None' = None)
-    .begin(self, *, drop_zero: 'bool' = True) -> 'RoundUpdate | WholeRound'
+    .begin(self, *, drop_zero: 'bool' = True, gated: 'bool' = True) -> 'RoundUpdate | WholeRound'
     .gap(self, rr: 'RoundRows', *, rows: 'int' = 64) -> 'dict'
     .hold_reference_here(self) -> 'None'
     .load_peft(self, peft_dir: 'str | Path', *, names=None, targets: 'str | None' = None) -> 'dict'
     .save(self, out_dir: 'str | Path', *, codec: 'Mapping | None' = None) -> 'dict'
     .sft(self, rr: 'RoundRows', *, lr: 'float', epochs: 'int', rows_per_step: 'int' = 16, seed: 'int' = 0) -> 'dict'
     .soup(self, sources: 'Sequence[str | Path]', weights: 'Sequence[float]', out_dir: 'str | Path', *, codec: 'Mapping | None' = None, form: 'str' = 'exact') -> 'dict'
-    .step(self, rr: 'RoundRows', *, lr: 'float', drop_zero: 'bool' = True) -> 'dict'
+    .step(self, rr: 'RoundRows', *, lr: 'float', drop_zero: 'bool' = True, gated: 'bool' = True) -> 'dict'
   RoundRows: class kilearn_run.stages.rows.RoundRows(object)(rows: 'list[Row]', counts: 'dict' = <factory>) -> None
-  RoundUpdate: class kilearn_run.stages.rollout.RoundUpdate(object)(trainer: 'RLTrainer', *, drop_zero: 'bool' = True)
+  RoundUpdate: class kilearn_run.stages.rollout.RoundUpdate(object)(trainer: 'RLTrainer', *, drop_zero: 'bool' = True, gated: 'bool' = True)
     .add(self, rows: 'Sequence[Row]') -> 'dict'
     .discard(self) -> 'None'
     .finish(self, *, lr: 'float', counts: 'Mapping | None' = None) -> 'dict'
   Row: class kilearn_run.stages.rows.Row(object)(ids: 'list[int]', sampled: 'list[bool]', sampler_logprobs: 'list[float]', group: 'str', reward: 'float', episode: 'int', advantage: 'float' = 0.0, routing: 'Any' = None, calls: 'list[int]' = <factory>, truncated: 'bool' = False, finishes: 'list[str]' = <factory>) -> None
     .active: property
   SLP: str = 'sampler_logprobs'
-  WholeRound: class kilearn_run.stages.rollout.WholeRound(object)(trainer: 'RLTrainer', *, drop_zero: 'bool' = True)
+  WholeRound: class kilearn_run.stages.rollout.WholeRound(object)(trainer: 'RLTrainer', *, drop_zero: 'bool' = True, gated: 'bool' = True)
     .add(self, rows: 'Sequence[Row]') -> 'dict'
     .discard(self) -> 'None'
     .finish(self, *, lr: 'float', counts: 'Mapping | None' = None) -> 'dict'

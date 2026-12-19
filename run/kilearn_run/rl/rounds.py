@@ -2,7 +2,7 @@
 
 The sampling side serves the policy (a LoRA adapter on an OpenAI-compatible server such as vLLM), collects each step's
 groups (`kilearn_run.rl.groups`) and writes their rows; the training side makes one update a round from those rows
-and saves the adapter the sampling side serves next. They share nothing but the folder (one run's, started empty), so
+(or a few, `train_rounds(updates=)`) and saves the adapter the sampling side serves next. They share nothing but the folder (one run's, started empty), so
 the trainer can run on its own devices while the sampling side stays one process, and either can be stopped by a STOP
 file.
 
@@ -23,7 +23,7 @@ later.
     NNN/groups.jsonl                              sampling: every group drawn (task, family, status, passes, rewards)
     NNN/episodes.jsonl                            sampling: every kept try's calls (the last `keep_episodes` rounds)
     NNN/rollout.json, NNN/ROLLED                  sampling: the round's counts and parts; its rows are complete
-    NNN/adapter, NNN/step.json, NNN/TRAINED       training: the update and the adapter after it
+    NNN/adapter, NNN/step.json, NNN/TRAINED       training: the round's update(s) and the adapter after them
     NNN/REFUSED, STOP                             either: the round was refused, the run ends
     soup/adapter or soup/peft, soup/soup.json     training: the late/mid/early soup, when asked
     done.json                                     sampling: how the run ended
@@ -435,7 +435,7 @@ def soup_picks(saved: Sequence) -> tuple:
 def train_rounds(folder: Folder, trainer, *, rounds: int, lr: float, schedule: Mapping[str, Any] | None = None,
                  null: bool = False, soup_every: int | None = None, soup_form: str = "exact",
                  publish: Callable[[Path, Path], Mapping] | None = None,
-                 refused: tuple[type[BaseException], ...] = (), overlap: bool = True,
+                 refused: tuple[type[BaseException], ...] = (), overlap: bool = True, updates: int = 1,
                  log: Callable[[str], None] = print) -> list[dict]:
     """The training side (module docstring). `trainer` is a kilearn_run.stages.rollout.RLTrainer (or one with its
     begin, gap, save and soup). Each round's update is made a part at a time (`RLTrainer.begin`, RoundUpdate): with
@@ -453,9 +453,24 @@ def train_rounds(folder: Folder, trainer, *, rounds: int, lr: float, schedule: M
     "served": each published as the server takes it (`publish`, by default a bf16 PEFT folder, peft_publisher) into
     soup/served/NNN, and those folders' A and B averaged into soup/peft (kilearn.peft.soup). "served" averages what
     was served, rounded as it was; "factors" averages the trainer's own tensors (fp32 where the model keeps a layer in
-    fp32) and rounds once, so the two may differ by a 16-bit step there."""
+    fp32) and rounds once, so the two may differ by a 16-bit step there.
+    `updates` (default 1) is how many updates a round makes on its rows. Each after the first runs all of the round's
+    rows again, part by part in the order they came, at the round's rate, once the first is made: so the overlap
+    hides the first only. Those later updates are made without the trainer's gate (`RLTrainer.begin(gated=False)`):
+    the trainer has moved from the sampler on purpose, and the policy gradient's ratio to the sampler's
+    log-probabilities measures that move, which its band bounds (the "ppo" clip, the "masked" band). The "tis" form
+    takes its ratio against each step's own forward, 1 at every step, so a later update would be bounded by nothing:
+    refused. step.json keeps the first update's record as it was and adds "again", the later updates' records (their
+    "masked_share" is the share of tokens the band took out). "updates" still counts the rounds that moved: the
+    schedule's rate and the soup's checkpoints count rounds, whatever a round made."""
     if soup_form not in ("exact", "factors", "served"):
         raise ValueError(f"a soup's form is exact, factors or served, not {soup_form!r}")
+    if isinstance(updates, bool) or not isinstance(updates, int) or updates < 1:
+        raise ValueError(f"updates is how many updates a round makes, a whole number >= 1, not {updates!r}")
+    if updates > 1 and getattr(getattr(trainer, "signal", None), "form", None) == "tis":
+        raise ValueError("more than one update a round needs a ratio the later updates can leave: the tis form's is "
+                         "against each step's own forward, 1 at every step, so nothing would bound them. Use the "
+                         "ppo form (its clip) or the masked form (its band)")
     if soup_every is not None:
         checkpoint_rounds([], soup_every)  # a bad interval is refused before anything runs
     init = folder.init
@@ -474,12 +489,15 @@ def train_rounds(folder: Folder, trainer, *, rounds: int, lr: float, schedule: M
         update = trainer.begin(drop_zero=not null)
         parts = RoundParts(folder, r, overlap=overlap)
         gapped: list[Row] = []  # the rows the trainer's gap reads, kept where it is read
+        held: list[list[Row]] = []  # the round's parts as they came, for its later updates
         for rows in parts:
             if null:
                 for row in rows:
                     row.advantage = 0.0
             if r == 0 or null:
                 gapped.extend(rows)
+            if updates > 1:
+                held.append(rows)
             update.add(rows)
         if parts.rollout is None:  # refused by the sampler, or stopped: nothing moves
             update.discard()
@@ -499,13 +517,22 @@ def train_rounds(folder: Folder, trainer, *, rounds: int, lr: float, schedule: M
             _write_json(d / "step.json", rec)
             folder.refuse(d)
             raise
+        if updates > 1 and "skipped" not in rec:
+            again = []
+            for _ in range(updates - 1):
+                more = trainer.begin(drop_zero=not null, gated=False)
+                for rows in held:
+                    more.add(rows)
+                again.append(more.finish(lr=rate))
+            rec["again"] = again
         applied.append("skipped" not in rec)
         rec["updates"] = sum(applied)
         trainer.save(d / "adapter")  # the same adapter when the round moved nothing
         rec.update(waited=round(parts.waited, 3), after_rolled=round(time.monotonic() - parts.rolled_at, 3))
         _write_json(d / "step.json", rec)
         (d / "TRAINED").touch()
-        log(f"round {r:03d}: {update.rows} rows, lr {rate:.3g}, loss {rec.get('loss')}, updates {rec['updates']}")
+        more = f", then loss {[a.get('loss') for a in rec['again']]}" if rec.get("again") else ""
+        log(f"round {r:03d}: {update.rows} rows, lr {rate:.3g}, loss {rec.get('loss')}{more}, updates {rec['updates']}")
         out.append(rec)
     if soup_every is not None:
         picked_from = checkpoint_rounds(applied, soup_every)

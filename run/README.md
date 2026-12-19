@@ -249,7 +249,10 @@ a reward and an advantage), `collate` and `pack` into kilearn batches, and `RLTr
 LoRA adapter with its optimizer across rounds. Turning a rollout system's own records into rows is the caller's. Its
 `pg_form` picks the policy gradient's form ("masked", "ppo" with `pg_band`, "tis" with `pg_cap`), and `gate` (a
 `kilearn.signals.MismatchGate`) refuses a round whose trainer sits too far from its sampler before anything moves,
-tightened once to the first passing round's own measurement. Each round reports what it measured (`mismatch`). On the
+tightened once to the first passing round's own measurement. Each round reports what it measured (`mismatch`).
+`rl.rounds.train_rounds(updates=N)` makes N updates a round on its rows (1 by default): each after the first runs them
+again, ungated (`gated=False`), the ratio to the sampler then bounded by the policy gradient's band (the "ppo" clip or
+the "masked" band; the "tis" form, whose ratio is 1 at every step, is refused). On the
 replicated backend a whole step (`step`) takes one signal and refuses a gate; a round made a part at a time
 (`RLTrainer.begin`, what `rl.rounds.train_rounds` makes) takes a KL beside the policy gradient and the gate there too,
 and the trainer shares its start adapter and KL reference with every replica (`share`). A row may carry its sampler's
