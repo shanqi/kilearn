@@ -122,6 +122,23 @@ def test_a_finished_suite_is_reused_and_one_with_infra_errors_is_not(adapter, tm
     assert env2.runs[("a", 0)] == 2  # an infra error left: scored again
 
 
+def test_a_served_model_is_scored_as_the_server_serves_it(adapter, tmp_path):
+    server, env = FakeServer(also=("decider", "cand")), env_of(PLAN)
+    s = ep.score(env, TASKS, server, label="m", out_dir=tmp_path, model="cand", samples=3, seed=5,
+                 require=("decider",), log=lambda _: None)
+    assert server.log == [] and server.loaded == {}  # nothing loaded, unloaded or reset
+    assert (s["adapter"], s["sha256"], s["tensor_sha256"], s["served_as"]) == (None, None, None, "cand")
+    assert (s["passed"], s["total"], s["infra_errors"], s["retries"]) == (5, 9, 1, 3)
+    tries = [json.loads(line) for line in (tmp_path / "m" / "tries.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert {t["episode"]["record"]["model"] for t in tries if t["episode"]} == {"cand"}
+    with pytest.raises(RuntimeError, match="not served: \\['other'\\]"):
+        ep.score(env_of(PLAN), TASKS, server, label="n", out_dir=tmp_path, model="other", log=lambda _: None)
+    for adapter_dir, model in ((adapter, "cand"), (None, None)):
+        with pytest.raises(ValueError, match="one of the two"):
+            ep.score(env, TASKS, server, adapter_dir, label="o", out_dir=tmp_path, model=model, log=lambda _: None)
+    assert server.log == []
+
+
 def test_what_cannot_be_scored_is_refused(adapter, tmp_path):
     with pytest.raises(RuntimeError, match="not served: \\['decider'\\]"):
         ep.score(env_of(PLAN), TASKS, FakeServer(also=()), adapter, label="c", out_dir=tmp_path,
