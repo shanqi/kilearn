@@ -249,3 +249,80 @@ def test_distinct_finds_unwritten_and_duplicate_rows():
     assert not routed.distinct(np.array([[[-1, 3]]]))
     assert routed.distinct(np.array([[[4]]]))  # k = 1: nothing to compare
     assert not routed.distinct("not base64!") and not routed.distinct(None)
+
+
+# Startup logs as vLLM writes them: the arguments' echo, then the engine's own configuration line.
+ECHO = "(APIServer pid=1) INFO [startup.py:96] non-default args: {%s}\n"
+ENGINE = "(EngineCore pid=2) INFO [core.py:156] Initializing a V1 LLM engine (v0.1.dev26393+gf247de72b) with config: %s\n"
+PLAIN = (ECHO % "'enable_prefix_caching': False, 'generation_config': 'vllm', 'logprobs_mode': 'processed_logprobs'"
+         + ENGINE % "model='/m', seed=0, enable_prefix_caching=False, enable_chunked_prefill=True")
+ROUTED = (ECHO % "'enable_return_routed_experts': True, 'generation_config': 'vllm', 'logprobs_mode': 'processed_logprobs'"
+          + ENGINE % ("aux_output_config=AuxOutputConfig(enable_return_routed_experts=True, max_bytes=None), "
+                      "enable_prefix_caching=True, enable_chunked_prefill=True"))
+
+
+def test_a_server_started_as_asked_is_read_with_its_version():
+    assert vllm.check_startup(PLAIN, prefix_caching=False) == {
+        "routing": False, "prefix_caching": False, "generation_config": "vllm", "logprobs_mode": "processed_logprobs",
+        "version": "0.1.dev26393+gf247de72b", "git_commit": "f247de72b"}
+    assert vllm.check_startup(ROUTED, routing=True)["prefix_caching"] is True
+    assert vllm.check_startup(PLAIN)["prefix_caching"] is None  # not stated: not checked
+
+
+@pytest.mark.parametrize("log, problem", [
+    # a canary's shape: prefix caching on, a model's generation_config.json over vLLM's sampling, no logprobs mode
+    ("(APIServer pid=648) INFO [startup.py:96] non-default args: {'enable_lora': True}\n"
+     + ENGINE % "enable_prefix_caching=True, enable_chunked_prefill=True"
+     + "(APIServer pid=648) WARNING [model.py:2129] Default vLLM sampling parameters have been overridden by the "
+       "model's `generation_config.json`: `{'temperature': 1.0, 'top_k': 20, 'top_p': 0.95}`.\n",
+     "enable_prefix_caching=True"),
+    (PLAIN.replace("enable_prefix_caching=False", "enable_prefix_caching=True"), "enable_prefix_caching=True"),
+    (PLAIN.replace("enable_prefix_caching=False", "chunked=True"), "does not show enable_prefix_caching=False"),
+    (PLAIN + "WARNING Default vLLM sampling parameters have been overridden by generation_config.json\n",
+     "Default vLLM sampling parameters have been overridden"),
+    (PLAIN.replace("'generation_config': 'vllm', ", ""), "generation_config is not 'vllm'"),
+    (PLAIN.replace(", 'logprobs_mode': 'processed_logprobs'", ""), "logprobs_mode is not 'processed_logprobs'"),
+    (PLAIN.replace("processed_logprobs", "raw_logprobs"), "logprobs_mode is not 'processed_logprobs'"),
+])
+def test_each_setting_a_policy_needs_is_refused_when_the_log_says_otherwise(log, problem):
+    with pytest.raises(vllm.StartupError, match=problem):
+        vllm.check_startup(log, prefix_caching=False)
+
+
+@pytest.mark.parametrize("log, problem", [
+    (ROUTED.replace("enable_return_routed_experts=True", "enable_return_routed_experts=False"),
+     "enable_return_routed_experts=False"),
+    # the arguments' echo alone: the engine's configuration line must show the routing and the cache
+    (ECHO % "'enable_return_routed_experts': True, 'generation_config': 'vllm', 'logprobs_mode': 'processed_logprobs'"
+     + "(EngineCore pid=2) INFO [core.py:156] Initializing a V1 LLM engine with config: enable_prefix_caching=True\n",
+     "AuxOutputConfig"),
+    (ROUTED.replace("enable_prefix_caching=True", "enable_prefix_caching=False"), "enable_prefix_caching=False"),
+    (ROUTED.replace("enable_prefix_caching=True, ", ""), "does not show enable_prefix_caching=True"),
+])
+def test_routing_needs_the_engine_to_return_it_through_the_prefix_cache(log, problem):
+    with pytest.raises(vllm.StartupError, match=problem):
+        vllm.check_startup(log, routing=True)
+
+
+def test_server_info_counts_where_the_log_is_silent_and_wins_on_the_version():
+    echo_only = (ECHO % "'enable_return_routed_experts': True, 'generation_config': 'vllm', "
+                        "'logprobs_mode': 'processed_logprobs'")
+    info = {"version": "0.1.dev999+gabcdef123",
+            "server_info": {"aux_output_config": {"enable_return_routed_experts": True},
+                            "cache_config": {"enable_prefix_caching": True}}}
+    seen = vllm.check_startup(echo_only, routing=True, info=info)
+    assert (seen["version"], seen["git_commit"]) == ("0.1.dev999+gabcdef123", "abcdef123")
+    said_no = {"server_info": {"vllm_config": {"enable_return_routed_experts": False}}}
+    with pytest.raises(vllm.StartupError, match="enable_return_routed_experts=False"):
+        vllm.check_startup(ROUTED, routing=True, info=said_no)
+
+
+def test_raw_logprobs_may_go_unsaid_but_not_contradicted_and_bad_requests_are_refused():
+    raw = PLAIN.replace(", 'logprobs_mode': 'processed_logprobs'", "")
+    assert vllm.check_startup(raw, mode="raw_logprobs")["logprobs_mode"] == "raw_logprobs"
+    with pytest.raises(vllm.StartupError, match="logprobs_mode is not 'raw_logprobs'"):
+        vllm.check_startup(PLAIN, mode="raw_logprobs")
+    with pytest.raises(ValueError, match="mode is one of"):
+        vllm.check_startup(PLAIN, mode="logits")
+    with pytest.raises(ValueError, match="routing needs prefix caching"):
+        vllm.check_startup(ROUTED, routing=True, prefix_caching=False)
