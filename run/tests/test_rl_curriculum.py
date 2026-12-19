@@ -69,7 +69,41 @@ def test_round_robin_goes_round_skips_graduated_and_recycles_when_all_graduated(
         for step in (6, 7):
             outcome(cur, t, "all_pass", step)
     assert len(cur.active_ids) == 0 and len(cur.draw(5, step=8)) == 5  # every task graduated: all come round again
-    assert [t.id for t in cur.draw(3, exclude={"t0", "t1"}, step=9)] == ["t3", "t4", "t2"]  # the cursor carries on
+    # the default carries on from a count into the tasks it could draw (here t2-t4), not from the last task drawn
+    assert [t.id for t in cur.draw(3, exclude={"t0", "t1"}, step=9)] == ["t3", "t4", "t2"]
+
+
+def drawn_by_waves(cur, steps):
+    """A step's draws as a sampler's waves make them: 4 tasks, then 2 more excluding the first 4."""
+    seen = []
+    for step in range(1, steps + 1):
+        first = [t.id for t in cur.draw(4, step=step)]
+        seen += first + [t.id for t in cur.draw(2, exclude=set(first), step=step)]
+    return seen
+
+
+def test_round_robin_by_default_skips_tasks_when_the_excluded_change_between_draws():
+    """Today's round robin, kept as the default because recorded runs' draws depend on it: 10 tasks drawn 4 then 2
+    a step only ever draw t0-t3 and t8-t9."""
+    cur = Curriculum(tasks(10))
+    assert sorted(set(drawn_by_waves(cur, 5))) == ["t0", "t1", "t2", "t3", "t8", "t9"]
+    assert cur.settings()["walk"] is False and cur.state()["last"] is None
+
+
+def test_round_robin_with_walk_carries_on_from_the_last_task_drawn_and_reaches_every_task():
+    ts = tasks(10)
+    cur = Curriculum(ts, walk=True)
+    assert drawn_by_waves(cur, 2) == ["t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8", "t9", "t0", "t1"]
+    assert cur.settings()["walk"] is True and cur.state()["last"] == "t1"
+    for step in (3, 4):  # t2 and t3 graduate: skipped; the walk goes on past them
+        outcome(cur, ts[2], "all_pass", step)
+        outcome(cur, ts[3], "all_pass", step)
+    assert [t.id for t in cur.draw(3, exclude={"t4"}, step=5)] == ["t5", "t6", "t7"]
+    assert [t.id for t in cur.draw(4, step=6)] == ["t8", "t9", "t0", "t1"]
+    for t in ts:  # every task graduated: all come round again, from where the walk was
+        for step in (7, 8):
+            outcome(cur, t, "all_pass", step)
+    assert [t.id for t in cur.draw(3, exclude={"t3"}, step=9)] == ["t2", "t4", "t5"]
 
 
 def test_graduation_asks_the_evolver_for_a_harder_task_once():
@@ -215,6 +249,30 @@ def test_bad_settings_are_refused():
                       ({"max_retests": -1}, "max_retests")):
         with pytest.raises(ValueError, match=match):
             Curriculum(tasks(1), **kw)
+
+
+def test_the_state_is_json_with_each_tasks_state_the_cursor_and_the_generator():
+    import json
+    import random
+
+    ts = tasks(5)
+    cur = Curriculum(ts, evolver=Evolver())
+    cur.draw(3, step=1)
+    outcome(cur, ts[0], "all_pass", 1)
+    outcome(cur, ts[0], "all_pass", 2)  # graduates, and a harder task joins
+    state = json.loads(json.dumps(cur.state()))
+    assert state["cursor"] == 3 and state["order"] == ["t0", "t1", "t2", "t3", "t4", "t0+h"]
+    assert state["states"]["t0"]["graduated"] and state["states"]["t0"]["all_pass_streak"] == 2
+    assert state["states"]["t0+h"]["evolved"] and state["counts"] == {"graduated": 1}
+    assert state["mastered"] == [["f", "b", "easy"]]
+    picked = Curriculum(tasks(12, families=("a", "b", "c")), adaptive=True, seed=3)
+    for step in (1, 2):
+        picked.draw(4, step=step)
+    state = json.loads(json.dumps(picked.state()))
+    rng = random.Random()
+    rng.setstate((state["rng"][0], tuple(state["rng"][1]), state["rng"][2]))
+    assert [rng.random() for _ in range(3)] == [picked._rng.random() for _ in range(3)]  # it goes on from there
+    assert state["draws"] == 8 and sum(state["family_draws"].values()) == 8 and state["step"] == 2
 
 
 def test_curriculum_imports_no_torch():

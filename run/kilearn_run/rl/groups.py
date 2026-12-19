@@ -10,7 +10,13 @@ signal (a mixed group: some tries passed, some failed, under the default rule) o
 - A try is "ok", a "policy_failure" (the policy's own fault, kept in its group as a failure: a timeout, say) or
   "infra" (the server or the environment's programs failed; says nothing about the policy). The environment's
   `outcome(task, episode)` decides where it has one; otherwise an episode error is infra. Infra tries are run again,
-  every infra slot of the group at once, up to `infra_retries` times, under the same seed.
+  every infra slot of the group at once, up to `infra_retries` times, under the same seed. A try whose `outcome` or
+  `grade` raised is a "grade_error": counted (`tries_grade_error`), not run again, and its group is skipped as one
+  with an infra try is (`skipped_grade_error`); the step goes on.
+- A policy failure keeps its grader's reward (marked failed) by default. With `policy_failure_reward`, it gets the
+  failing reward instead, the one the signal's advantage form treats as a plain failure (the signal's `floor`
+  where it has one, else 0), its grader's reward kept in its grade's details ("grader_reward"): a try that timed
+  out, say, then never earns partial credit for what it did before it stopped.
 - The wave's groups settle in draw order, each as soon as its own tries (and their retries) are in, while the rest
   of the wave runs on: so a group that trains is ready (`on_group`) long before the step ends, and always in the
   same order. Any try's result depends on its task, slot, seed and policy only, never on when it ran.
@@ -30,6 +36,7 @@ signal (a mixed group: some tries passed, some failed, under the default rule) o
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import threading
 import time
@@ -42,10 +49,11 @@ from kilearn_run.envs import Environment, Episode, Grade
 from kilearn_run.serve import Policy
 from kilearn_run.stages.rows import Row, episode_rows
 
-__all__ = ["Curriculum", "Group", "GroupSampler", "Signal", "StepTries", "Try", "attempt", "drgrpo",
-           "failure_sample", "task_seed"]
+__all__ = ["Curriculum", "Group", "GroupSampler", "Signal", "StepTries", "Try", "attempt", "described", "drgrpo",
+           "failing_reward", "failure_sample", "task_seed"]
 
-KINDS = ("ok", "policy_failure", "infra")
+KINDS = ("ok", "policy_failure", "infra")  # what an environment's `outcome` may say; "grade_error" is the sampler's
+SKIPPED = ("skipped_infra", "skipped_grade_error", "corrupt")  # group statuses that never train
 
 
 def task_seed(seed: int, step: int, task_id: str) -> int:
@@ -63,6 +71,20 @@ class Signal:
     rewards: list[float]
     advantages: list[float]
     contributes: bool
+
+
+_PLAIN = (str, int, float, bool, type(None))
+
+
+def described(fn: Any) -> Any:
+    """A callable (or a class) as plain data, for a run's record: "module.name"; a functools.partial as its
+    function, with its arguments where they are plain (anything else by its type's name)."""
+    if isinstance(fn, functools.partial):
+        plain = lambda v: v if isinstance(v, _PLAIN) else type(v).__name__  # noqa: E731
+        return {"function": described(fn.func), "args": [plain(a) for a in fn.args],
+                "keywords": {k: plain(v) for k, v in sorted(fn.keywords.items())}}
+    named = fn if hasattr(fn, "__qualname__") else type(fn)
+    return f"{getattr(named, '__module__', None)}.{named.__qualname__}"
 
 
 def drgrpo(task: Any, grades: Sequence[Grade], *, floor: float | None = None) -> Signal:
@@ -99,8 +121,9 @@ class Curriculum(Protocol):
 
 @dataclass
 class Try:
-    """One try of a task: its slot in the group, seed, episode, grade (None for infra), kind, and the earlier tries of
-    the same slot that failed for infrastructure (their errors)."""
+    """One try of a task: its slot in the group, seed, episode, grade (None for infra and grade_error), kind, the
+    earlier tries of the same slot that failed for infrastructure (their errors), and, for a grade_error, what the
+    environment's outcome or grade raised."""
 
     task: str
     slot: int
@@ -109,35 +132,67 @@ class Try:
     grade: Grade | None
     kind: str
     retried: list[str] = field(default_factory=list)
+    error: str | None = None
 
 
-def attempt(env: Environment, task: Any, slot: int, seed: int, policy: Policy, work_dir: str | Path) -> Try:
+def attempt(env: Environment, task: Any, slot: int, seed: int, policy: Policy, work_dir: str | Path, *,
+            grade_errors: bool = False, failing_reward: float | None = None) -> Try:
     """One try of `task` in `slot` under `seed`: run (an exception is an episode error), classified (the environment's
-    `outcome`, else infra on an error), and graded unless infra; a policy failure never passes."""
+    `outcome`, else infra on an error), and graded unless infra; a policy failure never passes.
+
+    With `grade_errors`, an exception from the environment's `outcome` or `grade` makes the try a "grade_error" (no
+    grade; `Try.error` says what was raised) instead of ending the caller's work; without, it is raised, as before.
+    With `failing_reward`, a policy failure's reward is that, its grader's kept in the details ("grader_reward");
+    without, it keeps its grader's."""
     t0 = time.monotonic()
     try:
         episode = env.run(task, policy, attempt=slot, seed=seed, work_dir=Path(work_dir))
     except Exception as exc:  # noqa: BLE001 - one broken try never ends the step
         episode = Episode(task=task.id, attempt=slot, seed=seed, error=f"{type(exc).__name__}: {exc}",
                           seconds=round(time.monotonic() - t0, 3))
-    kind = env.outcome(task, episode) if hasattr(env, "outcome") else ("infra" if episode.error else "ok")
+    try:
+        kind = env.outcome(task, episode) if hasattr(env, "outcome") else ("infra" if episode.error else "ok")
+    except Exception as exc:
+        if not grade_errors:
+            raise
+        return _grade_error(task, slot, seed, episode, "outcome", exc)
     if kind not in KINDS:
         raise ValueError(f"{env.NAME}.outcome returned {kind!r}, not one of {KINDS}")
     grade = None
     if kind != "infra":
-        grade = env.grade(task, episode)
+        try:
+            grade = env.grade(task, episode)
+        except Exception as exc:
+            if not grade_errors:
+                raise
+            return _grade_error(task, slot, seed, episode, "grade", exc)
         if kind == "policy_failure" and grade.passed:
             grade = Grade(passed=False, reward=grade.reward, failures=[*grade.failures, "policy failure: "
                                                                      f"{episode.error or 'did not finish'}"],
                           details=grade.details)
+        if kind == "policy_failure" and failing_reward is not None:
+            grade = Grade(passed=False, reward=float(failing_reward), failures=grade.failures,
+                          details={**grade.details, "grader_reward": grade.reward})
     return Try(task=task.id, slot=slot, seed=seed, episode=episode, grade=grade, kind=kind)
+
+
+def failing_reward(signal: Callable[..., Signal]) -> float:
+    """The reward a signal's advantage form treats as a plain failure: its `floor` where it has one (drgrpo's, as a
+    keyword of a functools.partial or an attribute), else 0."""
+    floor = signal.keywords.get("floor") if isinstance(signal, functools.partial) else getattr(signal, "floor", None)
+    return 0.0 if floor is None else float(floor)
+
+
+def _grade_error(task: Any, slot: int, seed: int, episode: Episode, where: str, exc: Exception) -> Try:
+    return Try(task=task.id, slot=slot, seed=seed, episode=episode, grade=None, kind="grade_error",
+               error=f"{where}: {type(exc).__name__}: {exc}"[:2000])
 
 
 @dataclass
 class Group:
     task: str
     family: str
-    status: str  # mixed, all_pass, all_fail, skipped_infra, corrupt
+    status: str  # mixed, all_pass, all_fail, skipped_infra, skipped_grade_error, corrupt
     tries: list[Try]
     graduated: bool = False
     rewards: list[float] = field(default_factory=list)
@@ -145,6 +200,7 @@ class Group:
     rows: list[Row] = field(default_factory=list)
     evolved: str | None = None
     problems: list[str] = field(default_factory=list)
+    evolved_task: Any = None  # the task the curriculum added because of this group (its id is `evolved`)
 
     @property
     def passed(self) -> int:
@@ -164,10 +220,10 @@ class StepTries:
 
     @property
     def rows(self) -> list[Row]:
-        return [r for g in self.groups if g.status not in ("skipped_infra", "corrupt") for r in g.rows]
+        return [r for g in self.groups if g.status not in SKIPPED for r in g.rows]
 
     def contributing(self) -> list[Group]:
-        return [g for g in self.groups if g.rows and g.status not in ("skipped_infra", "corrupt")]
+        return [g for g in self.groups if g.rows and g.status not in SKIPPED]
 
     def bump(self, key: str, n: int = 1) -> None:
         self.counts[key] = self.counts.get(key, 0) + n
@@ -185,7 +241,8 @@ class GroupSampler:
     def __init__(self, env: Environment, curriculum: Curriculum, *, group_size: int, groups: int,
                  max_draws: int | None = None, infra_retries: int = 2, workers: int = 8, seed: int = 0,
                  signal: Callable[[Any, Sequence[Grade]], Signal] = drgrpo, max_len: int = 24576,
-                 routing: bool = False, routing_left_out: float = 0.0, work_dir: str | Path = "."):
+                 routing: bool = False, routing_left_out: float = 0.0, work_dir: str | Path = ".",
+                 policy_failure_reward: bool = False):
         if group_size < 2:
             raise ValueError("a group needs at least 2 tries: one try has no baseline")
         if groups < 1:
@@ -197,11 +254,24 @@ class GroupSampler:
         self.max_draws = max(self.groups, int(max_draws or self.groups))
         self.infra_retries, self.workers, self.seed = int(infra_retries), max(1, int(workers)), int(seed)
         self.signal, self.max_len, self.routing, self.work_dir = signal, max_len, routing, Path(work_dir)
+        self.policy_failure_reward = bool(policy_failure_reward)  # off: a policy failure keeps its grader's reward
+        self._failing = failing_reward(signal) if self.policy_failure_reward else None
+
+    def settings(self) -> dict[str, Any]:
+        """What this sampler was built with, as plain data (a rounds folder's init/run.json): the environment's name,
+        the group rule, the curriculum's settings where it has them; no path."""
+        curriculum = getattr(self.curriculum, "settings", None)
+        return {"env": getattr(self.env, "NAME", None), "group_size": self.k, "groups": self.groups,
+                "max_draws": self.max_draws, "infra_retries": self.infra_retries, "workers": self.workers,
+                "seed": self.seed, "signal": described(self.signal), "max_len": self.max_len, "routing": self.routing,
+                "routing_left_out": self.routing_left_out, "policy_failure_reward": self._failing,
+                "curriculum": curriculum() if callable(curriculum) else described(type(self.curriculum))}
 
     # -- one try
 
     def _try(self, task: Any, slot: int, seed: int, policy: Policy) -> Try:
-        return attempt(self.env, task, slot, seed, policy, self.work_dir)
+        return attempt(self.env, task, slot, seed, policy, self.work_dir, grade_errors=True,
+                       failing_reward=self._failing)
 
     # -- a step
 
@@ -271,6 +341,10 @@ class GroupSampler:
         if any(t.kind == "infra" for t in tries):
             out.bump("groups_skipped_infra")
             return group
+        if any(t.kind == "grade_error" for t in tries):  # skipped as an infra failure is, not run again
+            group.status = "skipped_grade_error"
+            out.bump("groups_skipped_grade_error")
+            return group
         grades = [t.grade for t in tries]
         sig = self.signal(task, grades)
         group.status, group.rewards, group.advantages = sig.status, list(sig.rewards), list(sig.advantages)
@@ -296,7 +370,7 @@ class GroupSampler:
         out.bump(f"groups_{group.status}")
         evolved = self.curriculum.record(task, sig, grades, step=step, failures=failure_sample(grades))
         if evolved is not None:
-            group.evolved = evolved.id
+            group.evolved, group.evolved_task = evolved.id, evolved
             out.bump("evolved")
         return group
 

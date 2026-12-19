@@ -133,6 +133,17 @@ def test_tasks_are_the_same_everywhere_and_keyed_by_content():
         toy_tools.tasks("dev")
 
 
+def test_a_task_goes_to_json_and_back_whole():
+    from kilearn_run.envs import Grade
+
+    task = toy_tools.tasks("train")[3]
+    harder = toy_tools.evolve(task, [Grade(True, 1.0)] * 4, seed=7)
+    for t in (task, harder):
+        back = toy_tools.task_from_json(json.loads(json.dumps(toy_tools.task_to_json(t))))
+        assert back == t and toy_tools.task_key(back) == toy_tools.task_key(t)
+    assert {"task_to_json", "task_from_json"} <= set(envs.OPTIONAL)
+
+
 def test_task_keys_do_not_change_across_processes():
     code = ("from kilearn_run.envs import toy_tools as t; "
             "print([t.task_key(x) for x in t.tasks('test')])")

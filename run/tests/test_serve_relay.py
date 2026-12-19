@@ -215,6 +215,53 @@ def test_an_answer_route_answers_with_its_object_and_sends_nothing(upstream):
         assert seen == [{"scores": [3], "choices": []}] and relay.exchanges == [] and st["got"] == []
 
 
+def test_a_client_that_hangs_up_first_is_counted_once_and_no_error(capfd, caplog):
+    """A program that closes its connection before its answer is written: the write fails (a reset or a broken pipe),
+    and the relay counts it with one debug line, records no relay error and prints no traceback."""
+    import logging
+    import socket
+    import struct
+    import time
+
+    gone, answered = threading.Event(), threading.Event()
+
+    def answer(body):
+        gone.wait(timeout=10)  # answered only once the client has reset its connection
+        answered.set()
+        return {"choices": [], "pad": "x" * 65536}
+
+    caplog.set_level(logging.DEBUG, logger="kilearn_run.serve.relay")
+    with Relay(lambda r: Route(answer=answer)) as relay:
+        port = int(relay.base_url.rsplit(":", 1)[1].split("/")[0])
+        body = b'{"messages": []}'
+        client = socket.create_connection(("127.0.0.1", port), timeout=10)
+        client.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+                       + f"Authorization: Bearer {relay.token}\r\nContent-Length: {len(body)}\r\n\r\n".encode()
+                       + body)
+        time.sleep(0.2)  # the relay has read the request and waits in the route
+        client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        client.close()  # a reset, at once
+        time.sleep(0.2)
+        gone.set()
+        deadline = time.monotonic() + 10
+        while relay.gone == 0 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert answered.is_set() and relay.gone == 1 and relay.errors == []
+        half = socket.create_connection(("127.0.0.1", port), timeout=10)  # and one gone halfway through its request
+        half.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+                     + f"Authorization: Bearer {relay.token}\r\nContent-Length: 4096\r\n\r\n".encode() + body)
+        time.sleep(0.2)
+        half.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        half.close()
+        while relay.gone == 1 and time.monotonic() < deadline + 10:
+            time.sleep(0.01)
+        time.sleep(0.2)  # anything the handler threads would print after it
+        assert relay.gone == 2 and relay.errors == [] and relay.exchanges == []
+    hung = [r for r in caplog.records if "hung up" in r.getMessage()]
+    assert len(hung) == 2 and {r.levelno for r in hung} == {logging.DEBUG}  # one line each
+    assert "Traceback" not in capfd.readouterr().err
+
+
 def test_a_streamed_route_sends_a_stream_and_records_the_call_it_stands_for(upstream):
     st, policy = upstream
     with Relay(lambda r: Route(target=policy, trains=False, capture=False, stream=True), models=["first"]) as relay:

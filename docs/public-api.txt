@@ -262,9 +262,9 @@ module kilearn.peft
     .trained(self, name: 'str') -> 'str'
   SOUP_FILE: str = 'soup.json'
   WEIGHTS_FILE: str = 'adapter_model.safetensors'
-  digest: def kilearn.peft.digest(path: 'str | Path') -> 'str'
+  digest: def kilearn.tensorfile.digest(path: 'str | Path') -> 'str'
   export: def kilearn.peft.export(adapter_dir: 'str | Path', out_dir: 'str | Path', *, names: 'Names' = Names(ours='', theirs=''), template: 'Mapping[str, Any] | None' = None, targets: 'str | None' = None, dtype: 'str' = 'bf16', metadata: 'Mapping[str, str] | None' = None, expected: 'set[str] | None' = None) -> 'dict[str, Any]'
-  header: def kilearn.peft.header(path: 'str | Path') -> 'tuple[dict[str, Any], int]'
+  header: def kilearn.tensorfile.header(path: 'str | Path') -> 'tuple[dict[str, Any], int]'
   load: def kilearn.peft.load(model: 'torch.nn.Module', peft_dir: 'str | Path', *, names: 'Names' = Names(ours='', theirs=''), targets: 'str | None' = None) -> 'dict[str, Any]'
   modules: def kilearn.peft.modules(names, targets: 'str | None' = None) -> 'int'
   same: def kilearn.peft.same(peft_dir: 'str | Path', adapter_dir: 'str | Path', *, names: 'Names' = Names(ours='', theirs='')) -> 'dict[str, Any]'
@@ -387,6 +387,10 @@ module kilearn.teacher
   targets: def kilearn.teacher.targets(model: 'nn.Module', batch: 'ks.Batch', *, k: 'int', temperature: 'float', precision: 'str' = 'fp32') -> 'ks.Teacher'
   tokens_sha256: def kilearn.teacher.tokens_sha256(rows: 'torch.Tensor') -> 'str'
   write: def kilearn.teacher.write(path: 'str | Path', ids: 'torch.Tensor', logprobs: 'torch.Tensor', tail: 'torch.Tensor', *, temperature: 'float', rows: 'torch.Tensor', teacher_digest: 'str', vocab_size: 'int') -> 'dict'
+
+module kilearn.tensorfile
+  digest: def kilearn.tensorfile.digest(path: 'str | Path') -> 'str'
+  header: def kilearn.tensorfile.header(path: 'str | Path') -> 'tuple[dict[str, Any], int]'
 
 module kilearn.testing
   WORD_LEVEL_WORDS: list
@@ -831,7 +835,7 @@ module kilearn_run.envs
     .to_json(self) -> 'dict[str, Any]'
   Grade: class kilearn_run.envs.Grade(object)(passed: 'bool', reward: 'float', failures: 'list[str]' = <factory>, details: 'dict[str, Any]' = <factory>) -> None
     .to_json(self) -> 'dict[str, Any]'
-  OPTIONAL: tuple = ('cluster', 'preflight', 'evolve', 'controls', 'task_errors', 'episode_errors', 'mutations', 'script_options')
+  OPTIONAL: tuple = ('cluster', 'preflight', 'evolve', 'task_to_json', 'task_from_json', 'controls', 'task_errors', 'episode_errors', 'mutations', 'script_options')
   REQUIRED: tuple = ('NAME', 'tasks', 'task_key', 'task_family', 'run', 'grade')
   SEED_STRIDE: int = 9973
   environment: def kilearn_run.envs.environment(name: 'str') -> 'Environment'
@@ -857,7 +861,9 @@ module kilearn_run.envs.toy_tools
   mutations: def kilearn_run.envs.toy_tools.mutations(task: 'Task', episode: 'Episode', grade: 'Grade') -> 'list[tuple[str, Episode]]'
   run: def kilearn_run.envs.toy_tools.run(task: 'Task', policy: 'Policy', *, attempt: 'int', seed: 'int', work_dir: 'Path') -> 'Episode'
   task_family: def kilearn_run.envs.toy_tools.task_family(task: 'Task') -> 'str'
+  task_from_json: def kilearn_run.envs.toy_tools.task_from_json(data: 'dict[str, Any]') -> 'Task'
   task_key: def kilearn_run.envs.toy_tools.task_key(task: 'Task') -> 'str'
+  task_to_json: def kilearn_run.envs.toy_tools.task_to_json(task: 'Task') -> 'dict[str, Any]'
   tasks: def kilearn_run.envs.toy_tools.tasks(split: 'str') -> 'list[Task]'
 
 module kilearn_run.evals
@@ -983,7 +989,7 @@ module kilearn_run.recipe.sweep
 module kilearn_run.rl
 
 module kilearn_run.rl.curriculum
-  Curriculum: class kilearn_run.rl.curriculum.Curriculum(object)(tasks: 'Sequence[Any]', *, seed: 'int' = 20261210, graduate_after: 'int' = 2, evolver: 'Evolver | None' = None, adaptive: 'bool' = False, explore: 'float' = 0.2, quarantine_after: 'int' = 2, retest_every: 'int' = 10, max_retests: 'int' = 3, max_retests_per_step: 'int' = 2, graduated_explore: 'float' = 0.25, prior: 'Callable[[Any], Any] | None' = None, family: 'Callable[[Any], str]' = <function _attr.<locals>.<lambda>>, behavior: 'Callable[[Any], str]' = <function _attr.<locals>.<lambda>>, level: 'Callable[[Any], str]' = <function _attr.<locals>.<lambda>>)
+  Curriculum: class kilearn_run.rl.curriculum.Curriculum(object)(tasks: 'Sequence[Any]', *, seed: 'int' = 20261210, graduate_after: 'int' = 2, evolver: 'Evolver | None' = None, adaptive: 'bool' = False, explore: 'float' = 0.2, quarantine_after: 'int' = 2, retest_every: 'int' = 10, max_retests: 'int' = 3, max_retests_per_step: 'int' = 2, graduated_explore: 'float' = 0.25, prior: 'Callable[[Any], Any] | None' = None, family: 'Callable[[Any], str]' = <function _attr.<locals>.<lambda>>, behavior: 'Callable[[Any], str]' = <function _attr.<locals>.<lambda>>, level: 'Callable[[Any], str]' = <function _attr.<locals>.<lambda>>, walk: 'bool' = False)
     .active_behaviors: property
     .active_families: property
     .active_ids: property
@@ -995,7 +1001,9 @@ module kilearn_run.rl.curriculum
     .quarantined_ids: property
     .record(self, task: 'Any', signal: 'Any', grades: 'Sequence[Grade]', *, step: 'int | None' = None, failures: 'Sequence[str]' = ()) -> 'Any'
     .retired_ids: property
+    .settings(self) -> 'dict[str, Any]'
     .starved_behaviors: property
+    .state(self) -> 'dict[str, Any]'
     .summary(self) -> 'dict[str, Any]'
   Evolver: class kilearn_run.rl.curriculum.Evolver(typing.Protocol)(*args, **kwargs)
     .diagnose(self, curriculum: "'Curriculum'", state: 'TaskState', *, step: 'int') -> 'dict[str, Any]'
@@ -1013,23 +1021,28 @@ module kilearn_run.rl.groups
     .draw(self, n: 'int', *, exclude: 'set[str]', step: 'int') -> 'list[Any]'
     .graduated(self, task_id: 'str') -> 'bool'
     .record(self, task: 'Any', signal: 'Signal', grades: 'Sequence[Grade]', *, step: 'int', failures: 'Sequence[str]') -> 'Any'
-  Group: class kilearn_run.rl.groups.Group(object)(task: 'str', family: 'str', status: 'str', tries: 'list[Try]', graduated: 'bool' = False, rewards: 'list[float]' = <factory>, advantages: 'list[float]' = <factory>, rows: 'list[Row]' = <factory>, evolved: 'str | None' = None, problems: 'list[str]' = <factory>) -> None
+  Group: class kilearn_run.rl.groups.Group(object)(task: 'str', family: 'str', status: 'str', tries: 'list[Try]', graduated: 'bool' = False, rewards: 'list[float]' = <factory>, advantages: 'list[float]' = <factory>, rows: 'list[Row]' = <factory>, evolved: 'str | None' = None, problems: 'list[str]' = <factory>, evolved_task: 'Any' = None) -> None
     .passed: property
-  GroupSampler: class kilearn_run.rl.groups.GroupSampler(object)(env: 'Environment', curriculum: 'Curriculum', *, group_size: 'int', groups: 'int', max_draws: 'int | None' = None, infra_retries: 'int' = 2, workers: 'int' = 8, seed: 'int' = 0, signal: 'Callable[[Any, Sequence[Grade]], Signal]' = <function drgrpo>, max_len: 'int' = 24576, routing: 'bool' = False, routing_left_out: 'float' = 0.0, work_dir: 'str | Path' = '.')
+  GroupSampler: class kilearn_run.rl.groups.GroupSampler(object)(env: 'Environment', curriculum: 'Curriculum', *, group_size: 'int', groups: 'int', max_draws: 'int | None' = None, infra_retries: 'int' = 2, workers: 'int' = 8, seed: 'int' = 0, signal: 'Callable[[Any, Sequence[Grade]], Signal]' = <function drgrpo>, max_len: 'int' = 24576, routing: 'bool' = False, routing_left_out: 'float' = 0.0, work_dir: 'str | Path' = '.', policy_failure_reward: 'bool' = False)
     .collect(self, step: 'int', policy: 'Policy', *, stop: 'threading.Event | None' = None, on_group: 'Callable[[Group], None] | None' = None) -> 'StepTries'
+    .settings(self) -> 'dict[str, Any]'
   Signal: class kilearn_run.rl.groups.Signal(object)(status: 'str', rewards: 'list[float]', advantages: 'list[float]', contributes: 'bool') -> None
   StepTries: class kilearn_run.rl.groups.StepTries(object)(step: 'int', groups: 'list[Group]' = <factory>, counts: 'dict[str, int]' = <factory>, rows_counts: 'dict[str, int]' = <factory>, corrupt: 'list[str]' = <factory>, seconds: 'float' = 0.0) -> None
     .bump(self, key: 'str', n: 'int' = 1) -> 'None'
     .contributing(self) -> 'list[Group]'
     .rows: property
-  Try: class kilearn_run.rl.groups.Try(object)(task: 'str', slot: 'int', seed: 'int', episode: 'Episode', grade: 'Grade | None', kind: 'str', retried: 'list[str]' = <factory>) -> None
-  attempt: def kilearn_run.rl.groups.attempt(env: 'Environment', task: 'Any', slot: 'int', seed: 'int', policy: 'Policy', work_dir: 'str | Path') -> 'Try'
+  Try: class kilearn_run.rl.groups.Try(object)(task: 'str', slot: 'int', seed: 'int', episode: 'Episode', grade: 'Grade | None', kind: 'str', retried: 'list[str]' = <factory>, error: 'str | None' = None) -> None
+  attempt: def kilearn_run.rl.groups.attempt(env: 'Environment', task: 'Any', slot: 'int', seed: 'int', policy: 'Policy', work_dir: 'str | Path', *, grade_errors: 'bool' = False, failing_reward: 'float | None' = None) -> 'Try'
+  described: def kilearn_run.rl.groups.described(fn: 'Any') -> 'Any'
   drgrpo: def kilearn_run.rl.groups.drgrpo(task: 'Any', grades: 'Sequence[Grade]', *, floor: 'float | None' = None) -> 'Signal'
+  failing_reward: def kilearn_run.rl.groups.failing_reward(signal: 'Callable[..., Signal]') -> 'float'
   failure_sample: def kilearn_run.rl.groups.failure_sample(grades: 'Sequence[Grade]', *, limit: 'int' = 3, width: 'int' = 160) -> 'list[str]'
   task_seed: def kilearn_run.rl.groups.task_seed(seed: 'int', step: 'int', task_id: 'str') -> 'int'
 
 module kilearn_run.rl.rounds
   Folder: class kilearn_run.rl.rounds.Folder(object)(root: 'str | Path', *, poll: 'float' = 1.0, timeout: 'float' = 7200.0)
+    .fail(self, side: 'str', error: 'BaseException') -> 'None'
+    .failed: property
     .init: property
     .refuse(self, d: 'Path') -> 'None'
     .round(self, r: 'int') -> 'Path'
@@ -1039,8 +1052,9 @@ module kilearn_run.rl.rounds
   Rollouts: class kilearn_run.rl.rounds.Rollouts(object)(folder: 'Folder', sampler: 'GroupSampler', server: 'Server', *, name: 'str', served_dir: 'str | Path', sampling: 'Mapping[str, Any] | None' = None, publish: 'Callable[[Path, Path], Mapping] | None' = None, probe: 'Callable[[Server, str], Any] | None' = None, reset_cache: 'bool' = False, keep: 'int' = 2, keep_episodes: 'int | None' = None, api_key: 'str | None' = None, timeout: 'float' = 600.0, log: 'Callable[[str], None]' = <built-in function print>)
     .policy(self) -> 'Policy'
     .roll(self, r: 'int') -> 'tuple[dict[str, Any], StepTries]'
-    .run(self, rounds: 'int') -> 'list[dict[str, Any]]'
+    .run(self, rounds: 'int', *, resume: 'bool' = False) -> 'list[dict[str, Any]]'
     .serve(self, adapter_dir: 'Path', index: 'int') -> 'dict[str, Any]'
+    .settings(self) -> 'dict[str, Any]'
   RoundParts: class kilearn_run.rl.rounds.RoundParts(object)(folder: 'Folder', r: 'int', *, overlap: 'bool' = True)
   SOUP_WEIGHTS: tuple = (0.5, 0.35, 0.15)
   checkpoint_rounds: def kilearn_run.rl.rounds.checkpoint_rounds(applied: 'Sequence[bool]', every: 'int') -> 'list[int]'
@@ -1048,9 +1062,10 @@ module kilearn_run.rl.rounds
   peft_publisher: def kilearn_run.rl.rounds.peft_publisher(*, names=None, template: 'Mapping[str, Any] | None' = None, targets: 'str | None' = None, dtype: 'str' = 'bf16', metadata: 'Mapping[str, str] | None' = None, expected: 'set[str] | None' = None) -> 'Callable[[Path, Path], dict[str, Any]]'
   read_part: def kilearn_run.rl.rounds.read_part(d: 'Path', index: 'int') -> 'list[Row]'
   read_rows: def kilearn_run.rl.rounds.read_rows(d: 'Path') -> 'list[Row]'
+  read_tasks: def kilearn_run.rl.rounds.read_tasks(d: 'Path', env) -> 'list[Any]'
   soup_picks: def kilearn_run.rl.rounds.soup_picks(saved: 'Sequence') -> 'tuple'
   tensor_digest: def kilearn_run.rl.rounds.tensor_digest(adapter_dir: 'str | Path') -> 'str'
-  train_rounds: def kilearn_run.rl.rounds.train_rounds(folder: 'Folder', trainer, *, rounds: 'int', lr: 'float', schedule: 'Mapping[str, Any] | None' = None, null: 'bool' = False, soup_every: 'int | None' = None, soup_form: 'str' = 'exact', publish: 'Callable[[Path, Path], Mapping] | None' = None, refused: 'tuple[type[BaseException], ...]' = (), overlap: 'bool' = True, updates: 'int' = 1, log: 'Callable[[str], None]' = <built-in function print>) -> 'list[dict]'
+  train_rounds: def kilearn_run.rl.rounds.train_rounds(folder: 'Folder', trainer, *, rounds: 'int', lr: 'float', schedule: 'Mapping[str, Any] | None' = None, null: 'bool' = False, soup_every: 'int | None' = None, soup_form: 'str' = 'exact', publish: 'Callable[[Path, Path], Mapping] | None' = None, refused: 'tuple[type[BaseException], ...] | None' = None, overlap: 'bool' = True, updates: 'int' = 1, resume: 'bool' = False, keep_train_states: 'bool' = False, log: 'Callable[[str], None]' = <built-in function print>) -> 'list[dict]'
   write_part: def kilearn_run.rl.rounds.write_part(d: 'Path', index: 'int', rows: 'Sequence[Row]') -> 'None'
   write_rows: def kilearn_run.rl.rounds.write_rows(d: 'Path', rows: 'Sequence[Row]') -> 'None'
 
@@ -1117,7 +1132,9 @@ module kilearn_run.run.runner
     .run(self) -> 'RunFolder'
   build_signals: def kilearn_run.run.runner.build_signals(recipe: 'Recipe') -> 'list'
   rejudge: def kilearn_run.run.runner.rejudge(run_dir: 'str | Path', *, reason: 'str') -> 'RunFolder'
+  save_train_state: def kilearn_run.run.runner.save_train_state(state: 'Mapping', path: 'str | Path') -> 'dict'
   stream_class: def kilearn_run.run.runner.stream_class(recipe: 'Recipe', dataset: 'Mapping')
+  train_state: def kilearn_run.run.runner.train_state(session: 'Session', *, step: 'int', run: 'str | Path', data_position: 'Any' = None) -> 'dict'
 
 module kilearn_run.run.schedule
   lr_at: def kilearn_run.run.schedule.lr_at(step: 'int', spec: 'ScheduleSpec', *, lr: 'float', total_steps: 'int') -> 'float'
@@ -1257,6 +1274,8 @@ module kilearn_run.stages.rollout
     .hold_reference_here(self) -> 'None'
     .load_peft(self, peft_dir: 'str | Path', *, names=None, targets: 'str | None' = None) -> 'dict'
     .save(self, out_dir: 'str | Path', *, codec: 'Mapping | None' = None) -> 'dict'
+    .save_state(self, path: 'str | Path', *, run: 'str | Path') -> 'dict'
+    .settings(self) -> 'dict'
     .sft(self, rr: 'RoundRows', *, lr: 'float', epochs: 'int', rows_per_step: 'int' = 16, seed: 'int' = 0) -> 'dict'
     .soup(self, sources: 'Sequence[str | Path]', weights: 'Sequence[float]', out_dir: 'str | Path', *, codec: 'Mapping | None' = None, form: 'str' = 'exact') -> 'dict'
     .step(self, rr: 'RoundRows', *, lr: 'float', drop_zero: 'bool' = True, gated: 'bool' = True) -> 'dict'

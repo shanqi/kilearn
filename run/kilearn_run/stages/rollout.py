@@ -18,6 +18,7 @@ from typing import Mapping, Sequence
 
 import torch
 from kilearn import advantages as kadv
+from kilearn import loop as kloop
 from kilearn import signals as ks
 from kilearn.routing import ROUTED
 from kilearn.signals import Batch
@@ -139,6 +140,8 @@ class RLTrainer:
     """The base loaded once; a LoRA adapter and its AdamW state kept across rounds; one update a round, or a few
     (`kilearn_run.rl.rounds.train_rounds(updates=)`)."""
 
+    refusals = (kloop.MismatchRefused,)  # how it refuses a round (its mismatch gate): rl.rounds.train_rounds' default
+
     def __init__(self, recipe, backend=None, *, records_dir=None, init_adapter: str | Path | None = None,
                  kl_beta: float = 0.0, kl_form: str = "exact", kl_clip: float | None = None,
                  aggregation: str = "token", pg_form: str = "masked",
@@ -193,10 +196,27 @@ class RLTrainer:
         self.kl = (ks.Weighted(ks.ReferenceKL(kl_form, clip=kl_clip, aggregation=aggregation, against=kl_against),
                                float(kl_beta)) if kl_beta > 0 else None)
         self.steps = 0
+        self._settings = {"kl_beta": float(kl_beta), "kl_form": kl_form, "kl_clip": kl_clip, "kl_against": kl_against,
+                          "aggregation": aggregation, "pg_form": pg_form,
+                          "pg_band": None if pg_band is None else [float(b) for b in pg_band], "pg_cap": pg_cap,
+                          "gate": None if gate is None else dataclasses.asdict(gate),
+                          "init_adapter": init_adapter is not None}
         if self.kl is not None and kl_against == "start":
             self.hold_reference_here()
         elif self.init is not None:
             self._shared()
+
+    def settings(self) -> dict:
+        """What this trainer was built with, as plain data (a rounds folder's init/run.json): its loss (policy
+        gradient, KL, aggregation, gate as given), whether it started from an adapter, the backend's name, and the
+        recipe (its name, digest and settings) without the paths it names (base, data, a start adapter)."""
+        recipe = self.recipe.to_dict()
+        for path in ("base", "data"):
+            recipe.pop(path, None)
+        if isinstance(recipe.get("params"), dict) and "init" in recipe["params"]:
+            recipe["params"]["init"] = True
+        return {**self._settings, "backend": getattr(self.backend, "name", None),
+                "recipe": {"digest": self.recipe.digest, **recipe}}
 
     def _shared(self) -> None:
         """What this trainer set in its session outside a step (its start adapter, its KL reference) made every
@@ -312,6 +332,15 @@ class RLTrainer:
     def save(self, out_dir: str | Path, *, codec: Mapping | None = None) -> dict:
         return self.backend.save(self.session, out_dir, step=self.steps, data_sha256=None, train_state=None,
                                  codec=codec)
+
+    def save_state(self, path: str | Path, *, run: str | Path) -> dict:
+        """The optimizer's state beside a saved adapter, the sidecar the runner writes beside an adapter checkpoint
+        (kilearn_run.run.runner.train_state, save_train_state): the optimizer's state, "data_position" None (rows come
+        from rounds, not a stream), "step" the optimizer steps made (`steps`: every update, a round's later ones too),
+        the quarantined partitions, and `run`. Its file, sha256 and byte count."""
+        from kilearn_run.run.runner import save_train_state, train_state
+
+        return save_train_state(train_state(self.session, step=self.steps, run=run), path)
 
     def soup(self, sources: Sequence[str | Path], weights: Sequence[float], out_dir: str | Path, *,
              codec: Mapping | None = None, form: str = "exact") -> dict:
