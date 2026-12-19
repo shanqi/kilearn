@@ -48,7 +48,9 @@ def env_of(plan):
     runs, lock = {}, threading.Lock()
     env = types.ModuleType("scripted")
     env.NAME, env.tasks = "scripted", (lambda split: [])
-    env.task_key, env.task_family = (lambda t: t.id), (lambda t: t.family)
+    # A key is a fingerprint of the task's content, not its id (as a project's environment has it): a summary that
+    # keyed its tries by it would not find them.
+    env.task_key, env.task_family = (lambda t: f"content-of-{t.id}-{t.family}"), (lambda t: t.family)
 
     def run(task, policy, *, attempt, seed, work_dir):
         with lock:
