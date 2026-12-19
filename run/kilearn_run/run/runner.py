@@ -35,7 +35,7 @@ from kilearn_run.run import convergence
 from kilearn_run.run.folder import RunFolder, run_id
 from kilearn_run.run.schedule import lr_at
 
-__all__ = ["Runner", "build_signals", "rejudge", "stream_class"]
+__all__ = ["Runner", "build_signals", "rejudge", "save_train_state", "stream_class", "train_state"]
 
 
 SIGNALS = {"ce": lambda spec: ks.CrossEntropy(),
@@ -367,8 +367,7 @@ class Runner:
         name = "final" if final else f"step-{step:07d}"
         target = folder.path / "checkpoints" / name
         target.mkdir(parents=True)
-        state = {"optimizer": session.optimizer.state_dict(), "data_position": train.position, "step": step,
-                 "quarantined": sorted(session.run.quarantined), "run": str(folder.path)}
+        state = train_state(session, step=step, run=folder.path, data_position=train.position)
         is_adapter = isinstance(session.params, ka.LoRA)
         manifest = self.backend.save(session, target / "artifact", step=step, data_sha256=data_sha256,
                                      train_state=None if is_adapter else state, codec=codec)
@@ -376,8 +375,7 @@ class Runner:
                                   "artifact_kind": manifest["kind"], "final": final}
         if is_adapter:
             # kilearn's adapters.save takes no train state (review A3): it lives beside the artifact, hashed here.
-            torch.save(state, target / "train_state.pt")
-            record["train_state"] = {"file": str(target / "train_state.pt"), **sha256_file(target / "train_state.pt")}
+            record["train_state"] = save_train_state(state, target / "train_state.pt")
         folder.event("checkpoint", **record)
         return target
 
@@ -401,6 +399,22 @@ class Runner:
         main.event("control_done", control=control, run=str(folder.path),
                    verdict=(folder.summary or {}).get("verdict", {}).get("verdict"))
         return folder
+
+
+def train_state(session: Session, *, step: int, run: str | Path, data_position: Any = None) -> dict:
+    """What resumes a session's training beside its weights: the optimizer's state, where its data had got to, the
+    step, the partitions quarantined, and the run's folder. A full checkpoint's save takes it; an adapter's does not
+    (kilearn's adapters.save), so it is written beside the adapter (`save_train_state`), by the runner and by the RL
+    trainer (kilearn_run.stages.rollout.RLTrainer.save_state) alike."""
+    return {"optimizer": session.optimizer.state_dict(), "data_position": data_position, "step": step,
+            "quarantined": sorted(session.run.quarantined), "run": str(run)}
+
+
+def save_train_state(state: Mapping, path: str | Path) -> dict:
+    """`state` (`train_state`) written to `path` (torch.save, the sidecar `load_train_state` reads); its file, sha256
+    and byte count."""
+    torch.save(state, path)
+    return {"file": str(path), **sha256_file(path)}
 
 
 def load_train_state(checkpoint_dir: str | Path) -> dict:

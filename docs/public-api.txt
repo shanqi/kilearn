@@ -1127,7 +1127,9 @@ module kilearn_run.run.runner
     .run(self) -> 'RunFolder'
   build_signals: def kilearn_run.run.runner.build_signals(recipe: 'Recipe') -> 'list'
   rejudge: def kilearn_run.run.runner.rejudge(run_dir: 'str | Path', *, reason: 'str') -> 'RunFolder'
+  save_train_state: def kilearn_run.run.runner.save_train_state(state: 'Mapping', path: 'str | Path') -> 'dict'
   stream_class: def kilearn_run.run.runner.stream_class(recipe: 'Recipe', dataset: 'Mapping')
+  train_state: def kilearn_run.run.runner.train_state(session: 'Session', *, step: 'int', run: 'str | Path', data_position: 'Any' = None) -> 'dict'
 
 module kilearn_run.run.schedule
   lr_at: def kilearn_run.run.schedule.lr_at(step: 'int', spec: 'ScheduleSpec', *, lr: 'float', total_steps: 'int') -> 'float'
@@ -1267,6 +1269,7 @@ module kilearn_run.stages.rollout
     .hold_reference_here(self) -> 'None'
     .load_peft(self, peft_dir: 'str | Path', *, names=None, targets: 'str | None' = None) -> 'dict'
     .save(self, out_dir: 'str | Path', *, codec: 'Mapping | None' = None) -> 'dict'
+    .save_state(self, path: 'str | Path', *, run: 'str | Path') -> 'dict'
     .settings(self) -> 'dict'
     .sft(self, rr: 'RoundRows', *, lr: 'float', epochs: 'int', rows_per_step: 'int' = 16, seed: 'int' = 0) -> 'dict'
     .soup(self, sources: 'Sequence[str | Path]', weights: 'Sequence[float]', out_dir: 'str | Path', *, codec: 'Mapping | None' = None, form: 'str' = 'exact') -> 'dict'

@@ -792,6 +792,17 @@ def test_a_whole_run_on_cpu_learns(pg_kind, tmp_path, word_tokenizer, tiny_base,
     assert trainer["pg_form"] == "masked" and trainer["kl_beta"] == 0.0 and trainer["gate"] is None
     assert trainer["recipe"]["signals"] == [{"kind": "pg"}] and len(trainer["recipe"]["digest"]) == 64
     assert "base" not in trainer["recipe"] and str(tiny_base) not in text and str(tmp_path) not in text
+    from kilearn_run.hashing import sha256_file
+    from kilearn_run.run.runner import load_train_state
+
+    for r, d in [(None, folder.init)] + [(r, folder.round(r)) for r in range(rounds)]:  # the optimizer beside each
+        record = json.loads((d / ("load.json" if r is None else "step.json")).read_text(encoding="utf-8"))
+        assert record["train_state"] == {"file": "train_state.pt", **sha256_file(d / "train_state.pt")}
+        state = load_train_state(d)
+        assert list(state) == ["optimizer", "data_position", "step", "quarantined", "run"]
+        assert state["run"] == str(folder.root) and state["data_position"] is None
+        assert state["step"] == (0 if r is None else record["updates"])
+        assert bool(state["optimizer"]["state"]) is (r is not None)  # none before the first update
     served = [json.loads((folder.round(r) / "served.json").read_text(encoding="utf-8"))["name"] for r in range(rounds)]
     assert served[0] == "pol-s0000" and served[-1] == f"pol-s{rounds - 1:04d}"
     assert local.resets >= rounds and {q["temperature"] for q in local.requests} == {1.0}
@@ -833,12 +844,13 @@ def test_a_null_run_on_cpu_moves_nothing(pg_kind, tmp_path, word_tokenizer, tiny
 
 
 TIMING = {"seconds", "memory", "waited", "after_rolled", "swap_s", "load_s", "elapsed"}  # when, not what
+PLACE = {"train_state"}  # its file names the run's folder; the optimizer's state in it is compared on its own
 
 
 def timeless(value):
     """A record without its timings."""
     if isinstance(value, dict):
-        return {k: timeless(v) for k, v in value.items() if k not in TIMING}
+        return {k: timeless(v) for k, v in value.items() if k not in TIMING | PLACE}
     if isinstance(value, list):
         return [timeless(v) for v in value]
     return value
@@ -881,6 +893,18 @@ def test_the_overlap_gives_the_bytes_of_waiting_for_each_whole_round(pg_kind, tm
                          before, after)
     with_overlap, without = runs[True], runs[False]
     assert len(with_overlap[0]) == rounds and with_overlap[0][-1]["step.json"]["updates"] >= 1
+    from kilearn_run.run.runner import load_train_state
+
+    def same(a, b):
+        if isinstance(a, dict):
+            return a.keys() == b.keys() and all(same(a[k], b[k]) for k in a)
+        if isinstance(a, (list, tuple)):
+            return len(a) == len(b) and all(same(x, y) for x, y in zip(a, b))
+        return bool((a == b).all()) if hasattr(a, "dtype") else a == b
+
+    for r in range(rounds):  # the optimizer's state after each round: the same, bit for bit
+        a, b = (load_train_state(tmp_path / str(o) / "rounds" / f"{r:03d}")["optimizer"] for o in (True, False))
+        assert a["state"] and same(a, b), r
     assert all(rec["step.json"]["streamed"] for rec in with_overlap[0])  # made part by part, not stepped at the end
     assert with_overlap[0] == without[0] and with_overlap[1] == without[1]
     assert with_overlap[2:] == without[2:]  # the gaps before each update, and what the served policy passes

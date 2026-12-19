@@ -30,6 +30,10 @@ later.
     NNN/episodes.jsonl                            sampling: every kept try's calls (the last `keep_episodes` rounds)
     NNN/rollout.json, NNN/ROLLED                  sampling: the round's counts and parts; its rows are complete
     NNN/adapter, NNN/step.json, NNN/TRAINED       training: the round's update(s) and the adapter after them
+    init/train_state.pt, NNN/train_state.pt       training: the optimizer's state beside each adapter, saved with it
+                                                  after the round's last update, where the trainer keeps one
+                                                  (RLTrainer.save_state), hashed in load.json and step.json
+                                                  ("train_state")
     NNN/REFUSED, STOP                             either: the round was refused, the run ends
     FAILED, STOP                                  either: that side died (which side, its error, its traceback); the
                                                   other stops at once rather than wait out the folder's timeout
@@ -645,6 +649,16 @@ def train_rounds(folder: Folder, trainer, *, rounds: int, lr: float, schedule: M
         raise
 
 
+def _save_state(trainer, d: Path, folder: Folder) -> dict | None:
+    """The trainer's optimizer state beside the adapter it just saved in `d` (d/train_state.pt), where it keeps one
+    (`save_state`); its record: the file's name in `d`, sha256 and bytes."""
+    save = getattr(trainer, "save_state", None)
+    if not callable(save):
+        return None
+    info = save(d / "train_state.pt", run=folder.root)
+    return {"file": "train_state.pt", "sha256": info["sha256"], "bytes": info["bytes"]}
+
+
 def _train_rounds(folder: Folder, trainer, *, rounds: int, lr: float, schedule: Mapping[str, Any] | None,
                   null: bool, soup_every: int | None, soup_form: str, publish: Callable[[Path, Path], Mapping] | None,
                   refusals: tuple[type[BaseException], ...], marked: list[BaseException], overlap: bool,
@@ -657,7 +671,9 @@ def _train_rounds(folder: Folder, trainer, *, rounds: int, lr: float, schedule: 
         "publish": None if publish is None else described(publish), "refused": [described(t) for t in refusals],
         "trainer": _settings(trainer)})
     trainer.save(init / "adapter")
-    _write_json(init / "load.json", {**getattr(trainer, "seconds", {}), "init": getattr(trainer, "init", None)})
+    kept = _save_state(trainer, init, folder)
+    _write_json(init / "load.json", {**getattr(trainer, "seconds", {}), "init": getattr(trainer, "init", None),
+                                     **({"train_state": kept} if kept else {})})
     (init / "TRAINED").touch()
     applied: list[bool] = []
     out: list[dict] = []
@@ -712,6 +728,9 @@ def _train_rounds(folder: Folder, trainer, *, rounds: int, lr: float, schedule: 
         applied.append("skipped" not in rec)
         rec["updates"] = sum(applied)
         trainer.save(d / "adapter")  # the same adapter when the round moved nothing
+        kept = _save_state(trainer, d, folder)
+        if kept:
+            rec["train_state"] = kept
         rec.update(waited=round(parts.waited, 3), after_rolled=round(time.monotonic() - parts.rolled_at, 3))
         _write_json(d / "step.json", rec)
         (d / "TRAINED").touch()

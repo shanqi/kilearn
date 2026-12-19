@@ -6,6 +6,7 @@ Moved from the downstream project that wrote them (their names are kept)."""
 
 import json
 import math
+from pathlib import Path
 
 import pytest
 from kilearn.codec import Codec
@@ -164,6 +165,16 @@ def test_an_adapter_run_rehearses_its_save_before_step_0_and_then_checkpoints(tm
     checkpoints = [e for e in folder.events() if e["kind"] == "checkpoint"]
     assert [(c["step"], c["artifact_kind"]) for c in checkpoints] == [(2, "adapter"), (4, "adapter")]
     assert len(folder.metrics()) == 4
+    from kilearn_run.hashing import sha256_file
+    from kilearn_run.run.runner import load_train_state
+
+    for c in checkpoints:  # the optimizer's state beside each adapter, hashed in its event (runner.save_train_state)
+        sidecar = Path(c["path"]).parent / "train_state.pt"
+        assert c["train_state"] == {"file": str(sidecar), **sha256_file(sidecar)}
+        state = load_train_state(sidecar.parent)
+        assert list(state) == ["optimizer", "data_position", "step", "quarantined", "run"]
+        assert state["step"] == c["step"] and state["run"] == str(folder.path) and state["optimizer"]["state"]
+        assert state["data_position"] is not None
 
 
 def test_a_save_that_would_fail_stops_an_adapter_run_before_its_first_step(tmp_path, word_tokenizer, tiny_records,

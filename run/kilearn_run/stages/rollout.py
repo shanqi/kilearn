@@ -333,6 +333,15 @@ class RLTrainer:
         return self.backend.save(self.session, out_dir, step=self.steps, data_sha256=None, train_state=None,
                                  codec=codec)
 
+    def save_state(self, path: str | Path, *, run: str | Path) -> dict:
+        """The optimizer's state beside a saved adapter, the sidecar the runner writes beside an adapter checkpoint
+        (kilearn_run.run.runner.train_state, save_train_state): the optimizer's state, "data_position" None (rows come
+        from rounds, not a stream), "step" the optimizer steps made (`steps`: every update, a round's later ones too),
+        the quarantined partitions, and `run`. Its file, sha256 and byte count."""
+        from kilearn_run.run.runner import save_train_state, train_state
+
+        return save_train_state(train_state(self.session, step=self.steps, run=run), path)
+
     def soup(self, sources: Sequence[str | Path], weights: Sequence[float], out_dir: str | Path, *,
              codec: Mapping | None = None, form: str = "exact") -> dict:
         """One adapter whose update is the weighted mean of the `sources`' updates, exactly, or of their A and B at
