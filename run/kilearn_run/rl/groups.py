@@ -32,6 +32,7 @@ signal (a mixed group: some tries passed, some failed, under the default rule) o
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import threading
 import time
@@ -44,7 +45,7 @@ from kilearn_run.envs import Environment, Episode, Grade
 from kilearn_run.serve import Policy
 from kilearn_run.stages.rows import Row, episode_rows
 
-__all__ = ["Curriculum", "Group", "GroupSampler", "Signal", "StepTries", "Try", "attempt", "drgrpo",
+__all__ = ["Curriculum", "Group", "GroupSampler", "Signal", "StepTries", "Try", "attempt", "described", "drgrpo",
            "failure_sample", "task_seed"]
 
 KINDS = ("ok", "policy_failure", "infra")  # what an environment's `outcome` may say; "grade_error" is the sampler's
@@ -66,6 +67,20 @@ class Signal:
     rewards: list[float]
     advantages: list[float]
     contributes: bool
+
+
+_PLAIN = (str, int, float, bool, type(None))
+
+
+def described(fn: Any) -> Any:
+    """A callable (or a class) as plain data, for a run's record: "module.name"; a functools.partial as its
+    function, with its arguments where they are plain (anything else by its type's name)."""
+    if isinstance(fn, functools.partial):
+        plain = lambda v: v if isinstance(v, _PLAIN) else type(v).__name__  # noqa: E731
+        return {"function": described(fn.func), "args": [plain(a) for a in fn.args],
+                "keywords": {k: plain(v) for k, v in sorted(fn.keywords.items())}}
+    named = fn if hasattr(fn, "__qualname__") else type(fn)
+    return f"{getattr(named, '__module__', None)}.{named.__qualname__}"
 
 
 def drgrpo(task: Any, grades: Sequence[Grade], *, floor: float | None = None) -> Signal:
@@ -221,6 +236,16 @@ class GroupSampler:
         self.max_draws = max(self.groups, int(max_draws or self.groups))
         self.infra_retries, self.workers, self.seed = int(infra_retries), max(1, int(workers)), int(seed)
         self.signal, self.max_len, self.routing, self.work_dir = signal, max_len, routing, Path(work_dir)
+
+    def settings(self) -> dict[str, Any]:
+        """What this sampler was built with, as plain data (a rounds folder's init/run.json): the environment's name,
+        the group rule, the curriculum's settings where it has them; no path."""
+        curriculum = getattr(self.curriculum, "settings", None)
+        return {"env": getattr(self.env, "NAME", None), "group_size": self.k, "groups": self.groups,
+                "max_draws": self.max_draws, "infra_retries": self.infra_retries, "workers": self.workers,
+                "seed": self.seed, "signal": described(self.signal), "max_len": self.max_len, "routing": self.routing,
+                "routing_left_out": self.routing_left_out,
+                "curriculum": curriculum() if callable(curriculum) else described(type(self.curriculum))}
 
     # -- one try
 

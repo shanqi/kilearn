@@ -196,10 +196,27 @@ class RLTrainer:
         self.kl = (ks.Weighted(ks.ReferenceKL(kl_form, clip=kl_clip, aggregation=aggregation, against=kl_against),
                                float(kl_beta)) if kl_beta > 0 else None)
         self.steps = 0
+        self._settings = {"kl_beta": float(kl_beta), "kl_form": kl_form, "kl_clip": kl_clip, "kl_against": kl_against,
+                          "aggregation": aggregation, "pg_form": pg_form,
+                          "pg_band": None if pg_band is None else [float(b) for b in pg_band], "pg_cap": pg_cap,
+                          "gate": None if gate is None else dataclasses.asdict(gate),
+                          "init_adapter": init_adapter is not None}
         if self.kl is not None and kl_against == "start":
             self.hold_reference_here()
         elif self.init is not None:
             self._shared()
+
+    def settings(self) -> dict:
+        """What this trainer was built with, as plain data (a rounds folder's init/run.json): its loss (policy
+        gradient, KL, aggregation, gate as given), whether it started from an adapter, the backend's name, and the
+        recipe (its name, digest and settings) without the paths it names (base, data, a start adapter)."""
+        recipe = self.recipe.to_dict()
+        for path in ("base", "data"):
+            recipe.pop(path, None)
+        if isinstance(recipe.get("params"), dict) and "init" in recipe["params"]:
+            recipe["params"]["init"] = True
+        return {**self._settings, "backend": getattr(self.backend, "name", None),
+                "recipe": {"digest": self.recipe.digest, **recipe}}
 
     def _shared(self) -> None:
         """What this trainer set in its session outside a step (its start adapter, its KL reference) made every

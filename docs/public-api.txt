@@ -995,6 +995,7 @@ module kilearn_run.rl.curriculum
     .quarantined_ids: property
     .record(self, task: 'Any', signal: 'Any', grades: 'Sequence[Grade]', *, step: 'int | None' = None, failures: 'Sequence[str]' = ()) -> 'Any'
     .retired_ids: property
+    .settings(self) -> 'dict[str, Any]'
     .starved_behaviors: property
     .summary(self) -> 'dict[str, Any]'
   Evolver: class kilearn_run.rl.curriculum.Evolver(typing.Protocol)(*args, **kwargs)
@@ -1017,6 +1018,7 @@ module kilearn_run.rl.groups
     .passed: property
   GroupSampler: class kilearn_run.rl.groups.GroupSampler(object)(env: 'Environment', curriculum: 'Curriculum', *, group_size: 'int', groups: 'int', max_draws: 'int | None' = None, infra_retries: 'int' = 2, workers: 'int' = 8, seed: 'int' = 0, signal: 'Callable[[Any, Sequence[Grade]], Signal]' = <function drgrpo>, max_len: 'int' = 24576, routing: 'bool' = False, routing_left_out: 'float' = 0.0, work_dir: 'str | Path' = '.')
     .collect(self, step: 'int', policy: 'Policy', *, stop: 'threading.Event | None' = None, on_group: 'Callable[[Group], None] | None' = None) -> 'StepTries'
+    .settings(self) -> 'dict[str, Any]'
   Signal: class kilearn_run.rl.groups.Signal(object)(status: 'str', rewards: 'list[float]', advantages: 'list[float]', contributes: 'bool') -> None
   StepTries: class kilearn_run.rl.groups.StepTries(object)(step: 'int', groups: 'list[Group]' = <factory>, counts: 'dict[str, int]' = <factory>, rows_counts: 'dict[str, int]' = <factory>, corrupt: 'list[str]' = <factory>, seconds: 'float' = 0.0) -> None
     .bump(self, key: 'str', n: 'int' = 1) -> 'None'
@@ -1024,6 +1026,7 @@ module kilearn_run.rl.groups
     .rows: property
   Try: class kilearn_run.rl.groups.Try(object)(task: 'str', slot: 'int', seed: 'int', episode: 'Episode', grade: 'Grade | None', kind: 'str', retried: 'list[str]' = <factory>, error: 'str | None' = None) -> None
   attempt: def kilearn_run.rl.groups.attempt(env: 'Environment', task: 'Any', slot: 'int', seed: 'int', policy: 'Policy', work_dir: 'str | Path', *, grade_errors: 'bool' = False) -> 'Try'
+  described: def kilearn_run.rl.groups.described(fn: 'Any') -> 'Any'
   drgrpo: def kilearn_run.rl.groups.drgrpo(task: 'Any', grades: 'Sequence[Grade]', *, floor: 'float | None' = None) -> 'Signal'
   failure_sample: def kilearn_run.rl.groups.failure_sample(grades: 'Sequence[Grade]', *, limit: 'int' = 3, width: 'int' = 160) -> 'list[str]'
   task_seed: def kilearn_run.rl.groups.task_seed(seed: 'int', step: 'int', task_id: 'str') -> 'int'
@@ -1041,8 +1044,9 @@ module kilearn_run.rl.rounds
   Rollouts: class kilearn_run.rl.rounds.Rollouts(object)(folder: 'Folder', sampler: 'GroupSampler', server: 'Server', *, name: 'str', served_dir: 'str | Path', sampling: 'Mapping[str, Any] | None' = None, publish: 'Callable[[Path, Path], Mapping] | None' = None, probe: 'Callable[[Server, str], Any] | None' = None, reset_cache: 'bool' = False, keep: 'int' = 2, keep_episodes: 'int | None' = None, api_key: 'str | None' = None, timeout: 'float' = 600.0, log: 'Callable[[str], None]' = <built-in function print>)
     .policy(self) -> 'Policy'
     .roll(self, r: 'int') -> 'tuple[dict[str, Any], StepTries]'
-    .run(self, rounds: 'int') -> 'list[dict[str, Any]]'
+    .run(self, rounds: 'int', *, resume: 'bool' = False) -> 'list[dict[str, Any]]'
     .serve(self, adapter_dir: 'Path', index: 'int') -> 'dict[str, Any]'
+    .settings(self) -> 'dict[str, Any]'
   RoundParts: class kilearn_run.rl.rounds.RoundParts(object)(folder: 'Folder', r: 'int', *, overlap: 'bool' = True)
   SOUP_WEIGHTS: tuple = (0.5, 0.35, 0.15)
   checkpoint_rounds: def kilearn_run.rl.rounds.checkpoint_rounds(applied: 'Sequence[bool]', every: 'int') -> 'list[int]'
@@ -1052,7 +1056,7 @@ module kilearn_run.rl.rounds
   read_rows: def kilearn_run.rl.rounds.read_rows(d: 'Path') -> 'list[Row]'
   soup_picks: def kilearn_run.rl.rounds.soup_picks(saved: 'Sequence') -> 'tuple'
   tensor_digest: def kilearn_run.rl.rounds.tensor_digest(adapter_dir: 'str | Path') -> 'str'
-  train_rounds: def kilearn_run.rl.rounds.train_rounds(folder: 'Folder', trainer, *, rounds: 'int', lr: 'float', schedule: 'Mapping[str, Any] | None' = None, null: 'bool' = False, soup_every: 'int | None' = None, soup_form: 'str' = 'exact', publish: 'Callable[[Path, Path], Mapping] | None' = None, refused: 'tuple[type[BaseException], ...] | None' = None, overlap: 'bool' = True, updates: 'int' = 1, log: 'Callable[[str], None]' = <built-in function print>) -> 'list[dict]'
+  train_rounds: def kilearn_run.rl.rounds.train_rounds(folder: 'Folder', trainer, *, rounds: 'int', lr: 'float', schedule: 'Mapping[str, Any] | None' = None, null: 'bool' = False, soup_every: 'int | None' = None, soup_form: 'str' = 'exact', publish: 'Callable[[Path, Path], Mapping] | None' = None, refused: 'tuple[type[BaseException], ...] | None' = None, overlap: 'bool' = True, updates: 'int' = 1, resume: 'bool' = False, log: 'Callable[[str], None]' = <built-in function print>) -> 'list[dict]'
   write_part: def kilearn_run.rl.rounds.write_part(d: 'Path', index: 'int', rows: 'Sequence[Row]') -> 'None'
   write_rows: def kilearn_run.rl.rounds.write_rows(d: 'Path', rows: 'Sequence[Row]') -> 'None'
 
@@ -1259,6 +1263,7 @@ module kilearn_run.stages.rollout
     .hold_reference_here(self) -> 'None'
     .load_peft(self, peft_dir: 'str | Path', *, names=None, targets: 'str | None' = None) -> 'dict'
     .save(self, out_dir: 'str | Path', *, codec: 'Mapping | None' = None) -> 'dict'
+    .settings(self) -> 'dict'
     .sft(self, rr: 'RoundRows', *, lr: 'float', epochs: 'int', rows_per_step: 'int' = 16, seed: 'int' = 0) -> 'dict'
     .soup(self, sources: 'Sequence[str | Path]', weights: 'Sequence[float]', out_dir: 'str | Path', *, codec: 'Mapping | None' = None, form: 'str' = 'exact') -> 'dict'
     .step(self, rr: 'RoundRows', *, lr: 'float', drop_zero: 'bool' = True, gated: 'bool' = True) -> 'dict'

@@ -14,6 +14,7 @@ of its sampling and its training instead of their sum; the next round still samp
 so the run is as on-policy as it was. `train_rounds(overlap=False)` waits for the whole round first: the same bytes,
 later.
 
+    init/run.json                                 both: the run's settings, plain data ("training", then "sampling")
     init/adapter, init/load.json, init/TRAINED   training: round 0's adapter (the start adapter, untrained)
     init/served.json, init/probe.json             sampling: what it served as round 0's policy; the server's probe
     NNN/served.json                               sampling: the policy round NNN sampled from (name, version, digest)
@@ -29,6 +30,10 @@ later.
                                                   other stops at once rather than wait out the folder's timeout
     soup/adapter or soup/peft, soup/soup.json     training: the late/mid/early soup, when asked
     done.json                                     sampling: how the run ended
+
+Each side starts in a rounds folder that holds none of its own records (an earlier run's rounds): either refuses
+one that does with FileExistsError, before it writes anything. Resuming a run in its folder is not implemented
+(resume=True raises NotImplementedError when there is something to resume).
 
 Round r is step r + 1 of the sampler (its task seeds and draws). A round the sampler finds corrupt (a try whose calls
 are not exact) is refused before it is rolled, and the training side drops what it had added of it; one the trainer's
@@ -51,7 +56,7 @@ import traceback
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-from kilearn_run.rl.groups import GroupSampler, StepTries
+from kilearn_run.rl.groups import GroupSampler, StepTries, described
 from kilearn_run.serve import Policy
 from kilearn_run.serve.vllm import Server, step_name
 from kilearn_run.stages.rows import RoundRows, Row
@@ -131,6 +136,55 @@ def _write_json(path: Path, payload: Any) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(payload, sort_keys=True, default=float) + "\n", encoding="utf-8")
     tmp.replace(path)
+
+
+RUN_SCHEMA = "kilearn.rl.run/1"
+# What each side writes, in init/ and in every round folder: a folder holding any of them holds an earlier run's.
+_OWN = {"training": ("TRAINED", "adapter", "step.json"),
+        "sampling": ("served.json", "probe.json", "rollout.json", "ROLLED", "parts")}
+
+
+def _held(folder: Folder, side: str) -> list[str]:
+    """The records of `side` a rounds folder already holds (init/ and round folders first, then done.json or soup/)."""
+    root = folder.root
+    if not root.is_dir():
+        return []
+    dirs = ["init"] + sorted(p.name for p in root.iterdir() if p.is_dir() and p.name.isdigit())
+    held = [f"{d}/{name}" for d in dirs for name in _OWN[side] if (root / d / name).exists()]
+    tail = "done.json" if side == "sampling" else "soup"
+    return held + ([tail] if (root / tail).exists() else [])
+
+
+def _starts_empty(folder: Folder, side: str, resume: bool) -> None:
+    """Refuse a rounds folder that holds `side`'s records already: FileExistsError, or with `resume`,
+    NotImplementedError. Nothing is written either way, so a folder another run is using is left alone."""
+    held = _held(folder, side)
+    if not held:
+        return
+    what = ", ".join(held[:4]) + (f" and {len(held) - 4} more" if len(held) > 4 else "")
+    if resume:
+        raise NotImplementedError(f"{folder.root} holds an earlier run's {side} records ({what}); resuming a run in "
+                                  "its rounds folder is not implemented: start a new rounds folder")
+    raise FileExistsError(f"{folder.root} already holds {side} records ({what}): a run starts in a rounds folder of "
+                          "its own (resuming one, resume=True, is not implemented)")
+
+
+def _settings(obj: Any) -> Any:
+    """`obj.settings()` (plain data: what it was built with) where it has one, else None."""
+    settings = getattr(obj, "settings", None)
+    return settings() if callable(settings) else None
+
+
+def _record_run(folder: Folder, side: str, settings: Mapping[str, Any]) -> None:
+    """init/run.json gains `side`'s settings. The training side writes before init/TRAINED and the sampling side
+    only after it, so the two never write it at once."""
+    path = folder.init / "run.json"
+    try:
+        held = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        held = {"schema": RUN_SCHEMA}
+    held[side] = dict(settings)
+    _write_json(path, held)
 
 
 # -------------------------------------------------------------------------------------------------------------- rows
@@ -320,6 +374,13 @@ class Rollouts:
         self.served: dict[str, Any] | None = None
         self._ring: list[Path] = []
 
+    def settings(self) -> dict[str, Any]:
+        """What this side was built with, as plain data (init/run.json): the sampler's and curriculum's settings, the
+        served name and sampling, the server swap's; no key, server address or path."""
+        return {"name": self.name, "sampling": dict(self.sampling), "reset_cache": self.reset_cache, "keep": self.keep,
+                "keep_episodes": self.keep_episodes, "timeout": self.timeout, "publish": described(self.publish),
+                "probe": None if self.probe is None else described(self.probe), "sampler": _settings(self.sampler)}
+
     def policy(self) -> Policy:
         assert self.served is not None
         return Policy(base_url=self.server.base_url, model=self.served["name"], version=self.served["version"],
@@ -393,11 +454,13 @@ class Rollouts:
         (d / "ROLLED").touch()
         return record, tries
 
-    def run(self, rounds: int) -> list[dict[str, Any]]:
+    def run(self, rounds: int, *, resume: bool = False) -> list[dict[str, Any]]:
         """Serve round 0's adapter once the trainer has saved it, then each round: roll, wait for the update, serve
         it. Ends after `rounds`, at STOP, at FAILED (the training side died), or at a refused round. Returns each
         round's record. An error that ends this side writes FAILED and STOP (Folder.fail) before it goes on, so the
-        training side stops at once."""
+        training side stops at once. A folder that holds sampling records already is refused (module docstring;
+        `resume`). The sampling settings go into init/run.json once round 0's adapter is there."""
+        _starts_empty(self.folder, "sampling", resume)
         try:
             return self._run(rounds)
         except BaseException as error:
@@ -417,6 +480,7 @@ class Rollouts:
         init = self.folder.init
         if self.folder.wait(init / "TRAINED") is None:
             return out
+        _record_run(self.folder, "sampling", {**self.settings(), "rounds": rounds})
         self.serve(init / "adapter", 0)
         if self.probe is not None:
             _write_json(init / "probe.json", self.probe(self.server, self.served["name"]))
@@ -487,7 +551,7 @@ def train_rounds(folder: Folder, trainer, *, rounds: int, lr: float, schedule: M
                  null: bool = False, soup_every: int | None = None, soup_form: str = "exact",
                  publish: Callable[[Path, Path], Mapping] | None = None,
                  refused: tuple[type[BaseException], ...] | None = None, overlap: bool = True, updates: int = 1,
-                 log: Callable[[str], None] = print) -> list[dict]:
+                 resume: bool = False, log: Callable[[str], None] = print) -> list[dict]:
     """The training side (module docstring). `trainer` is a kilearn_run.stages.rollout.RLTrainer (or one with its
     begin, gap, save and soup). Each round's update is made a part at a time (`RLTrainer.begin`, RoundUpdate): with
     `overlap`, each part's forward and backward passes as soon as it is written, while the round is still sampled;
@@ -501,6 +565,8 @@ def train_rounds(folder: Folder, trainer, *, rounds: int, lr: float, schedule: M
     trainer's own (`trainer.refusals`: an RLTrainer's are kilearn.loop.MismatchRefused, its mismatch gate's); () none.
     Any other error that ends this side writes FAILED and STOP (Folder.fail) before it goes on, so the sampling side
     stops at once; when the sampling side stops or dies first, this side returns the rounds it trained.
+    A folder that holds training records already is refused (module docstring; `resume`). The training settings (these
+    and the trainer's `settings()`) go into init/run.json before round 0's adapter is saved.
     `soup_every`: once the last round is trained, the late, mid and early checkpoints (checkpoint_rounds,
     soup_picks) are souped 0.50 / 0.35 / 0.15 in `soup_form`: "exact" or "factors" into soup/adapter
     (kilearn.adapters.soup: the mean of their updates at three times the rank, or of their A and B at their rank), or
@@ -528,6 +594,7 @@ def train_rounds(folder: Folder, trainer, *, rounds: int, lr: float, schedule: M
     if soup_every is not None:
         checkpoint_rounds([], soup_every)  # a bad interval is refused before anything runs
     refusals = tuple(getattr(trainer, "refusals", ())) if refused is None else tuple(refused)
+    _starts_empty(folder, "training", resume)
     marked: list[BaseException] = []  # a refusal this side marked REFUSED: the run ended, nothing died
     try:
         return _train_rounds(folder, trainer, rounds=rounds, lr=lr, schedule=schedule, null=null,
@@ -545,6 +612,11 @@ def _train_rounds(folder: Folder, trainer, *, rounds: int, lr: float, schedule: 
                   updates: int, log: Callable[[str], None]) -> list[dict]:
     init = folder.init
     init.mkdir(parents=True, exist_ok=True)
+    _record_run(folder, "training", {
+        "rounds": rounds, "lr": lr, "schedule": None if schedule is None else dict(schedule), "null": null,
+        "soup_every": soup_every, "soup_form": soup_form, "overlap": overlap, "updates": updates,
+        "publish": None if publish is None else described(publish), "refused": [described(t) for t in refusals],
+        "trainer": _settings(trainer)})
     trainer.save(init / "adapter")
     _write_json(init / "load.json", {**getattr(trainer, "seconds", {}), "init": getattr(trainer, "init", None)})
     (init / "TRAINED").touch()

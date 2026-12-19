@@ -530,6 +530,52 @@ def test_a_part_rolled_but_not_yet_visible_is_waited_for_with_the_folders_poll_a
     assert parts.waited >= 0.25  # it slept between looks, and gave up
 
 
+def test_each_side_records_its_settings_and_refuses_a_folder_holding_its_own_earlier_rounds(tmp_path):
+    from functools import partial
+
+    from kilearn_run.rl.groups import drgrpo
+
+    def calls(policy, attempt):
+        return [Call(prompt_ids=[1], completion_ids=[2], logprobs=[-0.1], model=policy.model, version=policy.version)]
+
+    def sampling(folder, **kw):
+        sampler = GroupSampler(scripted_env(calls), Curriculum([Task(0), Task(1)], seed=5), group_size=2, groups=2,
+                               seed=9, signal=partial(drgrpo, floor=0.0), work_dir=tmp_path / "work")
+        return rd.Rollouts(folder, sampler, FakeServer(), name="pol", served_dir=tmp_path / "s", api_key="sk-not-kept",
+                           sampling={"temperature": 1.0}, log=lambda _: None)
+
+    folder = rd.Folder(tmp_path / "r", poll=0.01, timeout=20)
+    ro = sampling(folder)
+    thread = threading.Thread(target=lambda: ro.run(2), daemon=True)
+    thread.start()
+    rd.train_rounds(folder, FakeTrainer(), rounds=2, lr=0.1, schedule={"warmup": 1}, log=lambda _: None)
+    thread.join(timeout=20)
+    text = (folder.init / "run.json").read_text(encoding="utf-8")
+    run = json.loads(text)
+    assert run["schema"] == "kilearn.rl.run/1" and set(run) == {"schema", "training", "sampling"}
+    assert run["training"] == {"rounds": 2, "lr": 0.1, "schedule": {"warmup": 1}, "null": False, "soup_every": None,
+                               "soup_form": "exact", "overlap": True, "updates": 1, "publish": None, "refused": [],
+                               "trainer": None}
+    sampler = run["sampling"]["sampler"]
+    assert run["sampling"]["rounds"] == 2 and run["sampling"]["sampling"] == {"temperature": 1.0}
+    assert sampler["env"] == "scripted" and sampler["seed"] == 9 and sampler["group_size"] == 2
+    assert sampler["signal"] == {"function": "kilearn_run.rl.groups.drgrpo", "args": [], "keywords": {"floor": 0.0}}
+    assert sampler["curriculum"]["mode"] == "round_robin" and sampler["curriculum"]["seed"] == 5
+    assert sampler["curriculum"]["tasks"] == 2 and len(sampler["curriculum"]["task_ids_sha256"]) == 64
+    assert "sk-not-kept" not in text and str(tmp_path) not in text  # no key, no path
+    for again in (lambda **kw: rd.train_rounds(folder, FakeTrainer(), rounds=1, lr=0.1, log=lambda _: None, **kw),
+                  lambda **kw: sampling(folder).run(1, **kw)):
+        with pytest.raises(FileExistsError, match="already holds (training|sampling) records"):
+            again()
+        with pytest.raises(NotImplementedError, match="resuming a run in its rounds folder is not implemented"):
+            again(resume=True)
+    assert folder.failed is None and not (folder.root / "STOP").exists()  # a refused start writes nothing
+    assert json.loads((folder.init / "run.json").read_text(encoding="utf-8")) == run
+    fresh = rd.Folder(tmp_path / "fresh", poll=0.01, timeout=5)
+    rolled(fresh, 0, [row(0)])  # the sampling side's records only: the training side's start
+    assert len(rd.train_rounds(fresh, FakeTrainer(), rounds=1, lr=0.1, resume=True, log=lambda _: None)) == 1
+
+
 def test_the_sampling_side_imports_no_torch():
     code = "import sys, kilearn_run.rl.rounds; print('torch' in sys.modules)"
     assert subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
@@ -664,6 +710,11 @@ def test_a_whole_run_on_cpu_learns(pg_kind, tmp_path, word_tokenizer, tiny_base,
                                                          rounds=rounds, lr=0.01)
     done = json.loads((folder.root / "done.json").read_text(encoding="utf-8"))
     assert done["ended"] == "rounds" and done["rounds"] == rounds
+    text = (folder.init / "run.json").read_text(encoding="utf-8")
+    trainer = json.loads(text)["training"]["trainer"]
+    assert trainer["pg_form"] == "masked" and trainer["kl_beta"] == 0.0 and trainer["gate"] is None
+    assert trainer["recipe"]["signals"] == [{"kind": "pg"}] and len(trainer["recipe"]["digest"]) == 64
+    assert "base" not in trainer["recipe"] and str(tiny_base) not in text and str(tmp_path) not in text
     served = [json.loads((folder.round(r) / "served.json").read_text(encoding="utf-8"))["name"] for r in range(rounds)]
     assert served[0] == "pol-s0000" and served[-1] == f"pol-s{rounds - 1:04d}"
     assert local.resets >= rounds and {q["temperature"] for q in local.requests} == {1.0}

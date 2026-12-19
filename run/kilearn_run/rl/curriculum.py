@@ -27,6 +27,7 @@ weighted pick, in draw order.
 
 from __future__ import annotations
 
+import hashlib
 import random
 from collections import Counter
 from dataclasses import dataclass, field
@@ -128,6 +129,7 @@ class Curriculum:
             raise ValueError(f"retest_every must be >= 1, got {retest_every!r}")
         if int(max_retests) < 0:
             raise ValueError(f"max_retests must be >= 0, got {max_retests!r}")
+        self.seed = int(seed)
         self._rng = random.Random(seed)
         self.graduate_after = max(1, int(graduate_after))
         self.adaptive = bool(adaptive)
@@ -163,6 +165,20 @@ class Curriculum:
         if evolver is not None:
             for t in tasks:
                 evolver.seen(t)
+
+    def settings(self) -> dict[str, Any]:
+        """What this curriculum was built with, as plain data (a rounds folder's init/run.json): its mode and rules,
+        its seed, and its starting tasks by count and the sha256 of their ids in order (not the ids or the tasks)."""
+        ids = "\n".join(str(t.id) for t in (self.states[i].task for i in self.order[: self.initial_tasks]))
+        return {"mode": "adaptive" if self.adaptive else "round_robin", "seed": self.seed,
+                "graduate_after": self.graduate_after, "explore": self.explore,
+                "graduated_explore": self.graduated_explore, "quarantine_after": self.quarantine_after,
+                "retest_every": self.retest_every, "max_retests": self.max_retests,
+                "max_retests_per_step": self.max_retests_per_step,
+                "evolver": None if self.evolver is None else f"{type(self.evolver).__module__}."
+                                                             f"{type(self.evolver).__qualname__}",
+                "prior": self._prior is not None, "tasks": self.initial_tasks,
+                "task_ids_sha256": hashlib.sha256(ids.encode("utf-8")).hexdigest()}
 
     # -- states
 
