@@ -33,7 +33,7 @@ What `make test` should report:
 | Where | Expect |
 |---|---|
 | Mac with MPS | every test passes, apart from skips (cases for hardware the machine lacks) and deselected tests (the other support records' gate re-runs, which `make records` runs), in about 16 to 18 minutes |
-| Linux without a GPU | the same tests; MPS cases skip too, as do the locale cases for locales the machine lacks (on GitHub's runners, eight parts of 5 to 8 minutes each) |
+| Linux without a GPU | the same tests; MPS cases skip too, as do the locale cases for locales the machine lacks (on GitHub's runners, eight parts of 4 to 10 minutes each, by the runner's processor) |
 | GitHub Actions (`.github/workflows/t0.yml`) | the same suite on Linux CPU: Python 3.13 from the checkout on every push to `main` and every pull request, and the built wheels on Python 3.12 from a neutral directory on every push to `main`, every manual (batch) run and every pull request that changes what the packages ship, each as eight parts in parallel jobs (`--part 1/8` to `--part 8/8`, placed by `tools/t0_parts.json`); each test step under the twenty-minute budget |
 | Anything else | A failure is a finding. Do not "fix" the test; read the message — it names the contract it protects. |
 

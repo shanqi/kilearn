@@ -23,9 +23,10 @@ once in each part that runs any of them.
 Until 2026-12-19 the split was by the hash alone, and the parts were near equal in count, not in time. The costliest
 thing a part did was not a test: the two-bit shape records, a session fixture of kilearn's suite (kilearn/tests/
 conftest.py), take 110 to 230 s to set up, by the runner's processor, and every part set them up, since every part
-held a file that uses them. Eight parts by hash took 197 to 521 s of tests on CI (T0 run 50423923767), 503 s the
-longest at the median runner's pace; the plan from that run puts the files that use the records into six parts and
-the rest beside them, 323 s the longest at that pace. When a part nears the limit of its job, or the parts have
+held a file that uses them. Eight parts by hash ran their tests in 206 to 521 s on CI (T0 run 50423923767), 503 s
+the longest at the median runner's pace; the plan from that run puts the files that use the records into six parts
+and the rest beside them, 323 s the longest at that pace. On its first run (50425829713) the parts came to 282 to
+380 s at that pace. When a part nears the limit of its job, or the parts have
 drifted apart as files were added, write the plan again from a recent run's times (tools/t0_plan.py); when every part
 has grown, plan more parts.
 """
