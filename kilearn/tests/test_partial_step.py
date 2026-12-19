@@ -3,8 +3,6 @@ order give the same bytes however they are split into calls, the step's gradient
 one division at the end could not make exactly is refused before anything moves. Processes that share one step's
 micro-batches (finish(reduce=)) make one update, the same in each, the one-process step's to rounding."""
 
-import threading
-
 import pytest
 import torch
 
@@ -13,7 +11,7 @@ from kilearn import loop
 from kilearn import model as km
 from kilearn import signals as ks
 
-from kilearn.testing import VOCAB
+from kilearn.testing import VOCAB, finish_shared
 
 pytestmark = pytest.mark.t0
 
@@ -249,33 +247,14 @@ def test_fp16_trainable_parameters_are_refused(config):
         loop.accumulate(model, run, partial, batches[:1])
 
 
-# --- several processes sharing a step (finish(reduce=)): two copies of the run stand in for two processes, and a
-# reduce that sums their tensors, both calling it together from their own threads, for the collective.
-
-
-class _Pair:
-    """`reduce` for two processes: each one's tensors summed with the other's in place, the same sum (a + b) on
-    both. `only` (a negative control) sums the first `only` tensors and leaves the rest each process's own."""
-
-    def __init__(self, only=None):
-        self.slots, self.only = [None, None], only
-        self.barrier = threading.Barrier(2, timeout=60)
-
-    def reduce(self, rank):
-        def summed(tensors):
-            self.slots[rank] = [t.clone() for t in tensors]
-            self.barrier.wait()
-            for i, (t, a, b) in enumerate(zip(tensors, *self.slots)):
-                if self.only is None or i < self.only:
-                    t.copy_(a + b)
-            self.barrier.wait()
-        return summed
+# --- several processes sharing a step (finish(reduce=)): copies of the run stand in for the processes, and
+# kilearn.testing.finish_shared for the collective (each finishes in a thread of its own, summing their tensors).
 
 
 def _shared(config, shares, gate=None, only=None, optimizer="adamw", tamper=None):
     """One step whose micro-batches two processes share (`shares`: which of the five each runs, in its calls);
     each process's run, optimizer and what its finish returned or raised."""
-    pair, procs = _Pair(only), []
+    procs = []
     for calls in shares:
         model, run, opt, batches = _run(config, optimizer)
         partial = loop.begin(opt, PG_KL, gate=gate, max_grad_norm=1.0)
@@ -285,20 +264,7 @@ def _shared(config, shares, gate=None, only=None, optimizer="adamw", tamper=None
             tamper(partial)
         procs.append({"model": model, "run": run, "opt": opt, "partial": partial, "grads": _recorded(model, opt)
                       if optimizer == "record" else None})
-    out = [None, None]
-
-    def finish(rank):
-        p = procs[rank]
-        try:
-            out[rank] = loop.finish(p["model"], p["run"], p["partial"], p["opt"], reduce=pair.reduce(rank))
-        except BaseException as error:  # noqa: BLE001 - what each process raised is the result
-            out[rank] = error
-
-    threads = [threading.Thread(target=finish, args=(rank,)) for rank in (0, 1)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join(timeout=120)
+    out = finish_shared([(p["model"], p["run"], p["partial"], p["opt"]) for p in procs], only=only)
     return procs, out
 
 

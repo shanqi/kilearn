@@ -390,6 +390,7 @@ module kilearn.teacher
 
 module kilearn.testing
   WORD_LEVEL_WORDS: list
+  finish_shared: def kilearn.testing.finish_shared(steps, *, only: int | None = None, timeout: float = 120.0) -> list
   tiny_config: def kilearn.testing.tiny_config() -> transformers.models.qwen3_5.configuration_qwen3_5.Qwen3_5TextConfig
   two_bit_start: def kilearn.testing.two_bit_start(teacher_dir, out, *, tables: bool = False, offset_bits: int = 0, offset_start: str = 'zero', seed: int = 0) -> dict
   word_level_tokenizer: def kilearn.testing.word_level_tokenizer(out_dir, template: str | None = "{% for m in messages %}{% if not loop.first %} {% endif %}<s> {{ m['role'] }} {{ m['content'] }} <eot>{% endfor %}{% if add_generation_prompt %} <s> assistant{% endif %}", words=['hello', 'there', 'friend', 'how', 'are', 'you', 'today', 'fine', 'thanks', '<s>', '</s>', '<eot>', 'user', 'assistant', 'system', ':', 'what', 'is', 'known'])
