@@ -206,6 +206,10 @@ MUTATIONS = [
     ("torch backend: a recipe's run options are not applied to the model", TORCH,
      "        self.applied = dataclasses.replace(options, **unset).apply(model, self.device)",
      "        self.applied = dataclasses.replace(options, **unset).apply_process(self.device) or {}"),
+    ("torch backend: a backend on a CUDA card leaves card 0 its process's current device", TORCH,
+     "        torch.cuda.set_device(device)\n", "        pass\n"),
+    ("torch backend: the card is not made current when a backend loads", TORCH,
+     "        _make_current(self.device)  # before anything reaches the card\n", ""),
     ("torch backend: an adapter's masters stay bf16 on a bf16 base", TORCH,
      "                    p.data = p.data.float()", "                    pass"),
     # A project's options for a device.
