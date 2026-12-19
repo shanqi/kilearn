@@ -3,7 +3,11 @@
 Two modes:
 
 - Round robin (the default): every task not yet graduated, in order, a step's draws continuing where the last step's
-  ended. When every task has graduated, all of them come round again.
+  ended. When every task has graduated, all of them come round again. The place it carries on from is a count into
+  the tasks it could draw that time (those not excluded or graduated), so when the tasks a step excludes change from
+  draw to draw (a wave's second draw excludes its first's), it skips some: 10 tasks drawn 4 then 2 a step only ever
+  draw t0-t3 and t8-t9. With `walk`, it carries on from the last task it drew instead, in the tasks' order, skipping
+  the excluded and graduated: every task comes round. Off by default (the draws a recorded run made depend on it).
 - Adaptive: each draw either exploits (a weighted pick favouring tasks likely to give a mixed group: priority from a
   running average of how often the task's groups were mixed and how close its pass rate is to one half, squared, with
   family balance within the step and overall, and a recency term) or, for `explore` of the draws, explores: a task
@@ -128,7 +132,7 @@ class Curriculum:
                  quarantine_after: int = 2, retest_every: int = 10, max_retests: int = 3, max_retests_per_step: int = 2,
                  graduated_explore: float = 0.25, prior: Callable[[Any], Any] | None = None,
                  family: Callable[[Any], str] = _attr("family"), behavior: Callable[[Any], str] = _attr("behavior"),
-                 level: Callable[[Any], str] = _attr("difficulty")):
+                 level: Callable[[Any], str] = _attr("difficulty"), walk: bool = False):
         if not tasks:
             raise ValueError("a curriculum needs at least one task")
         if not 0.0 < float(explore) <= 1.0:
@@ -164,6 +168,8 @@ class Curriculum:
         self.evolved_kinds: Counter[str] = Counter()
         self.zero_diagnostics: list[dict[str, Any]] = []
         self._cursor = 0
+        self.walk = bool(walk)  # round robin from the last task drawn, not a count into a pool (module docstring)
+        self._last: str | None = None  # the last task a round-robin draw gave, with `walk`
         self._modes: dict[str, str] = {}
         self._step = 0
         self._step_family: Counter[str] = Counter()
@@ -182,7 +188,7 @@ class Curriculum:
         """What this curriculum was built with, as plain data (a rounds folder's init/run.json): its mode and rules,
         its seed, and its starting tasks by count and the sha256 of their ids in order (not the ids or the tasks)."""
         ids = "\n".join(str(t.id) for t in (self.states[i].task for i in self.order[: self.initial_tasks]))
-        return {"mode": "adaptive" if self.adaptive else "round_robin", "seed": self.seed,
+        return {"mode": "adaptive" if self.adaptive else "round_robin", "seed": self.seed, "walk": self.walk,
                 "graduate_after": self.graduate_after, "explore": self.explore,
                 "graduated_explore": self.graduated_explore, "quarantine_after": self.quarantine_after,
                 "retest_every": self.retest_every, "max_retests": self.max_retests,
@@ -194,13 +200,13 @@ class Curriculum:
 
     def state(self) -> dict[str, Any]:
         """Everything its next draws depend on, as JSON (a rounds folder's NNN/curriculum.json): each task's state (its
-        task by id), the order, the round-robin cursor, the generator's state (random.getstate(), its tuples as
+        task by id), the order, the round-robin cursor (and, with `walk`, the last task drawn), the generator's state (random.getstate(), its tuples as
         lists: `random.Random().setstate((v, tuple(s), g))` takes it back), the adaptive draws' running counts, and
         what it has counted."""
         version, internal, gauss = self._rng.getstate()
         states = {i: {f.name: _json(getattr(st, f.name)) for f in dataclasses.fields(st) if f.name != "task"}
                   for i, st in self.states.items()}
-        return {"order": list(self.order), "states": states, "cursor": self._cursor,
+        return {"order": list(self.order), "states": states, "cursor": self._cursor, "last": self._last,
                 "rng": [version, list(internal), gauss], "step": self._step, "draws": self._draws,
                 "step_retests": self._step_retests, "explore_acc": self._explore_acc,
                 "graduated_acc": self._graduated_acc, "modes": dict(self._modes),
@@ -317,6 +323,16 @@ class Curriculum:
 
     # -- draws
 
+    def _walk(self, pool: list[str], n: int) -> list[str]:
+        """Up to `n` of `pool`, in the tasks' order, starting after the last task drawn (from the first, before any)."""
+        start = self.order.index(self._last) + 1 if self._last is not None else 0
+        allowed = set(pool)
+        walked = (self.order[(start + k) % len(self.order)] for k in range(len(self.order)))
+        picked = [i for i in walked if i in allowed][: max(0, int(n))]
+        if picked:
+            self._last = picked[-1]
+        return picked
+
     def draw(self, n: int, *, exclude: set[str] | frozenset[str] = frozenset(), step: int | None = None) -> list[Any]:
         """Up to `n` distinct tasks for a step, none of `exclude` (module docstring)."""
         excluded = set(exclude)
@@ -326,11 +342,14 @@ class Curriculum:
                    [i for i in self.order if i not in excluded]
             if not pool:
                 return []
-            start = self._cursor % len(pool)
-            picked = [pool[(start + k) % len(pool)] for k in range(min(n, len(pool)))]
+            if self.walk:
+                picked = self._walk(pool, n)
+            else:
+                start = self._cursor % len(pool)
+                picked = [pool[(start + k) % len(pool)] for k in range(min(n, len(pool)))]
+                self._cursor = (start + len(picked)) % max(1, len(pool))
             for i in picked:
                 self._modes[i] = "round_robin"
-            self._cursor = (start + len(picked)) % max(1, len(pool))
             return [s[i].task for i in picked]
         eff = int(step) if step is not None else self._step + 1
         if step is None or eff != self._step:

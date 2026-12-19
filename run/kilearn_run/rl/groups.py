@@ -13,6 +13,10 @@ signal (a mixed group: some tries passed, some failed, under the default rule) o
   every infra slot of the group at once, up to `infra_retries` times, under the same seed. A try whose `outcome` or
   `grade` raised is a "grade_error": counted (`tries_grade_error`), not run again, and its group is skipped as one
   with an infra try is (`skipped_grade_error`); the step goes on.
+- A policy failure keeps its grader's reward (marked failed) by default. With `policy_failure_reward`, it gets the
+  failing reward instead, the one the signal's advantage form treats as a plain failure (the signal's `floor`
+  where it has one, else 0), its grader's reward kept in its grade's details ("grader_reward"): a try that timed
+  out, say, then never earns partial credit for what it did before it stopped.
 - The wave's groups settle in draw order, each as soon as its own tries (and their retries) are in, while the rest
   of the wave runs on: so a group that trains is ready (`on_group`) long before the step ends, and always in the
   same order. Any try's result depends on its task, slot, seed and policy only, never on when it ran.
@@ -46,7 +50,7 @@ from kilearn_run.serve import Policy
 from kilearn_run.stages.rows import Row, episode_rows
 
 __all__ = ["Curriculum", "Group", "GroupSampler", "Signal", "StepTries", "Try", "attempt", "described", "drgrpo",
-           "failure_sample", "task_seed"]
+           "failing_reward", "failure_sample", "task_seed"]
 
 KINDS = ("ok", "policy_failure", "infra")  # what an environment's `outcome` may say; "grade_error" is the sampler's
 SKIPPED = ("skipped_infra", "skipped_grade_error", "corrupt")  # group statuses that never train
@@ -132,12 +136,14 @@ class Try:
 
 
 def attempt(env: Environment, task: Any, slot: int, seed: int, policy: Policy, work_dir: str | Path, *,
-            grade_errors: bool = False) -> Try:
+            grade_errors: bool = False, failing_reward: float | None = None) -> Try:
     """One try of `task` in `slot` under `seed`: run (an exception is an episode error), classified (the environment's
     `outcome`, else infra on an error), and graded unless infra; a policy failure never passes.
 
     With `grade_errors`, an exception from the environment's `outcome` or `grade` makes the try a "grade_error" (no
-    grade; `Try.error` says what was raised) instead of ending the caller's work; without, it is raised, as before."""
+    grade; `Try.error` says what was raised) instead of ending the caller's work; without, it is raised, as before.
+    With `failing_reward`, a policy failure's reward is that, its grader's kept in the details ("grader_reward");
+    without, it keeps its grader's."""
     t0 = time.monotonic()
     try:
         episode = env.run(task, policy, attempt=slot, seed=seed, work_dir=Path(work_dir))
@@ -164,7 +170,17 @@ def attempt(env: Environment, task: Any, slot: int, seed: int, policy: Policy, w
             grade = Grade(passed=False, reward=grade.reward, failures=[*grade.failures, "policy failure: "
                                                                      f"{episode.error or 'did not finish'}"],
                           details=grade.details)
+        if kind == "policy_failure" and failing_reward is not None:
+            grade = Grade(passed=False, reward=float(failing_reward), failures=grade.failures,
+                          details={**grade.details, "grader_reward": grade.reward})
     return Try(task=task.id, slot=slot, seed=seed, episode=episode, grade=grade, kind=kind)
+
+
+def failing_reward(signal: Callable[..., Signal]) -> float:
+    """The reward a signal's advantage form treats as a plain failure: its `floor` where it has one (drgrpo's, as a
+    keyword of a functools.partial or an attribute), else 0."""
+    floor = signal.keywords.get("floor") if isinstance(signal, functools.partial) else getattr(signal, "floor", None)
+    return 0.0 if floor is None else float(floor)
 
 
 def _grade_error(task: Any, slot: int, seed: int, episode: Episode, where: str, exc: Exception) -> Try:
@@ -225,7 +241,8 @@ class GroupSampler:
     def __init__(self, env: Environment, curriculum: Curriculum, *, group_size: int, groups: int,
                  max_draws: int | None = None, infra_retries: int = 2, workers: int = 8, seed: int = 0,
                  signal: Callable[[Any, Sequence[Grade]], Signal] = drgrpo, max_len: int = 24576,
-                 routing: bool = False, routing_left_out: float = 0.0, work_dir: str | Path = "."):
+                 routing: bool = False, routing_left_out: float = 0.0, work_dir: str | Path = ".",
+                 policy_failure_reward: bool = False):
         if group_size < 2:
             raise ValueError("a group needs at least 2 tries: one try has no baseline")
         if groups < 1:
@@ -237,6 +254,8 @@ class GroupSampler:
         self.max_draws = max(self.groups, int(max_draws or self.groups))
         self.infra_retries, self.workers, self.seed = int(infra_retries), max(1, int(workers)), int(seed)
         self.signal, self.max_len, self.routing, self.work_dir = signal, max_len, routing, Path(work_dir)
+        self.policy_failure_reward = bool(policy_failure_reward)  # off: a policy failure keeps its grader's reward
+        self._failing = failing_reward(signal) if self.policy_failure_reward else None
 
     def settings(self) -> dict[str, Any]:
         """What this sampler was built with, as plain data (a rounds folder's init/run.json): the environment's name,
@@ -245,13 +264,14 @@ class GroupSampler:
         return {"env": getattr(self.env, "NAME", None), "group_size": self.k, "groups": self.groups,
                 "max_draws": self.max_draws, "infra_retries": self.infra_retries, "workers": self.workers,
                 "seed": self.seed, "signal": described(self.signal), "max_len": self.max_len, "routing": self.routing,
-                "routing_left_out": self.routing_left_out,
+                "routing_left_out": self.routing_left_out, "policy_failure_reward": self._failing,
                 "curriculum": curriculum() if callable(curriculum) else described(type(self.curriculum))}
 
     # -- one try
 
     def _try(self, task: Any, slot: int, seed: int, policy: Policy) -> Try:
-        return attempt(self.env, task, slot, seed, policy, self.work_dir, grade_errors=True)
+        return attempt(self.env, task, slot, seed, policy, self.work_dir, grade_errors=True,
+                       failing_reward=self._failing)
 
     # -- a step
 

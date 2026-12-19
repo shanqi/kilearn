@@ -160,6 +160,40 @@ def test_a_policy_failure_stays_in_its_group_as_a_failure():
     assert g.tries[1].grade.failures[-1].startswith("policy failure")
 
 
+def test_a_policy_failure_keeps_its_graders_reward_by_default_and_the_failing_one_by_option():
+    """A policy failure (slot 1: a timeout, say) whose grader gave it partial credit (0.7) or a pass. By default it keeps
+    the grader's reward, marked failed (today's behaviour, which a replayed run depends on). With
+    `policy_failure_reward` it gets the failing reward of the signal's advantage form: 0 for plain drgrpo, the floor
+    for a floored one; the grader's reward stays in its details."""
+    import functools
+
+    def outcome(task, episode):
+        return "policy_failure" if episode.attempt == 1 else "ok"
+
+    def run(signal=rg.drgrpo, **kw):
+        env = _env(_plan({"a": [True, False, False], "b": [False, True, False]}), outcome=outcome)
+        env.grade = lambda task, ep: Grade(passed=ep.record["pass"], reward=1.0 if ep.record["pass"] else 0.7 if
+                                           ep.attempt == 1 else -0.5, details={"note": task.id})
+        sampler = rg.GroupSampler(env, Fixed([T("a"), T("b")]), group_size=3, groups=2, signal=signal, **kw)
+        return sampler, sampler.collect(0, POLICY)
+
+    sampler, out = run()
+    assert sampler.settings()["policy_failure_reward"] is None
+    a, b = out.groups
+    assert [t.kind for t in a.tries] == ["ok", "policy_failure", "ok"]
+    assert a.rewards == [1.0, 0.7, -0.5] and a.tries[1].grade.details == {"note": "a"}
+    assert b.rewards == [-0.5, 1.0, -0.5] and not b.tries[1].grade.passed  # a pass, marked failed: its reward kept
+    for signal, failing in ((rg.drgrpo, 0.0), (functools.partial(rg.drgrpo, floor=-0.25), -0.25)):
+        sampler, out = run(signal, policy_failure_reward=True)
+        assert rg.failing_reward(signal) == failing and sampler.settings()["policy_failure_reward"] == failing
+        a, b = out.groups
+        assert a.rewards == [1.0, failing, -0.5] and b.rewards == [-0.5, failing, -0.5]
+        assert a.tries[1].grade.details == {"note": "a", "grader_reward": 0.7} and not b.tries[1].grade.passed
+        assert b.tries[1].grade.details["grader_reward"] == 1.0 and b.status == "all_fail" and a.status == "mixed"
+        assert a.tries[1].grade.failures == [] and b.tries[1].grade.failures[-1].startswith("policy failure")
+        assert a.tries[0].grade.details == {"note": "a"}  # an ok try is untouched
+
+
 def test_a_grader_that_raises_skips_its_group_and_the_step_goes_on():
     """An exception from the environment's grade or outcome is that try's failure (grade_error): counted, not run
     again, its group skipped as an infra failure's is and never shown to the curriculum; the step draws on."""

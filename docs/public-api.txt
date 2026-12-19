@@ -989,7 +989,7 @@ module kilearn_run.recipe.sweep
 module kilearn_run.rl
 
 module kilearn_run.rl.curriculum
-  Curriculum: class kilearn_run.rl.curriculum.Curriculum(object)(tasks: 'Sequence[Any]', *, seed: 'int' = 20261210, graduate_after: 'int' = 2, evolver: 'Evolver | None' = None, adaptive: 'bool' = False, explore: 'float' = 0.2, quarantine_after: 'int' = 2, retest_every: 'int' = 10, max_retests: 'int' = 3, max_retests_per_step: 'int' = 2, graduated_explore: 'float' = 0.25, prior: 'Callable[[Any], Any] | None' = None, family: 'Callable[[Any], str]' = <function _attr.<locals>.<lambda>>, behavior: 'Callable[[Any], str]' = <function _attr.<locals>.<lambda>>, level: 'Callable[[Any], str]' = <function _attr.<locals>.<lambda>>)
+  Curriculum: class kilearn_run.rl.curriculum.Curriculum(object)(tasks: 'Sequence[Any]', *, seed: 'int' = 20261210, graduate_after: 'int' = 2, evolver: 'Evolver | None' = None, adaptive: 'bool' = False, explore: 'float' = 0.2, quarantine_after: 'int' = 2, retest_every: 'int' = 10, max_retests: 'int' = 3, max_retests_per_step: 'int' = 2, graduated_explore: 'float' = 0.25, prior: 'Callable[[Any], Any] | None' = None, family: 'Callable[[Any], str]' = <function _attr.<locals>.<lambda>>, behavior: 'Callable[[Any], str]' = <function _attr.<locals>.<lambda>>, level: 'Callable[[Any], str]' = <function _attr.<locals>.<lambda>>, walk: 'bool' = False)
     .active_behaviors: property
     .active_families: property
     .active_ids: property
@@ -1023,7 +1023,7 @@ module kilearn_run.rl.groups
     .record(self, task: 'Any', signal: 'Signal', grades: 'Sequence[Grade]', *, step: 'int', failures: 'Sequence[str]') -> 'Any'
   Group: class kilearn_run.rl.groups.Group(object)(task: 'str', family: 'str', status: 'str', tries: 'list[Try]', graduated: 'bool' = False, rewards: 'list[float]' = <factory>, advantages: 'list[float]' = <factory>, rows: 'list[Row]' = <factory>, evolved: 'str | None' = None, problems: 'list[str]' = <factory>, evolved_task: 'Any' = None) -> None
     .passed: property
-  GroupSampler: class kilearn_run.rl.groups.GroupSampler(object)(env: 'Environment', curriculum: 'Curriculum', *, group_size: 'int', groups: 'int', max_draws: 'int | None' = None, infra_retries: 'int' = 2, workers: 'int' = 8, seed: 'int' = 0, signal: 'Callable[[Any, Sequence[Grade]], Signal]' = <function drgrpo>, max_len: 'int' = 24576, routing: 'bool' = False, routing_left_out: 'float' = 0.0, work_dir: 'str | Path' = '.')
+  GroupSampler: class kilearn_run.rl.groups.GroupSampler(object)(env: 'Environment', curriculum: 'Curriculum', *, group_size: 'int', groups: 'int', max_draws: 'int | None' = None, infra_retries: 'int' = 2, workers: 'int' = 8, seed: 'int' = 0, signal: 'Callable[[Any, Sequence[Grade]], Signal]' = <function drgrpo>, max_len: 'int' = 24576, routing: 'bool' = False, routing_left_out: 'float' = 0.0, work_dir: 'str | Path' = '.', policy_failure_reward: 'bool' = False)
     .collect(self, step: 'int', policy: 'Policy', *, stop: 'threading.Event | None' = None, on_group: 'Callable[[Group], None] | None' = None) -> 'StepTries'
     .settings(self) -> 'dict[str, Any]'
   Signal: class kilearn_run.rl.groups.Signal(object)(status: 'str', rewards: 'list[float]', advantages: 'list[float]', contributes: 'bool') -> None
@@ -1032,9 +1032,10 @@ module kilearn_run.rl.groups
     .contributing(self) -> 'list[Group]'
     .rows: property
   Try: class kilearn_run.rl.groups.Try(object)(task: 'str', slot: 'int', seed: 'int', episode: 'Episode', grade: 'Grade | None', kind: 'str', retried: 'list[str]' = <factory>, error: 'str | None' = None) -> None
-  attempt: def kilearn_run.rl.groups.attempt(env: 'Environment', task: 'Any', slot: 'int', seed: 'int', policy: 'Policy', work_dir: 'str | Path', *, grade_errors: 'bool' = False) -> 'Try'
+  attempt: def kilearn_run.rl.groups.attempt(env: 'Environment', task: 'Any', slot: 'int', seed: 'int', policy: 'Policy', work_dir: 'str | Path', *, grade_errors: 'bool' = False, failing_reward: 'float | None' = None) -> 'Try'
   described: def kilearn_run.rl.groups.described(fn: 'Any') -> 'Any'
   drgrpo: def kilearn_run.rl.groups.drgrpo(task: 'Any', grades: 'Sequence[Grade]', *, floor: 'float | None' = None) -> 'Signal'
+  failing_reward: def kilearn_run.rl.groups.failing_reward(signal: 'Callable[..., Signal]') -> 'float'
   failure_sample: def kilearn_run.rl.groups.failure_sample(grades: 'Sequence[Grade]', *, limit: 'int' = 3, width: 'int' = 160) -> 'list[str]'
   task_seed: def kilearn_run.rl.groups.task_seed(seed: 'int', step: 'int', task_id: 'str') -> 'int'
 
