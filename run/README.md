@@ -238,7 +238,9 @@ registered for its own loop is refused with what the project said it trains on. 
 teacher), which the runner does not train: a compiled set has no candidates, so a project's loop builds its batches. A recipe whose signals the set
 cannot train is refused before the model loads, and a run's `name` is one folder under `out_root` (nonempty, no
 `/`, not `.` or `..`). Admission and the environment record come from the site. `Runner.conclude` finishes a run
-whose training completed and whose conclusion did not, and `rejudge` records a verdict again.
+whose training completed and whose conclusion did not; `judged` computes a run's verdict again as the run judges it
+(its recorded control, its recipe's schedule for C3), and `rejudge` records it. `kilearn-run verdict` prints it (and
+records it with `--record`), with exit status 2 unless it is CONVERGING, as `train` exits.
 
 The global random generators (Python's `random`, NumPy's, torch's on every device) belong to the process's owner.
 Every draw a run makes is from a generator of its own, seeded from the recipe, so its losses and weights do not depend

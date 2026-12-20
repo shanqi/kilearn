@@ -584,25 +584,23 @@ def cmd_profile(args, settings: Settings) -> int:
 def cmd_verdict(args, settings: Settings) -> int:
     from kilearn_run.run import convergence
     from kilearn_run.run.folder import MANIFEST, RunFolder
+    from kilearn_run.run.runner import judged, rejudge
 
     for run in (args.run, args.control):  # a verdict of a folder with no run in it would read as one of no steps
         if run is not None and not (Path(run) / MANIFEST).is_file():
             raise SystemExit(f"{run} is not a run folder: it has no {MANIFEST}")
     if args.record:
-        from kilearn_run.run.runner import rejudge
-
-        summary = rejudge(args.run, reason=args.record).summary
+        summary = rejudge(args.run, reason=args.record, control=args.control).summary
         replaced = summary["supersedes"][0]
         print(summary["text"])
         print(f"recorded; it follows: {replaced['verdict']['verdict']} ({replaced['written']})")
-        return 0
-    folder = RunFolder(args.run)
-    control = RunFolder(args.control) if args.control else None
-    result = convergence.verdict(folder, control=control)
-    print(convergence.summarize(result))
-    if args.json:
-        print(json.dumps(result, indent=1))
-    return 0
+        result = summary["verdict"]
+    else:  # as the run judged it: its recorded control (or --control) and its recipe's schedule
+        result = judged(RunFolder(args.run), control=RunFolder(args.control) if args.control else None)
+        print(convergence.summarize(result))
+        if args.json:
+            print(json.dumps(result, indent=1))
+    return 0 if result["verdict"] in ("CONVERGING",) else 2  # as `train` exits
 
 
 def cmd_sweep(args, settings: Settings) -> int:
@@ -798,9 +796,10 @@ def add_commands(sub, settings: Settings = DEFAULT) -> None:
     p.add_argument("--out")
     _runs(p, cmd_profile, settings)
 
-    p = sub.add_parser("verdict", help="compute a finished run's verdict again")
+    p = sub.add_parser("verdict", help="compute a finished run's verdict again, as the run judges it (exit status 2 "
+                                       "unless CONVERGING, as train)")
     p.add_argument("run")
-    p.add_argument("--control", default=None)
+    p.add_argument("--control", default=None, help="judge against this control run, not the one the run records")
     p.add_argument("--json", action="store_true")
     p.add_argument("--record", metavar="REASON", default=None,
                    help="write the verdict into the run: a verdict event and a summary that keeps the one it replaces")

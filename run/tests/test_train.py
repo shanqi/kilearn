@@ -17,7 +17,7 @@ from kilearn_run.data import chat
 from kilearn_run.device import backend_for
 from kilearn_run.run import convergence
 from kilearn_run.run.folder import RunFolder
-from kilearn_run.run.runner import Runner, rejudge
+from kilearn_run.run.runner import Runner, judged, rejudge
 from kilearn_run.run.schedule import lr_at
 from kilearn_run.testing import VALID, adapter_recipe, copy_task, variant
 
@@ -298,6 +298,86 @@ def test_a_verdict_recorded_again_keeps_the_one_it_replaces(tmp_path, word_token
     assert (folder.path / "summary.json").read_bytes() == summary
     with pytest.raises(ValueError, match="control run"):
         rejudge(first["control_run"], reason="x")
+
+
+def synthetic_run(path, *, control=False, learned=1.0, lr_off=None) -> RunFolder:
+    """A finished run's folder written by hand from VALID: a falling train loss at the schedule's rate at every step
+    (`lr_off`: that step's rate is off it), and two held-out evaluations of 16 items whose losses fall by `learned`.
+    `control`: a shuffled-labels control's folder."""
+    import random
+
+    from kilearn_run.run.runner import expected_lrs
+
+    recipe = rc.from_dict(variant())
+    folder = RunFolder.create(path, {"recipe": recipe.to_dict(), "recipe_digest": recipe.digest,
+                                     "control": "shuffled_labels" if control else None})
+    lrs, rng = expected_lrs(recipe), random.Random(0)
+    for s in range(recipe.steps):
+        folder.metric(step=s, loss={"ce": 3.0 - 2.0 * s / recipe.steps + rng.random() * 0.01}, grad_norm=1.0,
+                      lr=lrs[s] * (2.0 if s == lr_off else 1.0), quarantined=[])
+    first = [2.0 + rng.random() * 0.01 for _ in range(16)]
+    folder.event("eval", step=0, split="test", mean=sum(first) / 16, losses=first, items=16)
+    last = [x - learned for x in first]
+    folder.event("eval", step=recipe.steps, split="test", mean=sum(last) / 16, losses=last, items=16)
+    return folder
+
+
+def concluded(folder: RunFolder, control: RunFolder) -> dict:
+    """`folder`'s summary as the runner writes it, judged against `control`."""
+    result = judged(folder, control=control)
+    folder.write_summary({"verdict": result, "text": convergence.summarize(result), "final_step": 60,
+                          "final_checkpoint": str(folder.path / "checkpoints" / "final"),
+                          "control_run": str(control.path), "last_metrics": folder.metrics()[-1]})
+    return result
+
+
+def test_a_control_that_learned_as_much_as_its_run_makes_the_verdict_inconclusive(tmp_path):
+    """The shuffled-labels control's rule: a run that learns what label-shuffled training learns has shown nothing,
+    however well it trained; a control that learned nothing leaves it CONVERGING."""
+    main = synthetic_run(tmp_path / "main")
+    alone = convergence.verdict(main)
+    assert alone["verdict"] == "CONVERGING" and alone["control"] is None
+    same = convergence.verdict(main, control=synthetic_run(tmp_path / "same", control=True))
+    assert same["verdict"] == "INCONCLUSIVE" and same["control"]["main_exceeds_control"] is False
+    assert any("shuffled-labels control" in r for r in same["reasons"])
+    still = convergence.verdict(main, control=synthetic_run(tmp_path / "still", control=True, learned=0.0))
+    assert still["verdict"] == "CONVERGING" and still["control"]["main_exceeds_control"] is True
+
+
+def test_a_learning_rate_off_the_schedule_fails_health(tmp_path):
+    """C3: a step whose logged rate is not the recipe's schedule's makes the run DIVERGING, and only when the
+    schedule is given (`judged` gives the run's own)."""
+    folder = synthetic_run(tmp_path / "off", lr_off=7)
+    result = judged(folder)
+    assert result["verdict"] == "DIVERGING" and result["C3_health"]["lr_mismatch_steps"] == [7]
+    assert not result["C3_health"]["passed"]
+    assert convergence.verdict(folder)["C3_health"]["lr_mismatch_steps"] == []
+    assert judged(synthetic_run(tmp_path / "on"))["C3_health"]["lr_mismatch_steps"] == []
+
+
+def test_the_verdict_command_judges_a_run_as_the_run_did_and_exits_as_train(tmp_path, capsys):
+    """`kilearn-run verdict RUN` judges against the control the run records and with its schedule's LR check, so it
+    prints the verdict the run recorded, with train's exit status (2 unless CONVERGING); `--control` replaces the
+    recorded control, with `--record` too, and the recorded summary then names it."""
+    from kilearn_run import cli
+
+    main = synthetic_run(tmp_path / "main")
+    learned = synthetic_run(tmp_path / "main-control", control=True)
+    assert concluded(main, learned)["verdict"] == "INCONCLUSIVE"
+    capsys.readouterr()
+    assert cli.main(["verdict", str(main.path), "--json"]) == 2
+    out = capsys.readouterr().out
+    assert out.startswith("INCONCLUSIVE") and json.loads(out[out.index("{"):]) == main.summary["verdict"]
+    still = synthetic_run(tmp_path / "still", control=True, learned=0.0)
+    assert cli.main(["verdict", str(main.path), "--control", str(still.path)]) == 0
+    assert capsys.readouterr().out.startswith("CONVERGING")
+    assert cli.main(["verdict", str(main.path), "--record", "judged against a quiet control",
+                     "--control", str(still.path)]) == 0
+    assert main.summary["verdict"]["verdict"] == "CONVERGING" and main.summary["control_run"] == str(still.path)
+    assert cli.main(["verdict", str(main.path)]) == 0  # the recorded control is now the one it was judged against
+    off = synthetic_run(tmp_path / "off", lr_off=3)
+    concluded(off, still)
+    assert cli.main(["verdict", str(off.path)]) == 2 and capsys.readouterr().out.count("DIVERGING") >= 1
 
 
 def test_a_positions_budget_changes_the_forward_passes_of_a_step_and_not_its_loss(tmp_path, word_tokenizer, tiny_base,

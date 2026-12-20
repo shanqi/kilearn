@@ -1138,7 +1138,8 @@ module kilearn_run.run.runner
     .run(self) -> 'RunFolder'
   build_signal: def kilearn_run.run.runner.build_signal(spec) -> 'object'
   build_signals: def kilearn_run.run.runner.build_signals(recipe: 'Recipe') -> 'list'
-  rejudge: def kilearn_run.run.runner.rejudge(run_dir: 'str | Path', *, reason: 'str') -> 'RunFolder'
+  judged: def kilearn_run.run.runner.judged(folder: 'RunFolder', *, control: 'RunFolder | None' = None) -> 'dict'
+  rejudge: def kilearn_run.run.runner.rejudge(run_dir: 'str | Path', *, reason: 'str', control: 'str | Path | None' = None) -> 'RunFolder'
   save_train_state: def kilearn_run.run.runner.save_train_state(state: 'Mapping', path: 'str | Path') -> 'dict'
   stream_class: def kilearn_run.run.runner.stream_class(recipe: 'Recipe', dataset: 'Mapping')
   train_state: def kilearn_run.run.runner.train_state(session: 'Session', *, step: 'int', run: 'str | Path', data_position: 'Any' = None) -> 'dict'
