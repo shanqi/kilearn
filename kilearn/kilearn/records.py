@@ -34,6 +34,8 @@ from typing import Iterable
 from jsonschema import Draft202012Validator, ValidationError
 from jsonschema import validators as _jsonschema_validators
 
+from kilearn import manifest as mf  # torch-free at import, as the records are
+
 __all__ = ["DEFAULT_POLICY", "InvalidRecords", "PARENTS", "Policy", "Purpose", "as_policy", "consent_ends", "main",
            "purge", "read_jsonl", "selection_digest", "split_key", "split_of", "text_of", "usable_for", "validate"]
 
@@ -198,8 +200,7 @@ class Policy:
 
     @property
     def sha256(self) -> str:
-        canonical = json.dumps(self.data(), sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        return mf.sha256_bytes(mf.canonical_json(self.data()))
 
     @property
     def identity(self) -> dict:
@@ -768,8 +769,7 @@ def selection_digest(usable: list[dict], records: list[dict], purpose: str, now:
             "authorization_and_provenance": [by_id[rid] for rid in sorted(relevant) if rid in by_id]}
     if as_policy(policy) != DEFAULT_POLICY:
         body["policy"] = policy.identity
-    canonical = json.dumps(body, sort_keys=True, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return mf.sha256_bytes(mf.canonical_json(body))
 
 
 def read_jsonl(path: str | Path) -> tuple[list[dict], list[Problem]]:
