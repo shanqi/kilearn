@@ -201,8 +201,8 @@ def test_load_refuses_a_folder_whose_tensors_are_narrower_than_its_config_says(a
     before = {n: t.clone() for n, t in ka.adapter_state(model).items()}
     whole = load_file(str(tmp_path / "served" / peft.WEIGHTS_FILE))
     (tmp_path / "rank1").mkdir()
-    (tmp_path / "rank1" / peft.CONFIG_FILE).write_text(
-        (tmp_path / "served" / peft.CONFIG_FILE).read_text(encoding="utf-8"), encoding="utf-8")
+    config_text = (tmp_path / "served" / peft.CONFIG_FILE).read_text(encoding="utf-8")
+    (tmp_path / "rank1" / peft.CONFIG_FILE).write_text(config_text, encoding="utf-8")
     save_file({n: (t[:1] if ".lora_A." in n else t[:, :1]).contiguous() for n, t in whole.items()},
               str(tmp_path / "rank1" / peft.WEIGHTS_FILE))
     with pytest.raises(ValueError, match="shape"):
