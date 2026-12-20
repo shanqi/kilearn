@@ -7,6 +7,7 @@ choice. Nothing in this file knows which workload is running.
 from __future__ import annotations
 
 import math
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Iterator, Sequence
 
@@ -142,6 +143,30 @@ def _logits(model: nn.Module, batch: Batch) -> torch.Tensor:
     return logits
 
 
+def _selected(logprobs: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+    """log p(label) [...] from a log-softmax [..., V]: the same selection as gather, without its nondeterministic MPS
+    scatter backward. Negative IDs cannot be ignored."""
+    return -F.nll_loss(logprobs.reshape(-1, logprobs.shape[-1]), labels.reshape(-1),
+                       reduction="none").reshape(labels.shape)
+
+
+@contextmanager
+def _scoring(model: nn.Module, batch: Batch, params: kp.Whole, precision: str):
+    """What every forward of a batch runs under: `params` routed by the batch, and the contract's compute with the
+    architecture's fp32 islands and lowered modules."""
+    with params.bind(model, batch), kp.compute(precision, model, onboard.fp32_modules(model, precision),
+                                                onboard.lowered(model, precision)):
+        yield
+
+
+def _check_packed(model: nn.Module, batch: Batch, precision: str) -> None:
+    """A public scorer, called outside a run: a packed batch needs the architecture's own support record to certify
+    segment isolation (G7). A step inside a run takes its run's admission instead (step_loss's `packing`), which may
+    come from another records directory (start's `admit`)."""
+    if "segment_ids" in batch.fields and not onboard.certifies_packing(onboard.require(model, precision)):
+        raise ValueError("this architecture's support record does not certify segment isolation (G7)")
+
+
 def _token_logprobs(model: nn.Module, batch: Batch, *, temperature: float = 1.0, teacher_at: Sequence[float] = ()):
     """Shared scoring, including the uncertified probe used to establish G7 support. With `teacher_at`, also the
     student's log-probabilities of the batch's teacher IDs at each of those temperatures, from the same logits."""
@@ -152,9 +177,7 @@ def _token_logprobs(model: nn.Module, batch: Batch, *, temperature: float = 1.0,
     # Scored at `temperature`: 1 is the policy itself, which is all the loop ever trains; a sampler passes its own, so
     # its record is the distribution it drew from. Dividing by 1.0 is exact, bit for bit.
     logprobs = torch.log_softmax(logits.float() / temperature, dim=-1)
-    # Same selection as gather, without its nondeterministic MPS scatter backward. Negative IDs cannot be ignored.
-    selected = -F.nll_loss(logprobs.reshape(-1, logits.shape[-1]), batch.labels.reshape(-1),
-                           reduction="none").reshape(batch.labels.shape)
+    selected = _selected(logprobs, batch.labels)
     if not teacher_at:
         return selected
     return selected, {t: ks.student_at(logits, batch.teacher, t, logprobs if t == temperature else None)
@@ -168,10 +191,8 @@ def scores(model: nn.Module, batch: Batch, *, teacher_at: Sequence[float], param
     held-out KL is computed from. Same routing, precision and packing checks as token_logprobs."""
     for t in teacher_at:
         ks.check_teacher(batch, t)
-    if "segment_ids" in batch.fields and not onboard.certifies_packing(onboard.require(model, precision)):
-        raise ValueError("this architecture's support record does not certify segment isolation (G7)")
-    with params.bind(model, batch), kp.compute(precision, model, onboard.fp32_modules(model, precision),
-                        onboard.lowered(model, precision)):
+    _check_packed(model, batch, precision)
+    with _scoring(model, batch, params, precision):
         return _token_logprobs(model, batch, teacher_at=tuple(teacher_at))
 
 
@@ -184,10 +205,8 @@ def token_logprobs(model: nn.Module, batch: Batch, *, params: kp.Whole = kp.Full
     the reference and lowers nothing, while a contract that lowers matmuls needs the architecture's fp32 islands,
     and an undeclared architecture is refused rather than run with none (onboard.fp32_modules).
     """
-    if "segment_ids" in batch.fields and not onboard.certifies_packing(onboard.require(model, precision)):
-        raise ValueError("this architecture's support record does not certify segment isolation (G7)")
-    with params.bind(model, batch), kp.compute(precision, model, onboard.fp32_modules(model, precision),
-                        onboard.lowered(model, precision)):
+    _check_packed(model, batch, precision)
+    with _scoring(model, batch, params, precision):
         return _token_logprobs(model, batch, temperature=temperature)
 
 
@@ -200,12 +219,9 @@ def _reference_scores(model: nn.Module, batch: Batch, *, params: kp.Whole, preci
     from kilearn import adapters  # adapters imports params and model, never the loop; kept local all the same
 
     reference = adapters.disabled(model) if start is None else adapters.at(model, start)
-    with torch.no_grad(), reference, params.bind(model, batch), kp.compute(
-            precision, model, onboard.fp32_modules(model, precision), onboard.lowered(model, precision)):
+    with torch.no_grad(), reference, _scoring(model, batch, params, precision):
         logprobs = torch.log_softmax(_logits(model, batch).float(), dim=-1)
-        selected = -F.nll_loss(logprobs.reshape(-1, logprobs.shape[-1]), batch.labels.reshape(-1),
-                               reduction="none").reshape(batch.labels.shape)
-        return selected, (logprobs[batch.loss_mask] if full else None)
+        return _selected(logprobs, batch.labels), (logprobs[batch.loss_mask] if full else None)
 
 
 def _scores_with_reference(model: nn.Module, batch: Batch, *, teacher_at: Sequence[float], params: kp.Whole,
@@ -215,14 +231,10 @@ def _scores_with_reference(model: nn.Module, batch: Batch, *, teacher_at: Sequen
     loss positions only, where its weight is; every other position is zero."""
     for t in teacher_at:
         ks.check_teacher(batch, t)
-    if "segment_ids" in batch.fields and not onboard.certifies_packing(onboard.require(model, precision)):
-        raise ValueError("this architecture's support record does not certify segment isolation (G7)")
-    with params.bind(model, batch), kp.compute(precision, model, onboard.fp32_modules(model, precision),
-                                                onboard.lowered(model, precision)):
+    with _scoring(model, batch, params, precision):
         logits = _logits(model, batch)
         logprobs = torch.log_softmax(logits.float(), dim=-1)
-        selected = -F.nll_loss(logprobs.reshape(-1, logits.shape[-1]), batch.labels.reshape(-1),
-                               reduction="none").reshape(batch.labels.shape)
+        selected = _selected(logprobs, batch.labels)
         sparse = {t: ks.student_at(logits, batch.teacher, t, logprobs if t == 1.0 else None) for t in teacher_at}
         exact = None
         if reference_full is not None:
@@ -309,7 +321,7 @@ def _head_scores(head: nn.Module, softcap: float | None, rows: torch.Tensor, lab
     of `teacher_at`. The same operations, in the same order, as the scorers above."""
     logits = _capped(head(rows), softcap)
     logprobs = torch.log_softmax(logits.float(), dim=-1)
-    selected = -F.nll_loss(logprobs, labels, reduction="none")
+    selected = _selected(logprobs, labels)
     exact = None
     if reference_rows is not None:
         with torch.no_grad():
@@ -348,8 +360,7 @@ def _reference_chunked(model: nn.Module, batch: Batch, scored: torch.Tensor, *, 
     from kilearn import adapters
 
     reference = adapters.disabled(model) if start is None else adapters.at(model, start)
-    with torch.no_grad(), reference, params.bind(model, batch), kp.compute(
-            precision, model, onboard.fp32_modules(model, precision), onboard.lowered(model, precision)):
+    with torch.no_grad(), reference, _scoring(model, batch, params, precision):
         backbone, head, softcap = _split(model, exact_reference=full)
         hidden = _hidden(model, backbone, batch)
         device = _head_device(head, hidden.device)
@@ -369,10 +380,7 @@ def _chunked_scores(model: nn.Module, batch: Batch, scored: torch.Tensor, *, tea
     teacher's IDs and every label are in the vocabulary at every position, masked ones included."""
     for t in teacher_at:
         ks.check_teacher(batch, t)
-    if "segment_ids" in batch.fields and not onboard.certifies_packing(onboard.require(model, precision)):
-        raise ValueError("this architecture's support record does not certify segment isolation (G7)")
-    with params.bind(model, batch), kp.compute(precision, model, onboard.fp32_modules(model, precision),
-                                                onboard.lowered(model, precision)):
+    with _scoring(model, batch, params, precision):
         backbone, head, softcap = _split(model, exact_reference=reference_rows is not None)
         hidden = _hidden(model, backbone, batch)
         device = _head_device(head, hidden.device)
@@ -436,6 +444,9 @@ def step_loss(model: nn.Module, micro_batches: Sequence[Batch], signals: Sequenc
     micro-batches of B/K give the same gradient as one batch of B, and one adapter's gradient does not depend on how
     much of the batch the others had. (Across ranks this is where the totals would be all-reduced — the only
     communication the loss needs; the reference loop is one process.)
+
+    `packing` is what admitted the run (`Run.packing`, see start()): without it a packed row is refused; with it the
+    step's scorers take it at its word and do not ask kilearn's own records again, as the public scorers do.
 
     `totals` is that case: the caller's step is larger than these micro-batches (they are one rank's of a mesh), and
     it gives each signal's denominator in each group for this call — the whole step's total divided by the number of
@@ -571,10 +582,10 @@ def step_loss(model: nn.Module, micro_batches: Sequence[Batch], signals: Sequenc
                                                           precision=precision, reference=reference,
                                                           reference_full=reference_full)
                 del reference_full
-            else:
-                tlp, sparse = (scores(model, batch, teacher_at=teacher_at, params=params, precision=precision)
-                               if teacher_at
-                               else (token_logprobs(model, batch, params=params, precision=precision), {}))
+            else:  # the run's packing was checked above, as `packing`: what admitted it, not kilearn's own records
+                with _scoring(model, batch, params, precision):
+                    tlp, sparse = (_token_logprobs(model, batch, teacher_at=tuple(teacher_at)) if teacher_at
+                                   else (_token_logprobs(model, batch), {}))
             # The precision context owns the forward; loss reduction and backward must not inherit caller autocast.
             with torch.autocast(tlp.device.type, enabled=False):
                 loss = tlp.new_zeros(())
