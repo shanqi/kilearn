@@ -73,6 +73,23 @@ def test_status_takes_only_the_known_states(tmp_path):
     assert not list((tmp_path / "r").glob("*.tmp"))  # written through a temporary name, which is gone
 
 
+def test_a_whole_file_write_keeps_the_callers_format_and_never_leaves_part_of_a_file(tmp_path):
+    """kilearn_run.files: each caller's json.dumps arguments and closing newline, through `<name>.tmp`; a value that
+    cannot be written leaves the file as it was and no temporary file."""
+    from kilearn_run.files import write_json, write_text
+
+    data = {"b": 1.5, "a": [None, "é"]}
+    target = tmp_path / "x.json"
+    write_json(target, data, indent=1, sort_keys=True, newline=False)
+    assert target.read_text(encoding="utf-8") == json.dumps(data, indent=1, sort_keys=True)
+    write_json(target, data, default=float)
+    assert target.read_text(encoding="utf-8") == json.dumps(data) + "\n"
+    with pytest.raises(TypeError):
+        write_json(target, {"x": object()})
+    assert target.read_text(encoding="utf-8") == json.dumps(data) + "\n" and not list(tmp_path.glob("*.tmp"))
+    assert write_text(tmp_path / "t.txt", "line\n").read_text(encoding="utf-8") == "line\n"
+
+
 def test_a_summary_is_written_once_and_an_amendment_keeps_what_it_replaces(tmp_path):
     folder = RunFolder.create(tmp_path / "r", {})
     assert folder.summary is None

@@ -67,6 +67,7 @@ import traceback
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+from kilearn_run.files import write_json
 from kilearn_run.rl.groups import GroupSampler, StepTries, described
 from kilearn_run.serve import Policy
 from kilearn_run.serve.vllm import Server, step_name
@@ -145,9 +146,7 @@ class Folder:
 
 def _write_json(path: Path, payload: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, sort_keys=True, default=float) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    write_json(path, payload, sort_keys=True, default=float)
 
 
 RUN_SCHEMA = "kilearn.rl.run/1"

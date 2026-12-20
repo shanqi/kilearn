@@ -25,6 +25,7 @@ from typing import Any, Mapping
 import yaml
 
 from kilearn_run import recipe as rc
+from kilearn_run.files import write_json, write_text
 
 __all__ = ["from_dict", "load", "write"]
 
@@ -133,9 +134,9 @@ def write(sweep: Sweep, out_dir: str | Path) -> list[Path]:
     written = []
     for p in sweep.points:
         target = out_dir / f"{p.recipe.name}.yaml"
-        target.write_text(f"# point {p.label!r} of sweep {sweep.name}: {json.dumps(dict(p.overrides))}\n"
-                          + yaml.safe_dump(p.recipe.to_dict(), sort_keys=False), encoding="utf-8")
+        write_text(target, f"# point {p.label!r} of sweep {sweep.name}: {json.dumps(dict(p.overrides))}\n"
+                   + yaml.safe_dump(p.recipe.to_dict(), sort_keys=False))
         written.append(target)
     index = out_dir / f"{sweep.name}.sweep.json"
-    index.write_text(json.dumps(sweep.to_dict(), indent=1), encoding="utf-8")
+    write_json(index, sweep.to_dict(), indent=1, newline=False)
     return [*written, index]

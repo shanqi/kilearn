@@ -150,8 +150,9 @@ and marked `export-subst` in .gitattributes, so `git archive <commit>` writes th
 own wheels named does the same in its package. Nothing is a silent None: `unknown` names every commit or digest that
 is None, with why.
 
-`kilearn_run.hashing` has the digests the rest uses: `sha256_json` (kilearn's canonical JSON), `sha256_text`, and
-`sha256_file`, which streams a file and gives its size too.
+`kilearn_run.files` writes a file whole (`write_json`, `write_text`: through `<name>.tmp`, then renamed), each caller
+keeping its own JSON format. `kilearn_run.hashing` has the digests the rest uses: `sha256_json` (kilearn's canonical
+JSON), `sha256_text`, and `sha256_file`, which streams a file and gives its size too.
 
 ## The schedule and the verdict (`kilearn_run.run.schedule`, `kilearn_run.run.convergence`)
 

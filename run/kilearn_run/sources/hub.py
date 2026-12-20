@@ -14,6 +14,7 @@ import json
 from pathlib import Path
 from typing import Mapping
 
+from kilearn_run.files import write_json
 from kilearn_run.hashing import sha256_file
 
 from kilearn_run.data.compiled import DatasetError
@@ -47,7 +48,7 @@ def fetch(out: str | Path, *, repo: str, revision: str, files: Mapping[str, dict
         if pinned is not None and got != pinned:
             raise DatasetError("source.hash", f"{remote} at {repo}@{revision[:12]} is not the file this source pins")
         pins["files"][remote] = got
-    (out / "pins.json").write_text(json.dumps(pins, indent=1), encoding="utf-8")
+    write_json(out / "pins.json", pins, indent=1, newline=False)
     return pins
 
 

@@ -39,6 +39,8 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from kilearn_run.files import write_json
+
 __all__ = ["DEFAULT", "Settings", "add_commands", "entry", "key_values", "load_teacher", "main", "program"]
 
 
@@ -288,7 +290,7 @@ def cmd_answers(args, settings: Settings) -> int:
     record = {"teacher": teacher, "setting": setting, "shard": [k, n], "answered": len(rows),
               "correct": sum(r["correct"] for r in rows), "kept": sum(teacher_answers.kept(r, task) for r in rows),
               "answer_lines": sum("####" in r["reply"] for r in rows), "rows_sha256": sha256_file(rows_path)}
-    (out / f"{name}.json").write_text(json.dumps(record, indent=1), encoding="utf-8")
+    write_json(out / f"{name}.json", record, indent=1, newline=False)
     print(json.dumps(record, indent=1))
     return 0
 
@@ -464,7 +466,7 @@ def cmd_probe(args, settings: Settings) -> int:
     out = folder.path / "probes"
     out.mkdir(exist_ok=True)
     report = {"items": ids, "setting": setting, "before": results["before"], "after": results["after"], "C4": c4}
-    (out / f"{results['after']['name']}.json").write_text(json.dumps(report, indent=1), encoding="utf-8")
+    write_json(out / f"{results['after']['name']}.json", report, indent=1, newline=False)
     print(json.dumps(c4, indent=1))
     return 0
 

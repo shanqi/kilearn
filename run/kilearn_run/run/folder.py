@@ -18,9 +18,10 @@ from __future__ import annotations
 import datetime as dt
 import json
 import math
-import os
 from pathlib import Path
 from typing import Any, Iterator
+
+from kilearn_run.files import write_json
 
 __all__ = ["RunFolder", "find_runs", "now_iso", "run_id"]
 
@@ -41,9 +42,7 @@ def run_id(name: str, when: dt.datetime | None = None) -> str:
 
 def _write_json(path: Path, data: Any) -> None:
     """Whole-file write through a temporary name, so a reader never sees a partial status."""
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(data, indent=1, sort_keys=True), encoding="utf-8")
-    os.replace(tmp, path)
+    write_json(path, data, indent=1, sort_keys=True, newline=False)
 
 
 class RunFolder:

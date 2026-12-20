@@ -36,7 +36,6 @@ The environment adds, as optional hooks by these names:
 from __future__ import annotations
 
 import json
-import os
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -45,6 +44,7 @@ from pathlib import Path
 from typing import Any
 
 from kilearn_run.envs import Environment, Episode, Grade, play
+from kilearn_run.files import write_json, write_text
 from kilearn_run.serve.scripted import Script
 
 __all__ = ["CHECKS", "FLOOR", "Verdict", "misses", "verify", "verify_suite"]
@@ -161,12 +161,6 @@ def verify(env: Environment, task: Any, *, work_dir: str | Path, screen: Callabl
     return v
 
 
-def _write(path: Path, text: str) -> None:
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
-
-
 def verify_suite(env: Environment, tasks: Iterable[Any], *, out_dir: str | Path, work_dir: str | Path,
                  workers: int = 1, stamp: Mapping[str, Any] | None = None, **kw: Any) -> dict[str, Any]:
     """`verify` every task (`workers` at once), then write verdicts.jsonl, one line a task in task order, and
@@ -180,7 +174,7 @@ def verify_suite(env: Environment, tasks: Iterable[Any], *, out_dir: str | Path,
     else:
         with ThreadPoolExecutor(max_workers=workers) as pool:
             verdicts = list(pool.map(run, tasks))
-    _write(out / "verdicts.jsonl", "".join(json.dumps(v.to_json(), sort_keys=True) + "\n" for v in verdicts))
+    write_text(out / "verdicts.jsonl", "".join(json.dumps(v.to_json(), sort_keys=True) + "\n" for v in verdicts))
     failed = Counter(c for v in verdicts for c in v.failed_checks)
     families: dict[str, list[int]] = {}
     for v in verdicts:
@@ -194,5 +188,5 @@ def verify_suite(env: Environment, tasks: Iterable[Any], *, out_dir: str | Path,
               "failed_checks": {c: failed[c] for c in CHECKS if failed[c]},
               "by_family": {f: {"passed": p, "total": n, "pass_rate": p / n} for f, (p, n) in sorted(families.items())}}
     report["pass_rate"] = len(report["accepted"]) / len(verdicts) if verdicts else 0.0
-    _write(out / "report.json", json.dumps(report, indent=2, sort_keys=True) + "\n")
+    write_json(out / "report.json", report, indent=2, sort_keys=True)
     return report

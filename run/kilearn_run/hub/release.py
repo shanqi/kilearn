@@ -46,6 +46,7 @@ from kilearn import onboard
 from kilearn import params as kp
 
 from kilearn_run.device.precision import realize_islands
+from kilearn_run.files import write_json
 from kilearn_run.hashing import sha256_file
 from kilearn_run.hub import fetch, templates
 from kilearn_run.run.folder import now_iso
@@ -190,7 +191,7 @@ def _import(release_dir: Path, out_dir: Path, *, dtype: str, source: Mapping, ar
             "chat_template": chat_template,  # None: the release's own template; else the variant and both hashes
             "artifact_digest": manifest["digest"], "declaration_extensions": extensions, "created": now_iso(),
         }
-        (out_dir / RECORD).write_text(json.dumps(record, indent=1, sort_keys=True), encoding="utf-8")
+        write_json(out_dir / RECORD, record, indent=1, sort_keys=True, newline=False)
     except BaseException:
         shutil.rmtree(out_dir, ignore_errors=True)
         raise

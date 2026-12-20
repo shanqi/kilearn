@@ -32,6 +32,7 @@ from typing import Any
 
 from kilearn_run.envs import Environment
 from kilearn_run.evals import stats
+from kilearn_run.files import write_json
 from kilearn_run.rl.groups import Try, attempt
 from kilearn_run.serve import Policy
 
@@ -191,9 +192,7 @@ def score(env: Environment, tasks: Sequence[Any], server, adapter_dir: str | Pat
             if keep_episodes:
                 row["episode"] = t.episode.to_json()
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
-    tmp = out / "summary.json.tmp"
-    tmp.write_text(json.dumps(summary, indent=1) + "\n", encoding="utf-8")
-    tmp.replace(out / "summary.json")
+    write_json(out / "summary.json", summary, indent=1)
     lo, hi = summary["interval_95"]
     log(f"[{label}] {summary['passed']}/{summary['total']} ({summary['pass_rate']:.2%}, interval {lo:.1%}-{hi:.1%}), "
         f"infra {summary['infra_errors']}, retries {summary['retries']}, {summary['wall_s']} s")
