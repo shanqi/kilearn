@@ -159,6 +159,31 @@ def rewrite_manifest(path, edit):
     file.write_text(json.dumps(data), encoding="utf-8")
 
 
+@pytest.mark.parametrize("field,value", [("use_rslora", True), ("target_modules", ["q_proj"]), ("bias", "all")])
+def test_a_config_signed_into_its_manifest_again_must_still_be_the_adapters_specification(config, artifact, field,
+                                                                                        value):
+    """The config's hash in the manifest proves the file is the one saved, not that the saved config is the adapter
+    the manifest specifies. A config edited and signed into its manifest again verifies, and attach's own comparison
+    with the specification refuses it."""
+    manifest, path = artifact
+    config_path = path / ka.CONFIG_FILE
+    data = json.loads(config_path.read_text(encoding="utf-8"))
+    data[field] = value
+    config_path.write_text(json.dumps(data), encoding="utf-8")
+
+    def sign(m):
+        m["model"]["config_sha256"] = mf.sha256_bytes(mf.canonical_json(data))
+        m["files"][ka.CONFIG_FILE] = mf.file_entry(config_path)
+
+    rewrite_manifest(path, sign)
+    ka.verify(path)  # negative control: every hash agrees, so only the comparison can refuse it
+    model = km.build(config, seed=0)
+    before = snapshot(model)
+    with pytest.raises(ValueError, match="disagrees with the adapter specification"):
+        ka.attach(model, path, base_manifest=manifest)
+    assert_unchanged(model, before)
+
+
 @pytest.mark.parametrize("defect", ("missing_file", "changed_values", "missing_descriptor"))
 def test_declared_fingerprint_is_required_and_verified_before_attachment(config, artifact, defect):
     manifest, path = artifact
