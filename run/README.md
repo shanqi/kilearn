@@ -167,9 +167,9 @@ whether the run learned:
 | C3 health | every gradient norm finite, nothing quarantined, the learning rate followed its schedule, no failure in training |
 | C4 task probe | (when a probe ran) the paired interval of (after − before) excludes zero |
 
-CONVERGING when C1–C3 pass; DIVERGING when the loss rises or C3 fails; FLAT when nothing moved beyond noise;
-INCONCLUSIVE with too little to decide, or when a shuffled-labels control learned too. `convergence.summarize` is the
-paragraph a person reads.
+CONVERGING when C1–C3 pass; DIVERGING when the loss rises, a held-out loss is not finite (recorded as null) or C3
+fails; FLAT when nothing moved beyond noise; INCONCLUSIVE with too little to decide, or when a shuffled-labels control
+learned too. `convergence.summarize` is the paragraph a person reads.
 
 ## The site (`kilearn_run.site`)
 

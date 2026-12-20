@@ -38,6 +38,18 @@ def test_metrics_and_events_are_whole_lines_with_non_finite_numbers_as_null(tmp_
         assert "NaN" not in line and "Infinity" not in line and json.loads(line)
 
 
+def test_a_non_finite_number_inside_a_list_is_recorded_as_null_too(tmp_path):
+    """An evaluation's per-item losses are a list: one that is not finite is null there, not a refused write that
+    would end the run."""
+    folder = RunFolder.create(tmp_path / "r", {})
+    folder.event("eval", step=0, split="test", mean=float("nan"), losses=[1.0, float("nan"), -math.inf],
+                 parts=({"a": [float("inf"), 2]}, 3))
+    folder.metric(step=0, loss={"ce": [0.5, float("nan")]})
+    (event,) = folder.events()
+    assert event["mean"] is None and event["losses"] == [1.0, None, None] and event["parts"] == [{"a": [None, 2]}, 3]
+    assert folder.metrics() == [{"step": 0, "loss": {"ce": [0.5, None]}}]
+
+
 def test_a_reader_skips_a_line_still_being_written(tmp_path):
     folder = RunFolder.create(tmp_path / "r", {})
     folder.metric(step=0, loss=1.0)

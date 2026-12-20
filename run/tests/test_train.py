@@ -300,10 +300,10 @@ def test_a_verdict_recorded_again_keeps_the_one_it_replaces(tmp_path, word_token
         rejudge(first["control_run"], reason="x")
 
 
-def synthetic_run(path, *, control=False, learned=1.0, lr_off=None) -> RunFolder:
+def synthetic_run(path, *, control=False, learned=1.0, lr_off=None, non_finite=False) -> RunFolder:
     """A finished run's folder written by hand from VALID: a falling train loss at the schedule's rate at every step
-    (`lr_off`: that step's rate is off it), and two held-out evaluations of 16 items whose losses fall by `learned`.
-    `control`: a shuffled-labels control's folder."""
+    (`lr_off`: that step's rate is off it), and two held-out evaluations of 16 items whose losses fall by `learned`
+    (`non_finite`: one of the last is NaN). `control`: a shuffled-labels control's folder."""
     import random
 
     from kilearn_run.run.runner import expected_lrs
@@ -318,6 +318,8 @@ def synthetic_run(path, *, control=False, learned=1.0, lr_off=None) -> RunFolder
     first = [2.0 + rng.random() * 0.01 for _ in range(16)]
     folder.event("eval", step=0, split="test", mean=sum(first) / 16, losses=first, items=16)
     last = [x - learned for x in first]
+    if non_finite:
+        last[3] = math.nan
     folder.event("eval", step=recipe.steps, split="test", mean=sum(last) / 16, losses=last, items=16)
     return folder
 
@@ -353,6 +355,18 @@ def test_a_learning_rate_off_the_schedule_fails_health(tmp_path):
     assert not result["C3_health"]["passed"]
     assert convergence.verdict(folder)["C3_health"]["lr_mismatch_steps"] == []
     assert judged(synthetic_run(tmp_path / "on"))["C3_health"]["lr_mismatch_steps"] == []
+
+
+def test_a_held_out_loss_that_is_not_finite_makes_the_run_diverging(tmp_path):
+    """Recorded as null in the evaluation's event (RunFolder), it fails C2 and the verdict is DIVERGING, with a
+    control beside it too; the summary names why."""
+    folder = synthetic_run(tmp_path / "nan", non_finite=True)
+    assert folder.events()[-1]["losses"][3] is None and folder.events()[-1]["mean"] is None
+    for control in (None, synthetic_run(tmp_path / "control", control=True, learned=0.0)):
+        result = convergence.verdict(folder, control=control)
+        assert result["verdict"] == "DIVERGING" and result["C2_heldout"]["test"]["passed"] is False
+        assert "C2 test: a held-out loss is not finite." in convergence.summarize(result)
+    assert result["control"]["excess"]["test"] == {"passed": None, "reason": "a held-out loss is not finite"}
 
 
 def test_the_verdict_command_judges_a_run_as_the_run_did_and_exits_as_train(tmp_path, capsys):

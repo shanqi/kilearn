@@ -140,7 +140,7 @@ MUTATIONS = [
     ("run folder: a folder that exists is written over", FOLDER,
      "        if path.exists():\n            raise FileExistsError", "        if False:\n            raise FileExistsError"),
     ("run folder: a non-finite number is written as it is", FOLDER,
-     "        if isinstance(v, float) and (v != v or v in (float(\"inf\"), float(\"-inf\"))):", "        if False:"),
+     "    if isinstance(value, float) and not math.isfinite(value):", "    if False:"),
     ("run folder: a line still being written fails the reader", FOLDER,
      "            except json.JSONDecodeError:\n                return", "            except KeyError:\n                return"),
     ("run folder: a summary is written twice", FOLDER,

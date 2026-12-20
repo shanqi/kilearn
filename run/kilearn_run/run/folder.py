@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import math
 import os
 from pathlib import Path
 from typing import Any, Iterator
@@ -73,10 +74,12 @@ class RunFolder:
             f.flush()
 
     def metric(self, **record: Any) -> None:
-        """One optimizer step's measurements. Non-finite numbers are recorded as null, never as NaN text."""
+        """One optimizer step's measurements. Non-finite numbers, at any depth, are recorded as null, never as NaN
+        text."""
         self._append(METRICS, _finite(record))
 
     def event(self, kind: str, **data: Any) -> None:
+        """One event. Non-finite numbers, at any depth, are recorded as null."""
         self._append(EVENTS, {"time": now_iso(), "kind": kind, **_finite(data)})
 
     def set_status(self, state: str, *, step: int, detail: str | None = None) -> None:
@@ -138,16 +141,16 @@ def _read_jsonl(path: Path) -> Iterator[dict]:
                 return  # a line still being written by the run; the next read sees it whole
 
 
-def _finite(record: dict) -> dict:
-    out = {}
-    for k, v in record.items():
-        if isinstance(v, float) and (v != v or v in (float("inf"), float("-inf"))):
-            out[k] = None
-        elif isinstance(v, dict):
-            out[k] = _finite(v)
-        else:
-            out[k] = v
-    return out
+def _finite(value: Any) -> Any:
+    """`value` with every non-finite float in it, at any depth of dicts, lists and tuples, as None (JSON's null): an
+    evaluation's per-item losses are a list."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, dict):
+        return {k: _finite(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_finite(v) for v in value]
+    return value
 
 
 def find_runs(roots: list[Path]) -> list[RunFolder]:
