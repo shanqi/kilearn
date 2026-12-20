@@ -76,6 +76,24 @@ def test_an_fp32_import_loads_every_tensor_and_records_what_it_did(tmp_path):
     assert json.loads((out / release.RECORD).read_text(encoding="utf-8")) == record
 
 
+def test_a_fetched_release_is_verified_against_its_fetch_record_before_it_is_imported(tmp_path):
+    """The fetch's record beside a release (release-files.json) proves what arrived: the import re-hashes every file
+    it lists first, refuses one that changed since, and records that it verified; without a record, it says none."""
+    from kilearn_run.hashing import sha256_file
+    from kilearn_run.hub import fetch
+
+    source = tiny_release(tmp_path)
+    assert release.import_release(source, tmp_path / "plain", dtype="fp32", source={})["fetch_record"] is None
+    files = {p.name: sha256_file(p) for p in sorted(source.iterdir())}
+    (source / fetch.RECORD).write_text(json.dumps({"schema": fetch.SCHEMA, "files": files}), encoding="utf-8")
+    record = release.import_release(source, tmp_path / "fetched", dtype="fp32", source={})
+    assert record["fetch_record"] == "verified" and release.read(tmp_path / "fetched") == record
+    (source / "LICENSE").write_text("another revision's licence\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="LICENSE differs from the fetch record"):
+        release.import_release(source, tmp_path / "changed", dtype="fp32", source={})
+    assert not (tmp_path / "changed").exists()
+
+
 def test_a_bf16_import_holds_the_base_in_bf16_and_its_islands_in_fp32(tmp_path):
     out = tmp_path / "imported"
     record = release.import_release(tiny_release(tmp_path), out, dtype="bf16", source={"what": "tiny"})
