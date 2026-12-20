@@ -135,7 +135,7 @@ jobs:
     name: Built wheels · Python 3.12 · neutral directory · part ${{ matrix.half }} of 8
     needs: ships
     # Every part starts, and builds and tests the wheels when `ships` says so: every push and manual run, a pull
-    # request when what ships changes. On any other pull request each part passes at once. The five parts are
+    # request when what ships changes. On any other pull request each part passes at once. The eight parts are
     # required checks, and a matrix job skipped as a whole reports none of them by name (only the unexpanded
     # `part ${{ matrix.half }}`), which leaves such a pull request blocked with every check green. A failed `ships`
     # still skips this job, so its parts stay missing and the pull request stays blocked.

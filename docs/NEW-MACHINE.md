@@ -41,7 +41,7 @@ Then, once:
 
 ```bash
 make test-isolated      # the three suites (kilearn, cloud, run) from a neutral directory against the installed packages
-make records            # the onboarding gate re-run for every committed support record (`make test` re-runs five)
+make records            # the onboarding gate re-run for every committed support record (`make test` re-runs T0's six)
 ```
 
 `make mutation` runs every anchor of kilearn's registry against a fresh copy of the source (kilearn-run's registry is
@@ -90,7 +90,7 @@ numbers in the diff.
 | `kilearn/kilearn/cli/` | the onboarding gate, the accelerator gate, an engine check, the two-bit distillation commands and the stages' command lines (`w2_*`) | no |
 | `kilearn/kilearn/examples/` | runnable mechanisms with measured controls: adapters, banks, warm start, OPD and RL, an eval gate | no |
 | `kilearn/kilearn/support/`, `kilearn/kilearn/schemas/`, `kilearn/kilearn/fixtures/` | support records, the records JSON Schema, the release configs and the MPS profile the gates read — package data, read at runtime | records: by the gate |
-| `kilearn/tests/fixtures/` | test data, not in the wheel: the official Qwen3.8 and Gemma 4 tokenizers with their provenance (`NOTICE.json`), the releases' tensor lists and text config | no |
+| `kilearn/tests/fixtures/` | test data, not in the wheel: the official Qwen3.5, Qwen3.8 and Gemma 4 tokenizers with their provenance (`NOTICE.json`), the releases' tensor lists and text config | no |
 | `kilearn/tests/` | the suite; `t0` is the per-commit tier | no |
 | `run/` | kilearn-run, the framework services on kilearn (recipes, runs, device backends, evals, model releases, the `kilearn-run` command); kilearn never imports it | no |
 | `cloud/` | kilearn-cloud, data-only execution contracts with generic providers (`local`, `s3`, `gs`); kilearn does not import it | no |
@@ -112,8 +112,8 @@ documents the code names are not part of this repository.
 - **Text is UTF-8 everywhere**; `kilearn/tests/test_portability.py` enforces it.
 - **No machine paths, no personal data, no work addresses in tracked files.** Fixtures are synthetic. `artifacts/` stays out of git.
 - **Commit identity is repo-local.** Set `user.name` and `user.email` in this clone's config; the machine's global identity is not assumed to exist.
-- **Budgets:** the loop under about 460 lines, the core under about 10k, the T0 tier under twenty minutes on CPU — the
-  T0 workflow's test steps time out there.
+- **Budgets:** the loop about 1,000 lines, the core about 11k (`kilearn/docs/CONTRIBUTING.md`), the T0 tier under
+  twenty minutes on CPU — the T0 workflow's test steps time out there.
 
 ## 6. Daily workflow
 

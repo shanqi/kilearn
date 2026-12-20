@@ -154,8 +154,8 @@ def test_replicas_report_the_masked_weight_one_process_reports(tmp_path, word_to
 
 
 def test_a_run_can_start_from_a_saved_adapter_exactly(tmp_path, word_tokenizer, tiny_base, tiny_records):
-    """The held-out run starts from v12: round 0 must be that adapter tensor for tensor, and the optimizer must
-    still train it (the copy is in place)."""
+    """A run can start from an adapter saved earlier: round 0 must be that adapter tensor for tensor, and the
+    optimizer must still train it (the copy is in place)."""
     recipe = pg_recipe(tmp_path, word_tokenizer, tiny_base)
     first = rl.RLTrainer(recipe, backend_for("torch:cpu"), records_dir=tiny_records)
     first.step(rl.RoundRows(rows_for(first), {}), lr=5e-3)  # move it away from the fresh start

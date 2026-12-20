@@ -9,7 +9,7 @@ test:
 test-isolated:
 	$(PYTHON) tools/verify_installation.py
 
-# The onboarding gate re-run for every committed support record; `make test` re-runs T0's five (kilearn/tests/test_onboard.py).
+# The onboarding gate re-run for every committed support record; `make test` re-runs T0's six (kilearn/tests/test_onboard.py).
 records:
 	KILEARN_ALL_RECORDS=1 $(PYTHON) -m pytest -q kilearn/tests/test_onboard.py -k test_the_committed_record_is_what_the_gate_produces_now $(PYTEST_ARGS)
 

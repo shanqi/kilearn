@@ -1,10 +1,10 @@
 """T0: run options (`kilearn_run.device.RunOptions`, run/README.md, "Run options").
 
-A downstream project set how its runs used the device through environment variables read deep in its backend and
-through edits to installed wheels, outside the digest that names its experiments. These tests hold the typed
-options to their rules: the defaults change nothing, the record is canonical and round-trips, each option does
-what it says on the process or the model, an option for one kind of device acts only there, and one source decides
-each allocator setting. Each check has a negative control."""
+How a run uses its device can also be set through environment variables read deep in a backend, or through edits to
+installed packages, outside the digest that names an experiment. These tests hold the typed options to their rules:
+the defaults change nothing, the record is canonical and round-trips, each option does what it says on the process or
+the model, an option for one kind of device acts only there, and one source decides each allocator setting. Each check
+has a negative control."""
 
 from __future__ import annotations
 

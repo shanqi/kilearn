@@ -1,6 +1,5 @@
 """T0: text measures of a generated draft against the real text (`kilearn_run.evals.text`). The first two tests moved
-from a downstream project's tests of its personal-reply probe (their names are kept); the interval over people is
-tested here for the first time."""
+from a downstream project (their names are kept); the interval over people is tested here for the first time."""
 
 import pytest
 

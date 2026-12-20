@@ -1,12 +1,12 @@
 """Registering a signal kilearn does not have, and the stream its batches come from (`spec.register_signal`,
 `spec.register_stream`, `spec.check_stream`; spec F3, "Registering a signal").
 
-A downstream project with signals of its own (a preference between two replies, say) used to add their kinds to its
-own tables at runtime, and decided by hand which data each could train on. Nothing then stopped a module from
-replacing a kind, or a signal from training on rows that mean something else to it (a reply-ranking signal reads two
-rows at a time; cross-entropy on those rows would train on the rejected reply). These tests hold the registry to the
-rules that replace that: additions only, kilearn's own entries win, every entry names who made it, a registered signal
-crosses the interface, and a step's signals all train on the stream its batches come from."""
+A caller with signals of its own (a preference between two replies, say) had no registry for them: it added their
+kinds to its own tables at runtime, and which data each could train on was decided by hand. Nothing stopped a module
+from replacing a kind, or a signal from training on rows that mean something else to it (a reply-ranking signal reads
+two rows at a time; cross-entropy on those rows would train on the rejected reply). These tests hold the registry to
+the rules that replace that: additions only, kilearn's own entries win, every entry names who made it, a registered
+signal crosses the interface, and a step's signals all train on the stream its batches come from."""
 
 from __future__ import annotations
 

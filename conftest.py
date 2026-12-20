@@ -25,7 +25,7 @@ def pytest_addoption(parser):
 
 
 def pytest_configure(config):
-    """`--part N/M` runs the tests of the files in one part and deselects the rest; the T0 workflow runs five parts."""
+    """`--part N/M` runs the tests of the files in one part and deselects the rest; the T0 workflow runs eight parts."""
     if config.getoption("--part") is not None:
         spec = importlib.util.spec_from_file_location("t0_halves", Path(__file__).parent / "tools" / "t0_halves.py")
         halves = importlib.util.module_from_spec(spec)

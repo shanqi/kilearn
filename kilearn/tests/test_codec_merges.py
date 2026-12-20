@@ -1,8 +1,8 @@
 """`Codec.merges(role)`: whether a template merges one speaker's turns in a row (spec F5, the codec).
 
 A caller whose conversations hold one speaker's turns in a row has to join them for a template that merges them, or
-`render` refuses the conversation. A downstream project measured this itself and stored the answer on the codec
-object under a private attribute. The codec now measures it, once, for any role of the table its caller supplied."""
+`render` refuses the conversation. A caller used to measure this itself, with no public place on the codec to keep
+the answer. The codec now measures it, once, for any role of the table its caller supplied."""
 
 from __future__ import annotations
 

@@ -174,8 +174,8 @@ this repository, and CONTRIBUTING lists what each covers. Runnable examples are 
   hand-computed check token for token, and the gate's tightening after the first passing step matches the same
   trainer's numbers (`tests/test_pg_tis.py`). A step outside the gate leaves the parameters, the optimizer state and
   the step count as they were.
-- Data. Records compile to token shards through the model's own tokenizer, with the Qwen3.8 and Gemma 4 tokenizers as
-  fixtures (spec F5). The codec pins tokenizer and template by hash, locates every turn by
+- Data. Records compile to token shards through the model's own tokenizer, with the Qwen3.5, Qwen3.8 and Gemma 4
+  tokenizers as fixtures (spec F5). The codec pins tokenizer and template by hash, locates every turn by
   position and refuses a boundary it cannot place; the compiler decodes the masked tokens of every example and fails on
   a disagreement, windows at turn boundaries without cutting a turn, dedups within a person, decontaminates training
   against evaluation, checks mixtures, and counts every drop. Windows are whole exchanges, so an answer trains only

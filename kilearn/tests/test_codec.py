@@ -280,7 +280,7 @@ def test_only_added_tokens_can_be_allowed(name):
 @pytest.mark.parametrize("name", ["qwen3.8", "gemma-4"])
 def test_allowing_tokens_leaves_the_codec_identity_alone(name):
     """Allowing changes which conversations compile, not how any text becomes tokens, so sets compiled with and
-    without it still mix (a downstream project's tool replies beside its lane records)."""
+    without it still mix (conversations with tool replies beside conversations without them)."""
     plain = codec(name)
     allowed = Codec.load(FIXTURES / name, **SERVING[name], allow_in_text=TOOL_CALLS[name][0])
     assert allowed.identity == plain.identity and plain.allow_in_text == ()
