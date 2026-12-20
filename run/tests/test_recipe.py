@@ -198,14 +198,16 @@ def test_a_project_registers_a_signal_kind_and_recipes_name_it_with_the_digest_o
     (the negative control); registering it again for the same project changes nothing, for another it is refused, and
     a built-in kind cannot be taken."""
     data = variant(signals=[{"kind": "rollout_pg"}], controls=[])
-    with pytest.raises(rc.RecipeError, match=r"signals\[\]\.kind must be one of \['ce', 'pair', 'soft'\]"):
+    refused = r"signals\[\]\.kind must be one of \['ce', 'pair', 'soft', 'closed_set'\]"
+    with pytest.raises(rc.RecipeError, match=refused):
         rc.from_dict(data)
     rc.register_signal_kind("rollout_pg", by="a-project")
     rc.register_signal_kind("rollout_pg", by="a-project")
     r = rc.from_dict(data)
     assert r.signals[0].kind == "rollout_pg" and r.to_dict()["signals"] == [{"kind": "rollout_pg"}]
-    assert rc.signal_kinds() == {"ce": "kilearn-run", "pair": "kilearn-run", "soft": "kilearn-run", "rollout_pg": "a-project"}
-    assert rc.SIGNAL_KINDS == ("ce", "pair", "soft", "rollout_pg")
+    assert rc.signal_kinds() == {"ce": "kilearn-run", "pair": "kilearn-run", "soft": "kilearn-run",
+                                 "closed_set": "kilearn-run", "rollout_pg": "a-project"}
+    assert rc.SIGNAL_KINDS == ("ce", "pair", "soft", "closed_set", "rollout_pg")
     with pytest.raises(ValueError, match="already registered by a-project"):
         rc.register_signal_kind("rollout_pg", by="another")
     with pytest.raises(ValueError, match="already built in"):
@@ -215,6 +217,54 @@ def test_a_project_registers_a_signal_kind_and_recipes_name_it_with_the_digest_o
             rc.register_signal_kind(bad, by="a-project")
     with pytest.raises(ValueError, match="needs `by`"):
         rc.register_signal_kind("other", by="")
+
+
+def test_the_closed_set_signal_takes_its_smoothing_and_avoid_weight_and_any_signal_a_coefficient():
+    """closed_set names kilearn's ClosedSet with both of its settings (no defaults); a coefficient scales any signal
+    (kilearn's Weighted); none of the three is taken where it means nothing, and a recipe without them keeps the
+    dictionary, and so the digest, it had before they existed."""
+    signals = [{"kind": "closed_set", "smoothing": 0.04, "avoid": 2.5}, {"kind": "ce", "coefficient": 0.05}]
+    r = rc.from_dict(variant(signals=signals, controls=[]))
+    assert r.to_dict()["signals"] == signals and rc.from_dict(r.to_dict()).digest == r.digest
+    assert rc.from_dict(variant(signals=[{"kind": "closed_set", "smoothing": 0, "avoid": 0}], controls=[]))
+    assert rc.from_dict(VALID).to_dict()["signals"] == [{"kind": "ce"}]  # unchanged for a recipe that gives none
+    for given, message in [({"kind": "closed_set", "avoid": 2.5}, r"smoothing must be a number in \[0, 1\)"),
+                           ({"kind": "closed_set", "smoothing": 1.0, "avoid": 2.5}, "smoothing must be"),
+                           ({"kind": "closed_set", "smoothing": True, "avoid": 2.5}, "smoothing must be"),
+                           ({"kind": "closed_set", "smoothing": 0.04}, "avoid must be a finite weight"),
+                           ({"kind": "closed_set", "smoothing": 0.04, "avoid": -1}, "avoid must be a finite weight"),
+                           ({"kind": "ce", "smoothing": 0.04}, "belong to the closed_set signal"),
+                           ({"kind": "ce", "avoid": 1.0}, "belong to the closed_set signal"),
+                           ({"kind": "ce", "avoid_floor": 1e-6}, "belong to the closed_set signal"),
+                           ({"kind": "closed_set", "smoothing": 0.02, "avoid": 2.5, "avoid_floor": 1.0},
+                            "avoid_floor must be a number in"),
+                           ({"kind": "ce", "coefficient": 0}, "coefficient must be a positive finite number"),
+                           ({"kind": "ce", "coefficient": float("inf")}, "coefficient must be a positive finite"),
+                           ({"kind": "closed_set", "smoothing": 0.04, "avoid": 2.5, "beta": 0.1},
+                            "belong to the pair")]:
+        with pytest.raises(rc.RecipeError, match=message):
+            rc.from_dict(variant(signals=[given], controls=[]))
+
+
+def test_the_runner_builds_a_recipes_signals_and_refuses_to_train_closed_set_on_a_compiled_set():
+    """build_signals gives kilearn's signals, a coefficient as Weighted; the runner's own stream has no candidates,
+    so a recipe with closed_set is refused there with what the kind trains on (a project's loop trains it)."""
+    from kilearn import signals as ks
+
+    from kilearn_run.run.runner import build_signals, stream_class
+
+    r = rc.from_dict(variant(signals=[{"kind": "closed_set", "smoothing": 0.04, "avoid": 2.5},
+                                      {"kind": "ce", "coefficient": 0.05}], controls=[]))
+    assert build_signals(r) == [ks.ClosedSet(smoothing=0.04, avoid=2.5), ks.Weighted(ks.CrossEntropy(), 0.05)]
+    floored = rc.from_dict(variant(signals=[{"kind": "closed_set", "smoothing": 0.02, "avoid": 2.5,
+                                             "avoid_floor": 1e-6}], controls=[]))
+    assert build_signals(floored) == [ks.ClosedSet(smoothing=0.02, avoid=2.5, avoid_floor=1e-6)]
+    assert floored.to_dict()["signals"][0]["avoid_floor"] == 1e-6
+    assert build_signals(rc.from_dict(VALID)) == [ks.CrossEntropy()]  # the negative control: no coefficient, no wrap
+    with pytest.raises(ValueError, match="closed_set signal trains on rows whose teacher lists each loss position's"):
+        stream_class(r, {"source": {}})
+    assert stream_class(rc.from_dict(variant(signals=[{"kind": "ce", "coefficient": 0.5}], controls=[])),
+                        {"source": {}}).__name__ == "Stream"
 
 
 def test_reading_a_recipe_does_not_import_torch():

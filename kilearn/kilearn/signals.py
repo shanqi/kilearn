@@ -8,9 +8,9 @@ from typing import ClassVar, Mapping, NamedTuple, Protocol
 
 import torch
 
-__all__ = ["Batch", "CrossEntropy", "ForwardKL", "MismatchGate", "MixedKL", "PolicyGradient", "Reference",
-           "ReferenceKL", "Signal", "Sparse", "Weighted", "check_batch", "check_finite", "check_teacher", "distillation",
-           "mismatch_summary"]
+__all__ = ["AVOID", "Batch", "ClosedSet", "CrossEntropy", "ForwardKL", "MismatchGate", "MixedKL", "PolicyGradient",
+           "Reference", "ReferenceKL", "Signal", "Sparse", "Weighted", "check_batch", "check_finite", "check_teacher",
+           "distillation", "mismatch_summary"]
 
 
 AGGREGATIONS = ("token", "constant", "sequence")
@@ -415,6 +415,87 @@ class CrossEntropy:
         return -token_logprobs
 
     def excluded(self, token_logprobs: torch.Tensor, batch: Batch) -> torch.Tensor:
+        return torch.zeros_like(batch.loss_mask)
+
+
+AVOID = "avoid_slot"  # ClosedSet's field: the slot, among a position's candidates, to keep unlikely; -1 none
+
+
+@dataclass(frozen=True)
+class ClosedSet:
+    """Cross-entropy over a closed set of candidate tokens: a classifier read from one token, the next token after a
+    prompt that offers K answers (`Y`/`N`, `A`..`D`). The batch's teacher lists each loss position's K candidates
+    (`Teacher.ids`; its probabilities are not read, so a uniform teacher over the set will do), the label is one of
+    them, and the student's log-probabilities of the candidates are renormalized over the set:
+
+        c_k = log q(k) - logsumexp_j log q(j)      q: the student's full-vocabulary distribution
+
+    The loss at a position, with y the label's slot and eps = `smoothing`:
+
+        -(1 - eps) * c_y - (eps / K) * sum_k c_k      (label smoothing as torch's cross_entropy has it)
+        + avoid * -log(max(1 - exp(c_a), floor))        where the field `avoid_slot` names a slot a (>= 0)
+
+    The second line keeps one wrong answer unlikely where choosing it costs more than the others (an asymmetric
+    penalty): -log of the mass the set gives everything but a, exact as a log-sum-exp over the other slots. With
+    `avoid_floor` > 0 that mass is clamped from below at it, as a trainer that computes -log(clamp(1 - p, min=floor))
+    does: past the floor the penalty is constant and gives no gradient; 0 leaves it unclamped. Mass the
+    student puts outside the set is not in this loss; `Weighted(CrossEntropy(), w)` beside it trains the label over the
+    whole vocabulary too. Both are means over the step's loss positions (token aggregation)."""
+
+    smoothing: float = 0.0
+    avoid: float = 0.0
+    avoid_floor: float = 0.0
+    name: ClassVar[str] = "closed_set"
+    aggregation: ClassVar[str] = "token"
+    temperature: ClassVar[float] = 1.0  # the student's own distribution: candidates are read at temperature 1
+
+    def __post_init__(self):
+        if (isinstance(self.smoothing, bool) or not isinstance(self.smoothing, (int, float))
+                or not math.isfinite(self.smoothing) or not 0 <= self.smoothing < 1):
+            raise ValueError("label smoothing is a number in [0, 1)")
+        if (isinstance(self.avoid, bool) or not isinstance(self.avoid, (int, float))
+                or not math.isfinite(self.avoid) or self.avoid < 0):
+            raise ValueError("the avoided candidate's weight is a finite nonnegative number")
+        if (isinstance(self.avoid_floor, bool) or not isinstance(self.avoid_floor, (int, float))
+                or not 0 <= self.avoid_floor < 1):
+            raise ValueError("the floor of the mass left beside the avoided candidate is a number in [0, 1)")
+
+    @property
+    def required_fields(self) -> tuple[str, ...]:
+        return (AVOID,) if self.avoid > 0 else ()
+
+    def weight(self, batch: Batch) -> torch.Tensor:
+        return batch.loss_mask.float()
+
+    def loss(self, student: Sparse, batch: Batch) -> torch.Tensor:
+        if not isinstance(student, Sparse):
+            raise TypeError("ClosedSet takes the student's Sparse log-probabilities of the teacher's ids: the loop "
+                            "passes them to a signal that declares `temperature`")
+        ids = batch.teacher.ids.to(student.logprobs.device)
+        if ids.shape[-1] < 2:
+            raise ValueError("a closed set has at least two candidates")
+        mask = batch.loss_mask.to(ids.device)
+        hit = ids == batch.labels.to(ids.device).unsqueeze(-1)
+        if bool((hit.sum(-1)[mask] != 1).any()):
+            raise ValueError("at every loss position the label must be one of the teacher's candidate ids")
+        logq = student.logprobs.float()
+        c = logq - torch.logsumexp(logq, dim=-1, keepdim=True)
+        k = ids.shape[-1]
+        out = -(1.0 - self.smoothing) * (c * hit).sum(-1) - (self.smoothing / k) * c.sum(-1)
+        if self.avoid > 0:
+            slot = batch.fields[AVOID].to(ids.device).long()
+            on = (slot >= 0) & mask
+            at = slot.clamp(0, k - 1).unsqueeze(-1)
+            if bool((slot[on] >= k).any()) or bool(hit.gather(-1, at).squeeze(-1)[on].any()):
+                raise ValueError(f"{AVOID} is -1 or the slot, below {k}, of a candidate that is not the label")
+            others = logq.scatter(-1, at, -math.inf)
+            keep = torch.logsumexp(others, dim=-1) - torch.logsumexp(logq, dim=-1)  # log(1 - exp(c_a))
+            if self.avoid_floor > 0:
+                keep = keep.clamp_min(math.log(self.avoid_floor))
+            out = out + self.avoid * torch.where(on, -keep, 0.0)
+        return out
+
+    def excluded(self, token_logprobs, batch: Batch) -> torch.Tensor:
         return torch.zeros_like(batch.loss_mask)
 
 

@@ -644,6 +644,18 @@ MUTATIONS = [
      "    while isinstance(signal, ks.Weighted):\n        signal = signal.signal\n", ""),
     ("spec: a kilearn signal declares no stream", "kilearn/spec.py",
      '"MixedKL": ("rows", "rollouts"), ', ""),
+    # The closed-set cross-entropy: renormalized over the candidates, smoothed, its penalty where a row names one.
+    ("closed set: the candidates keep the whole vocabulary's normalization", "kilearn/signals.py",
+     "        c = logq - torch.logsumexp(logq, dim=-1, keepdim=True)\n", "        c = logq\n"),
+    ("closed set: label smoothing is dropped", "kilearn/signals.py",
+     "        out = -(1.0 - self.smoothing) * (c * hit).sum(-1) - (self.smoothing / k) * c.sum(-1)",
+     "        out = -(c * hit).sum(-1)"),
+    ("closed set: the avoided candidate's penalty falls on every row", "kilearn/signals.py",
+     "            out = out + self.avoid * torch.where(on, -keep, 0.0)", "            out = out + self.avoid * -keep"),
+    ("closed set: a label outside the candidates is trained", "kilearn/signals.py",
+     "        if bool((hit.sum(-1)[mask] != 1).any()):", "        if False:"),
+    ("closed set: the avoided candidate's floor is not applied", "kilearn/signals.py",
+     "                keep = keep.clamp_min(math.log(self.avoid_floor))\n", "                pass\n"),
     # Failed setup and publication must preserve the state that preceded the transaction.
     ("adapter rollback re-enters a failing registration hook", "kilearn/adapters.py",
      '        owner._modules[name] = original', '        setattr(owner, name, original)'),

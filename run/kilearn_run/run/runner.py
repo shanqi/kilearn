@@ -35,16 +35,25 @@ from kilearn_run.run import convergence
 from kilearn_run.run.folder import RunFolder, run_id
 from kilearn_run.run.schedule import lr_at
 
-__all__ = ["Runner", "build_signals", "rejudge", "save_train_state", "stream_class", "train_state"]
+__all__ = ["Runner", "build_signal", "build_signals", "rejudge", "save_train_state", "stream_class", "train_state"]
 
 
 SIGNALS = {"ce": lambda spec: ks.CrossEntropy(),
            "pair": lambda spec: ls.PairPreference(beta=float(spec.beta), ce=float(spec.ce)),
-           "soft": lambda spec: ls.SoftTargets()}
+           "soft": lambda spec: ls.SoftTargets(),
+           "closed_set": lambda spec: ks.ClosedSet(smoothing=float(spec.smoothing), avoid=float(spec.avoid),
+                                                    avoid_floor=float(spec.avoid_floor or 0.0))}
+OWN_LOOP = ("closed_set",)  # built here for a project's loop; a compiled set has no candidates to train them on
+
+
+def build_signal(spec) -> object:
+    """One recipe signal as kilearn's: its kind, times its coefficient when it has one (`Weighted`)."""
+    signal = SIGNALS[spec.kind](spec)
+    return signal if spec.coefficient is None else ks.Weighted(signal, float(spec.coefficient))
 
 
 def build_signals(recipe: Recipe) -> list:
-    return [SIGNALS[s.kind](s) for s in recipe.signals]
+    return [build_signal(s) for s in recipe.signals]
 
 
 def stream_class(recipe: Recipe, dataset: Mapping):
@@ -55,7 +64,7 @@ def stream_class(recipe: Recipe, dataset: Mapping):
     from kilearn_run import recipe as rc
 
     kinds = [s.kind for s in recipe.signals]
-    theirs = [k for k in kinds if k not in SIGNALS]
+    theirs = [k for k in kinds if k not in SIGNALS or k in OWN_LOOP]
     if theirs:
         kind = theirs[0]
         said = rc.trains_on(kind) or f"{rc.signal_kinds().get(kind)}'s own loop"

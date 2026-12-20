@@ -34,7 +34,7 @@ from kilearn import model as km
 from kilearn import params as kp
 from kilearn import routing
 from kilearn.loop import StepMetrics
-from kilearn.signals import Batch, Signal
+from kilearn.signals import Batch, Signal, Teacher
 from torch import nn
 
 from kilearn_run.device import defaults as dd
@@ -264,8 +264,13 @@ class TorchBackend:
     # --- step, evaluate ----------------------------------------------------------------------------------------------
 
     def _to_device(self, batch: Batch) -> Batch:
+        teacher = batch.teacher
+        if teacher is not None:  # a distillation or closed-set signal's targets go to the card with the rest
+            teacher = Teacher(teacher.ids.to(self.device), teacher.logprobs.to(self.device),
+                                 teacher.tail.to(self.device), teacher.temperature)
         return Batch(batch.input_ids.to(self.device), batch.labels.to(self.device), batch.loss_mask.to(self.device),
-                     {k: v.to(self.device) if isinstance(v, torch.Tensor) else v for k, v in batch.fields.items()})
+                     {k: v.to(self.device) if isinstance(v, torch.Tensor) else v for k, v in batch.fields.items()},
+                     teacher)
 
     def begin(self, session: Session, signals: Sequence[Signal], *, max_grad_norm: float | None,
               gate=None) -> loop.Partial:
