@@ -126,8 +126,8 @@ def test_stale_ambiguous_and_noop_mutations_are_invalid(toy):
 def test_no_test_of_a_suite_the_runner_copies_holds_the_registry_against_the_source():
     """Inside a mutant copy the mutated file no longer matches its own registry entry. A test in kilearn/tests or
     run/tests (the suites the runners copy) that compared the registry with the source would fail for every mutant
-    and, with -x, take the credit for mutations whose own test runs later: one did, from 2026-11-26 8:17 PM to its
-    removal, and 119 of 303 verdicts were its. That comparison lives in tools/tests, which the root suite runs and the
+    and, with -x, take the credit for mutations whose own test runs later: one did once, and took the credit
+    for a third of the verdicts. That comparison lives in tools/tests, which the root suite runs and the
     mutation runners never copy."""
     registry = "MUTA" "TIONS"  # in two pieces, so this file passes its own check
     files = [p for suite in ("kilearn", "run") for p in sorted((REPO / suite / "tests").glob("*.py"))]

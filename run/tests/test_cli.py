@@ -1,8 +1,7 @@
 """T0: the `kilearn-run` command (`kilearn_run.cli`): its commands under kilearn-run's name and under a project's (`Settings`),
 the project's choices reaching the commands that use them (its records folder and declarations for a gate and an
 import, its environment keys and port for the views of runs, its site's admission for a profile), and a run from a
-recipe to its verdict through the command line. A downstream project's equivalence harness records every command's
-output on its side; these are kilearn-run's own checks."""
+recipe to its verdict through the command line: kilearn-run's own checks."""
 
 from __future__ import annotations
 

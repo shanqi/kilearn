@@ -137,7 +137,7 @@ def test_well_formed_options_are_taken():  # the negative control of the refusal
 
 def test_sdp_backends_decide_which_kernels_attention_may_use():
     """The flags reach torch's dispatch: on CPU, with only cuDNN's kernel allowed nothing can run, and with only the
-    math kernel it runs. The downstream setting "no cuDNN attention" is the other three."""
+    math kernel it runs. Turning cuDNN attention off leaves the other three."""
     q = torch.randn(1, 2, 8, 16)
     facts = RunOptions(sdp_backends=("cudnn",)).apply_process("cpu")
     assert facts["applied"] == ["sdp_backends"]
