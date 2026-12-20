@@ -1,10 +1,9 @@
 """T0: one recompute pattern with one meaning (`model.Recompute`, the precision spec, "Recomputed layers").
 
-A downstream project said "keep every K-th layer" (every layer recomputes but layers 0, K, 2K, ...) where kilearn says
-"recompute every N-th" (layers 0, N, 2N, ... recompute, the others keep): two settings named alike that mean
-opposite sets. Here both forms are one pattern, stated as the set of layers that recompute, counted as transformers
-counts them. These tests hold the pattern to that set, the model to the pattern, and the reader to the model; each
-check has a negative control."""
+"Keep every K-th layer" (every layer recomputes but layers 0, K, 2K, ...) and kilearn's "recompute every N-th" (layers
+0, N, 2N, ... recompute, the others keep) are two settings named alike that mean opposite sets. Here both forms are
+one pattern, stated as the set of layers that recompute, counted as transformers counts them. These tests hold the
+pattern to that set, the model to the pattern, and the reader to the model; each check has a negative control."""
 
 from __future__ import annotations
 

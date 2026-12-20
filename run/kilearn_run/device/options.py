@@ -1,9 +1,8 @@
 """Run options: how a run uses its device, typed, applied in one place, and recorded (run/README.md, "Run options").
 
-A downstream project set these through environment variables read deep inside its training backend, and through
-edits to the installed wheels, so none of them was in the digest that names its experiments. Each is a field of
-`RunOptions` here. `apply_process` and `apply` act on them, and `record()` is the canonical form a recipe's digest
-holds.
+Settings like these are easily spread across environment variables read deep inside a training backend and edits to
+installed packages, where none of them reaches the digest that names an experiment. Each is a field of `RunOptions`
+here. `apply_process` and `apply` act on them, and `record()` is the canonical form a recipe's digest holds.
 
 The rules:
 - **The default is the behaviour without kilearn-run.** `RunOptions()` changes nothing: no torch flag, no environment

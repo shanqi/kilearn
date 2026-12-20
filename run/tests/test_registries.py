@@ -338,17 +338,17 @@ def test_a_project_registers_a_task_and_a_connector(tasks):
     import types
 
     assert list(sources.TASKS) == ["gsm8k", "gsm-plus", "math"]
-    with pytest.raises(DatasetError, match="unknown source 'lanes'"):
-        sources.task("lanes")  # the negative control: not registered yet
-    task = types.ModuleType("lanes")
+    with pytest.raises(DatasetError, match="unknown source 'trivia'"):
+        sources.task("trivia")  # the negative control: not registered yet
+    task = types.ModuleType("trivia")
     task.NAME, task.REPO, task.REVISION, task.FILES, task.ANSWER_LINE, task.APART = (
-        "lanes", "a-project/lanes", None, (), None, ())
+        "trivia", "a-project/trivia", None, (), None, ())
     for name in ("verify", "source_record", "conversations", "read_answer", "same_answer"):
         setattr(task, name, lambda *a, **k: None)
     sources.register(task, by="a-project")
     sources.register(task, by="a-project")
-    assert sources.task("lanes") is task and sources.task_of({"repo": "a-project/lanes"}) is task
-    assert sources.registered()["lanes"] == "a-project" and sources.registered()["gsm8k"] == "kilearn-run"
+    assert sources.task("trivia") is task and sources.task_of({"repo": "a-project/trivia"}) is task
+    assert sources.registered()["trivia"] == "a-project" and sources.registered()["gsm8k"] == "kilearn-run"
     with pytest.raises(ValueError, match="already built in"):
         sources.register(types.SimpleNamespace(**{**vars(task), "NAME": "gsm8k"}), by="a-project")
     with pytest.raises(ValueError, match="needs read_answer$"):
@@ -363,10 +363,10 @@ def test_a_project_registers_a_task_and_a_connector(tasks):
     with pytest.raises(ValueError, match=f"'gsm8k' already reads '{gsm8k.REPO}'"):  # task_of would pick gsm8k
         sources.register(types.SimpleNamespace(**{**vars(task), "NAME": "gsm8k-hard", "REPO": gsm8k.REPO}),
                          by="a-project")
-    with pytest.raises(ValueError, match="not ending in -answers"):  # compile would read it as lanes' answers
-        sources.register(types.SimpleNamespace(**{**vars(task), "NAME": "lanes-answers", "REPO": "r2"}),
+    with pytest.raises(ValueError, match="not ending in -answers"):  # compile would read it as trivia's answers
+        sources.register(types.SimpleNamespace(**{**vars(task), "NAME": "trivia-answers", "REPO": "r2"}),
                          by="a-project")
-    assert list(sources.TASKS) == ["gsm8k", "gsm-plus", "math", "lanes"]  # nothing refused was added
+    assert list(sources.TASKS) == ["gsm8k", "gsm-plus", "math", "trivia"]  # nothing refused was added
     with pytest.raises(DatasetError, match="unknown connector 'mail'"):
         sources.connector("mail")
     connect = lambda source, out_dir: {"records": 0}  # noqa: E731

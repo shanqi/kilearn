@@ -1,12 +1,12 @@
 """Starting a run under the caller's admission policy, and the halves of a step a caller drives itself
 (spec F3, "Starting a run, and driving a step in halves").
 
-A downstream project with its own admission policy (its own records directory, a refusal recorded instead of raised)
-used to copy `loop.start` whole to change one line, and to turn packing off it changed another; a second step
-implementation, which sums gradients across processes, called the private `_clip_and_quarantine`; and reading a saved
-adapter's tensors went through the private `adapters._verified`. These tests hold the public replacements to the rules
-of the code they replace: the policy decides and its answer is kept, packing can be narrowed and never widened, the
-gradient half of a step is the step's own, and a saved adapter is verified before its tensors are returned."""
+A caller with its own admission policy (its own records directory, a refusal recorded instead of raised) had no public
+way to start a run under that policy or to turn packing off; a step implementation of its own, which sums gradients
+across processes, needed the private `_clip_and_quarantine`; and reading a saved adapter's tensors needed the private
+`adapters._verified`. These tests hold the public replacements to the rules of the code they replace: the policy
+decides and its answer is kept, packing can be narrowed and never widened, the gradient half of a step is the step's
+own, and a saved adapter is verified before its tensors are returned."""
 
 from __future__ import annotations
 

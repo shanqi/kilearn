@@ -29,7 +29,7 @@ def test_digest_is_independent_of_insertion_order(model):
 
 
 def test_N4_stale_layer_stitch_is_caught(model, config):
-    """One layer from a different checkpoint, same shapes — the v11.4-weights-in-a-v11.5-export incident."""
+    """One layer from a different checkpoint, same shapes — an export that carries one layer of an older version."""
     other = km.build(config, seed=99)
     state = dict(km.stored_state(model))
     stale = "model.layers.3.mlp.down_proj.weight"

@@ -295,8 +295,8 @@ def test_only_an_integrated_cuda_device_shares_host_memory():
 
 
 def test_releasing_a_cuda_device_that_was_never_used_is_not_an_error():
-    """A replica's process releases before its first load (lane rep-a, 2026-11-10: "Invalid device argument : did you
-    call init?" from the peak-memory reset, on the first replicated run on CUDA)."""
+    """A replica's process releases before its first load (2026-11-10, the first replicated run on CUDA: "Invalid
+    device argument : did you call init?" from the peak-memory reset)."""
     if torch.cuda.is_initialized():  # an earlier test in this process used CUDA (a GPU machine): the case can't arise
         pytest.skip("CUDA was already initialised in this process by an earlier test")
     backend = backend_for("torch:cpu")

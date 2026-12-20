@@ -77,8 +77,8 @@ def test_training_moved_the_fingerprint(trained):
 
 
 def test_negative_control_a_stale_layer_is_caught_twice(trained, config):
-    """Stitch one layer from the base into the trained artifact (the v11.5 incident). The manifest refuses it, and a
-    loader that skipped the manifest would still produce a different fingerprint."""
+    """Stitch one layer from the base into the trained artifact (a stale layer from another checkpoint). The manifest
+    refuses it, and a loader that skipped the manifest would still produce a different fingerprint."""
     run_dir = trained["dir"] / "run"
     weights = run_dir / ck.WEIGHTS_FILE
     tensors = dict(load_file(str(weights)))
