@@ -80,9 +80,9 @@ PURPOSES = [
                             "boundary — not yet defined, so today everything is refused"),
 ]
 AVOID = [
-    ("Facts about a person in model weights", "on 72 stale-versus-corrected conflicts an adapter returned neither answer "
-     "72 times — facts retrieve (DESIGN-SPINE)"),
-    ("Chunking at ingest", "the right unit depended on the benchmark — it is a derivation choice, not storage"),
+    ("Facts about a person in model weights", "facts are superseded, corrected and deleted; records keep that history "
+     "and weights do not — facts retrieve"),
+    ("Chunking at ingest", "the right unit depends on the use — it is a derivation choice, not storage"),
     ("Tokens or loss masks as the stored form", "they belong to a tokenizer; store roles and text, compile later"),
     ("Overwriting facts, or their status", "supersede them; status is derived from the chain"),
     ("A free-form metadata field", "the place data is silently dropped or silently trusted"),
@@ -100,15 +100,6 @@ CONTRACT = [
     ("Never truncate a target turn", "cut context from the left, or drop the example — counted"),
     ("Count everything", "per person, source and reason, reconciled with the purpose refusals"),
     ("Probes rest on held-out evidence", "or scoring a trained adapter measures memorization"),
-]
-DECISIONS = [
-    ("Minors", "not modelled", "decide v1 scope and consent requirements before accepting records"),
-    ("Per-person keys, region, retention clocks", "not modelled — needed before real multi-user data",
-     "design storage and artifact lineage around deletion and retention before deployment"),
-    ("Deletion SLA", "none stated", "choose a service commitment and measure propagation through artifacts"),
-    ("Personal data in population training", "refused entirely", "requires consent, a privacy boundary, and a stream bounded by the deletion SLA"),
-    ("Other people's words in personal training", "refused", "retain this restriction until an approved policy specifies permitted uses"),
-    ("Evaluation split", "10% of sessions", "evaluate a private tier and date-gated slice; measure leakage and per-person sample size"),
 ]
 
 def _tool(name: str):
@@ -190,8 +181,6 @@ def main(out: Path | None = None, root: Path = ROOT) -> None:
     purpose_rows = "\n".join(f"<tr><td><code>{p}</code></td><td>{html.escape(rule)}</td></tr>" for p, rule in PURPOSES)
     contract_rows = "\n".join(f"<tr><td><b>{html.escape(a)}</b></td><td class='muted'>{html.escape(b)}</td></tr>"
                               for a, b in CONTRACT)
-    decision_rows = "\n".join(f"<tr><td><b>{html.escape(a)}</b></td><td>{html.escape(b)}</td><td class='muted'>"
-                              f"{html.escape(c)}</td></tr>" for a, b, c in DECISIONS)
     avoid_rows = "\n".join(f"<li><b>{html.escape(a)}</b> — {html.escape(b)}</li>" for a, b in AVOID)
     example_html = "\n".join(f"<figure><figcaption>{html.escape(t)}</figcaption><pre>{pretty(r)}</pre></figure>"
                              for t, r in examples)
@@ -200,7 +189,7 @@ def main(out: Path | None = None, root: Path = ROOT) -> None:
 
     page = TEMPLATE.format(
         css=CSS, records=records_table(), rules=rule_rows, purposes=purpose_rows, avoid=avoid_rows,
-        contract=contract_rows, decisions=decision_rows,
+        contract=contract_rows,
         examples=example_html, report=report_json, n_types=len(kr.TYPES), n_rules=len(RULES), n_extra=len(RULES) - 3,
         usable=len(usable), refused=len(refused), refusal=html.escape(f"{refusal.record}: {refusal.detail}"),
         n_record_mutations=record_mutations(),
@@ -331,9 +320,6 @@ python -m kilearn.records usable upload.jsonl --purpose personal_training</pre>
 <table><thead><tr><th>Rule</th><th>How it is kept</th></tr></thead><tbody>{contract}</tbody></table>
 <p class="note">Each rule has an incident behind it. The compiler, <code>kilearn.compile</code>, is built from
 them.</p>
-
-<h2>Decisions that are not engineering's to make</h2>
-<table><thead><tr><th>Decision</th><th>Today</th><th>Required decision or measurement</th></tr></thead><tbody>{decisions}</tbody></table>
 
 <h2>What not to do</h2>
 <ul class="avoid">{avoid}</ul>

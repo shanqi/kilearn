@@ -242,17 +242,9 @@ python -m kilearn.records usable upload.jsonl --purpose personal_training</pre>
 <p class="note">Each rule has an incident behind it. The compiler, <code>kilearn.compile</code>, is built from
 them.</p>
 
-<h2>Decisions that are not engineering's to make</h2>
-<table><thead><tr><th>Decision</th><th>Today</th><th>Required decision or measurement</th></tr></thead><tbody><tr><td><b>Minors</b></td><td>not modelled</td><td class='muted'>decide v1 scope and consent requirements before accepting records</td></tr>
-<tr><td><b>Per-person keys, region, retention clocks</b></td><td>not modelled — needed before real multi-user data</td><td class='muted'>design storage and artifact lineage around deletion and retention before deployment</td></tr>
-<tr><td><b>Deletion SLA</b></td><td>none stated</td><td class='muted'>choose a service commitment and measure propagation through artifacts</td></tr>
-<tr><td><b>Personal data in population training</b></td><td>refused entirely</td><td class='muted'>requires consent, a privacy boundary, and a stream bounded by the deletion SLA</td></tr>
-<tr><td><b>Other people&#x27;s words in personal training</b></td><td>refused</td><td class='muted'>retain this restriction until an approved policy specifies permitted uses</td></tr>
-<tr><td><b>Evaluation split</b></td><td>10% of sessions</td><td class='muted'>evaluate a private tier and date-gated slice; measure leakage and per-person sample size</td></tr></tbody></table>
-
 <h2>What not to do</h2>
-<ul class="avoid"><li><b>Facts about a person in model weights</b> — on 72 stale-versus-corrected conflicts an adapter returned neither answer 72 times — facts retrieve (DESIGN-SPINE)</li>
-<li><b>Chunking at ingest</b> — the right unit depended on the benchmark — it is a derivation choice, not storage</li>
+<ul class="avoid"><li><b>Facts about a person in model weights</b> — facts are superseded, corrected and deleted; records keep that history and weights do not — facts retrieve</li>
+<li><b>Chunking at ingest</b> — the right unit depends on the use — it is a derivation choice, not storage</li>
 <li><b>Tokens or loss masks as the stored form</b> — they belong to a tokenizer; store roles and text, compile later</li>
 <li><b>Overwriting facts, or their status</b> — supersede them; status is derived from the chain</li>
 <li><b>A free-form metadata field</b> — the place data is silently dropped or silently trusted</li>
