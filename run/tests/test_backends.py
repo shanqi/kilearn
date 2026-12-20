@@ -508,3 +508,29 @@ def test_the_replicated_backend_refuses_a_mismatch_gate_before_anything_runs():
 
     with pytest.raises(ValueError, match="no mismatch gate"):
         ReplicatedBackend.step(object(), None, [], [], max_grad_norm=None, lr=0.1, gate=ks.MismatchGate())
+
+
+def test_a_step_takes_the_batchs_teacher_to_the_device_so_a_closed_set_signal_trains(tiny_base, admit):
+    """The backend moves a batch's teacher targets with the rest of it: a closed-set step (kilearn's ClosedSet, its
+    candidates in Batch.teacher) trains through backend.step, and its loss is the loop's own on the same batch.
+    Dropping the teacher on the way was a refusal: kilearn will not train a teacher signal without one."""
+    backend = backend_for("torch:cpu")
+    plain = collate([([3, 4, 5, 6], [False, False, False, True]), ([3, 7, 8, 9], [False, False, False, True])])
+    rows, width, k = plain.labels.shape[0], plain.labels.shape[1], 3
+    ids = torch.tensor([[10, 6, 11], [9, 12, 13]])[:, None, :].expand(rows, width, k).contiguous()
+    teacher = ks.Teacher(ids, torch.full((rows, width, k), -float(torch.tensor(3.0).log())), torch.zeros(rows, width),
+                         1.0)
+    batch = Batch(plain.input_ids, plain.labels, plain.loss_mask,
+                  {ks.AVOID: torch.tensor([[-1] * width, [-1] * (width - 1) + [2]])}, teacher)
+    signals = [ks.ClosedSet(smoothing=0.04, avoid=2.5), ks.Weighted(ks.CrossEntropy(), 0.05)]
+    session = backend.prepare(backend.load(tiny_base, base_dtype="fp32"), params=LORA, precision="fp32",
+                              optimizer=OPT, admit=admit)
+    want = loop.step_loss(session.loaded.model, [batch], signals)["loss"]
+    session.optimizer.zero_grad(set_to_none=True)
+    losses = [backend.step(session, [batch], signals, max_grad_norm=1.0, lr=1e-2).loss for _ in range(3)]
+    assert losses[0]["closed_set"] == pytest.approx(want["closed_set"], rel=1e-5)
+    assert losses[0]["ce"] == pytest.approx(want["ce"], rel=1e-5)
+    assert losses[-1]["closed_set"] < losses[0]["closed_set"]
+    with pytest.raises(KeyError, match="needs batch.teacher"):  # the negative control: the same batch without one
+        backend.step(session, [Batch(batch.input_ids, batch.labels, batch.loss_mask, batch.fields)], signals,
+                     max_grad_norm=1.0, lr=1e-2)

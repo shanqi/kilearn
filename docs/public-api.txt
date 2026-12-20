@@ -313,7 +313,13 @@ module kilearn.routing
   summary: def kilearn.routing.summary(report: 'dict') -> 'dict'
 
 module kilearn.signals
+  AVOID: str = 'avoid_slot'
   Batch: class kilearn.signals.Batch(object)(input_ids: 'torch.Tensor', labels: 'torch.Tensor', loss_mask: 'torch.Tensor', fields: 'Mapping[str, torch.Tensor]' = <factory>, teacher: 'Teacher | None' = None) -> None
+  ClosedSet: class kilearn.signals.ClosedSet(object)(smoothing: 'float' = 0.0, avoid: 'float' = 0.0) -> None
+    .excluded(self, token_logprobs, batch: 'Batch') -> 'torch.Tensor'
+    .loss(self, student: 'Sparse', batch: 'Batch') -> 'torch.Tensor'
+    .required_fields: property
+    .weight(self, batch: 'Batch') -> 'torch.Tensor'
   CrossEntropy: class kilearn.signals.CrossEntropy(object)(aggregation: 'str' = 'token') -> None
     .excluded(self, token_logprobs: 'torch.Tensor', batch: 'Batch') -> 'torch.Tensor'
     .loss(self, token_logprobs: 'torch.Tensor', batch: 'Batch') -> 'torch.Tensor'
@@ -970,9 +976,9 @@ module kilearn_run.recipe
     .digest: property
     .to_dict(self) -> 'dict'
   RecipeError: class kilearn_run.recipe.RecipeError(ValueError)
-  SIGNAL_KINDS: tuple = ('ce', 'pair', 'soft')
+  SIGNAL_KINDS: tuple = ('ce', 'pair', 'soft', 'closed_set')
   ScheduleSpec: class kilearn_run.recipe.ScheduleSpec(object)(kind: 'str', warmup_steps: 'int', min_lr_ratio: 'float') -> None
-  SignalSpec: class kilearn_run.recipe.SignalSpec(object)(kind: 'str', beta: 'float | None' = None, ce: 'float | None' = None) -> None
+  SignalSpec: class kilearn_run.recipe.SignalSpec(object)(kind: 'str', beta: 'float | None' = None, ce: 'float | None' = None, smoothing: 'float | None' = None, avoid: 'float | None' = None, coefficient: 'float | None' = None) -> None
   from_dict: def kilearn_run.recipe.from_dict(data: 'Mapping') -> 'Recipe'
   from_record: def kilearn_run.recipe.from_record(data: 'Mapping') -> 'Recipe'
   load: def kilearn_run.recipe.load(path: 'str | Path') -> 'Recipe'
@@ -1130,6 +1136,7 @@ module kilearn_run.run.runner
   Runner: class kilearn_run.run.runner.Runner(object)(recipe: 'Recipe', out_root: 'str | Path', *, backend: 'Backend | None' = None, records_dir: 'Path | None' = None, name: 'str | None' = None, control_of: 'str | None' = None, control: 'str | None' = None)
     .conclude(cls, run_dir: 'str | Path', *, backend: 'Backend | None' = None, records_dir: 'Path | None' = None) -> 'RunFolder': classmethod
     .run(self) -> 'RunFolder'
+  build_signal: def kilearn_run.run.runner.build_signal(spec) -> 'object'
   build_signals: def kilearn_run.run.runner.build_signals(recipe: 'Recipe') -> 'list'
   rejudge: def kilearn_run.run.runner.rejudge(run_dir: 'str | Path', *, reason: 'str') -> 'RunFolder'
   save_train_state: def kilearn_run.run.runner.save_train_state(state: 'Mapping', path: 'str | Path') -> 'dict'

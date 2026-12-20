@@ -73,9 +73,10 @@ recipe (`Recipe.digest`) identifies the experiment.
 
 - **Fields added later may be left out,** and their absence means what a recipe meant before they existed, so the
   recipes and digests of earlier runs stay what they were: `run_options` (below), `params.ranks`, `params.init`, and
-  `beta` and `ce`, which only the pair signal takes (and requires). A recorded recipe is read with `from_record`, which fills a field the schema
+  `beta` and `ce`, which only the pair signal takes (and requires), `smoothing` and `avoid`, which only the closed_set
+  signal takes (and requires), and any signal's `coefficient` (its loss times that, kilearn's `Weighted`). A recorded recipe is read with `from_record`, which fills a field the schema
   gained after the run with the value that reproduces what the run did.
-- **The signal kinds are a registry.** `ce`, `pair` and `soft` are built in. A project that trains another kind
+- **The signal kinds are a registry.** `ce`, `pair`, `soft` and `closed_set` are built in. A project that trains another kind
   through its own loop registers it, `register_signal_kind("name", by="project")`; a recipe then names it like the
   others, and its digest is the one it would have had were the kind built in. `signal_kinds()` lists them with who
   added each.
@@ -231,7 +232,9 @@ the same data compiled elsewhere has the same digest. `read()` verifies the dige
 `kiln.run/1`): the manifest before step 0, a metrics line per step, evaluations and checkpoints as events, the
 verdict as the summary, and the shuffled-labels control as a folder of its own. It builds `ce`, `pair` and `soft`
 signals (`kilearn_run.signals`: PairPreference and SoftTargets, registered in kilearn's signal registry); a kind a project
-registered for its own loop is refused with what the project said it trains on. A recipe whose signals the set
+registered for its own loop is refused with what the project said it trains on. `build_signal` also builds
+`closed_set` (kilearn's ClosedSet: a cross-entropy over each loss position's candidate tokens, listed in the batch's
+teacher), which the runner does not train: a compiled set has no candidates, so a project's loop builds its batches. A recipe whose signals the set
 cannot train is refused before the model loads, and a run's `name` is one folder under `out_root` (nonempty, no
 `/`, not `.` or `..`). Admission and the environment record come from the site. `Runner.conclude` finishes a run
 whose training completed and whose conclusion did not, and `rejudge` records a verdict again.

@@ -4,9 +4,10 @@ A recipe is YAML, validated into frozen dataclasses. There is no default for a r
 a misspelt field is refused by name rather than ignored, and a recipe that leaves a decision out is refused rather
 than completed with a guess. The resolved recipe's canonical JSON digest identifies the experiment. Fields added later may
 be left out: `run_options` (how the run uses its device), `params.ranks` and `params.init`, and `beta` and `ce`, which
-only the pair signal takes; the absence of each is what a recipe did before it existed.
+only the pair signal takes, `smoothing` and `avoid`, which only the closed_set signal takes, and a signal's
+`coefficient`; the absence of each is what a recipe did before it existed.
 
-The signal kinds a recipe may name are a registry: `ce`, `pair` and `soft` are built in, and a project that trains
+The signal kinds a recipe may name are a registry: `ce`, `pair`, `soft` and `closed_set` are built in, and a project that trains
 another kind through its own loop registers it (`register_signal_kind`). A registered kind is a name like the rest:
 it is checked and recorded, and the recipe's digest is what it would be had the kind been built in.
 """
@@ -32,8 +33,10 @@ PRECISIONS = ("fp32", "bf16", "bf16-narrow")  # bf16-narrow: kilearn's bf16 with
 BASE_DTYPES = ("fp32", "bf16")
 ADMISSIONS = ("strict", "experimental")
 PARAMS_KINDS = ("full", "subset", "lora")
-# pair: chosen over rejected replies, on a pair set; soft: a teacher's probabilities, on a soft set
-_SIGNAL_KINDS: dict[str, str] = {"ce": "kilearn-run", "pair": "kilearn-run", "soft": "kilearn-run"}  # kind → who added it
+# pair: chosen over rejected replies, on a pair set; soft: a teacher's probabilities, on a soft set; closed_set: a
+# cross-entropy over each position's candidate tokens (kilearn.signals.ClosedSet), on rows that list them
+_SIGNAL_KINDS: dict[str, str] = {"ce": "kilearn-run", "pair": "kilearn-run", "soft": "kilearn-run",
+                                 "closed_set": "kilearn-run"}  # kind → who added it
 SIGNAL_KINDS = tuple(_SIGNAL_KINDS)  # the kinds a recipe may name now, built in and registered
 OPTIMIZER_KINDS = ("adamw",)
 SCHEDULE_KINDS = ("constant", "linear", "cosine")
@@ -45,7 +48,8 @@ class RecipeError(ValueError):
     """A refusal, naming the field and the rule it broke."""
 
 
-_TRAINS_ON: dict[str, str] = {}  # kind → what it trains on, said when the runner is given it
+_TRAINS_ON: dict[str, str] = {  # kind → what it trains on, said when the runner is given it
+    "closed_set": "rows whose teacher lists each loss position's candidate tokens, built by a project's own loop"}
 
 
 def register_signal_kind(name: str, *, by: str, trains_on: str | None = None) -> None:
@@ -210,18 +214,33 @@ class ParamsSpec:
 
 @dataclass(frozen=True)
 class SignalSpec:
-    kind: str  # ce | pair | soft, or a registered kind
+    kind: str  # ce | pair | soft | closed_set, or a registered kind
     beta: float | None = None  # pair: the scale of the log-probability margin inside the ranking loss
     ce: float | None = None  # pair: the weight of the cross-entropy on the chosen reply beside it
+    smoothing: float | None = None  # closed_set: label smoothing over the candidates, in [0, 1)
+    avoid: float | None = None  # closed_set: the weight of -log(1 - p) of the candidate a row names to avoid
+    coefficient: float | None = None  # any kind: its per-token loss times this (kilearn Weighted); none is 1
 
     def __post_init__(self):
         _one_of(self.kind, tuple(_SIGNAL_KINDS), "signals[].kind")
         if self.kind == "pair":
             _positive_finite(self.beta, "signals[].beta")
-            if not isinstance(self.ce, (int, float)) or isinstance(self.ce, bool) or not 0 <= self.ce < float("inf"):
-                raise RecipeError("signals[].ce must be a finite weight of at least 0")
+            _finite_weight(self.ce, "signals[].ce")
         elif self.beta is not None or self.ce is not None:
             raise RecipeError(f"signals[].beta and .ce belong to the pair signal, not {self.kind!r}")
+        if self.kind == "closed_set":
+            if (isinstance(self.smoothing, bool) or not isinstance(self.smoothing, (int, float))
+                    or not 0 <= self.smoothing < 1):
+                raise RecipeError("signals[].smoothing must be a number in [0, 1)")
+            _finite_weight(self.avoid, "signals[].avoid")
+        elif self.smoothing is not None or self.avoid is not None:
+            raise RecipeError(f"signals[].smoothing and .avoid belong to the closed_set signal, not {self.kind!r}")
+        _positive_finite(self.coefficient, "signals[].coefficient", allow_none=True)
+
+
+def _finite_weight(value: Any, field: str) -> None:
+    if not isinstance(value, (int, float)) or isinstance(value, bool) or not 0 <= value < float("inf"):
+        raise RecipeError(f"{field} must be a finite weight of at least 0")
 
 
 @dataclass(frozen=True)
