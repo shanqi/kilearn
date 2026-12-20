@@ -58,11 +58,16 @@ def repo(tmp_path):
     return root
 
 
+GIT = ["git", "-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"]
+
+
 def _track(repo, name, content):
+    """`name` written, added and committed: the command screens a tree whose tracked files are HEAD's."""
     path = repo / name
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(content if isinstance(content, bytes) else content.encode("utf-8"))
     subprocess.run(["git", "add", "--", name], cwd=repo, check=True)
+    subprocess.run([*GIT, "commit", "-q", "--no-verify", "-m", f"track {name}"], cwd=repo, check=True)
     return path
 
 
@@ -236,6 +241,43 @@ def test_the_command_says_when_it_runs_the_generic_rules_alone(repo, capsys):
     _track(repo, "doc.md", "Zorbl\n")
     assert cb.main(["--root", str(repo)], {}) == 0
     assert "the generic rules alone" in capsys.readouterr().err
+
+
+def test_negative_control_a_root_that_is_not_a_git_checkout_fails_the_command(repo, tmp_path, capsys):
+    """A plain folder (a copy of a tree, say), a folder inside a checkout and a missing one are exit 2 with one line
+    that says so, never exit 1 with no hit listed, or a pass over files that were never listed."""
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    (plain / "doc.md").write_text("Zorbl\n", encoding="utf-8")
+    _track(repo, "sub/doc.md", "Zorbl\n")
+    for root in (plain, repo / "sub", tmp_path / "missing"):
+        assert cb.main(["--root", str(root)], {}) == 2
+        out = capsys.readouterr()
+        assert out.out == "" and out.err.startswith(f"content boundary: {root} is not a git checkout")
+    assert cb.main(["--root", str(plain)], {}) == 2
+    assert capsys.readouterr().err == f"content boundary: {plain} is not a git checkout\n"
+
+
+def test_negative_control_tracked_files_that_differ_from_head_fail_the_command_unless_the_worktree_is_asked(
+        repo, terms_file, capsys):
+    """What is pushed is the commit: a hit committed and edited away in the working tree only (or staged only) is
+    exit 2, naming how many tracked files differ, not a pass over the working tree; `--worktree` screens the working
+    tree as it is."""
+    environ = {cb.ENV: str(terms_file)}
+    _track(repo, "doc.md", "Zorbl\n")
+    _track(repo, "other.md", "fine\n")
+    (repo / "doc.md").write_text("fine\n", encoding="utf-8")
+    assert cb.main(["--root", str(repo)], environ) == 2
+    out = capsys.readouterr()
+    assert out.out == "" and "1 tracked file(s) that differ from HEAD" in out.err and "--worktree" in out.err
+    assert cb.main(["--root", str(repo), "--worktree"], environ) == 0
+    subprocess.run(["git", "add", "doc.md"], cwd=repo, check=True)  # staged, not committed
+    (repo / "other.md").write_text("changed\n", encoding="utf-8")
+    assert cb.main(["--root", str(repo)], environ) == 2
+    assert "2 tracked file(s) that differ from HEAD" in capsys.readouterr().err
+    subprocess.run([*GIT, "commit", "-q", "--no-verify", "-am", "edit"], cwd=repo, check=True)
+    (repo / "untracked.md").write_text("Zorbl\n", encoding="utf-8")  # never added: not the tree's
+    assert cb.main(["--root", str(repo)], environ) == 0
 
 
 def test_negative_control_a_named_terms_file_that_cannot_be_read_fails_the_command(repo, tmp_path, capsys):
