@@ -4,7 +4,7 @@ Two train problems have an empty box and are left out, so the train split is 7,4
 
 The files are read from `EleutherAI/hendrycks_math` (MIT), a copy of the dataset: the authors' own repository on
 the hub, `hendrycks/competition_math`, was disabled after a copyright takedown notice from Art of Problem Solving
-dated 2025-01-02. Using this copy was a decision made knowing that.
+dated 2025-01-02.
 
 A problem's gold answer is the content of the last `\boxed{}` of its solution. The question is asked with an answer
 line, as GSM8K's is, and the gold conversation is the solution followed by that line, so a model trained on the
