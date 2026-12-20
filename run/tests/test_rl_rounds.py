@@ -487,6 +487,53 @@ class Dying(FakeTrainer):
         return super().begin(drop_zero=drop_zero, **given)
 
 
+def mixed_sampler(**kw):
+    """A GroupSampler on the scripted environment whose every group is mixed (each trains)."""
+    def calls(policy, attempt):
+        return [Call(prompt_ids=[1], completion_ids=[2], logprobs=[-0.1], model=policy.model, version=policy.version)]
+
+    return GroupSampler(scripted_env(calls), Curriculum([Task(0), Task(1)]), group_size=2, groups=2, **kw)
+
+
+def test_a_round_whose_parts_are_not_its_training_groups_in_draw_order_is_refused(tmp_path):
+    """The parts the training side reads must be the groups that train, in the order drawn: a sampler that lands one
+    of them without telling (here the first) fails the round before ROLLED is written."""
+    sampler = mixed_sampler()
+    collect = sampler.collect
+
+    def first_unlanded(step, policy, *, stop=None, on_group=None):
+        seen = []
+
+        def landed(group):
+            seen.append(group)
+            if len(seen) > 1:
+                on_group(group)
+
+        return collect(step, policy, stop=stop, on_group=landed)
+
+    sampler.collect = first_unlanded
+    folder = rd.Folder(tmp_path / "r", poll=0.01, timeout=5)
+    ro = rd.Rollouts(folder, sampler, FakeServer(), name="pol", served_dir=tmp_path / "s", log=lambda _: None)
+    adapter(folder.init / "adapter", b"w0")
+    (folder.init / "TRAINED").touch()
+    with pytest.raises(RuntimeError, match=r"the parts written \(1\) are not the groups that train \(2\)"):
+        ro.run(1)
+    assert not (folder.round(0) / "ROLLED").exists() and folder.stopped
+
+
+def test_episodes_are_kept_for_the_last_keep_episodes_rounds_only(tmp_path):
+    folder = rd.Folder(tmp_path / "r", poll=0.01, timeout=20)
+    ro = rd.Rollouts(folder, mixed_sampler(), FakeServer(), name="pol", served_dir=tmp_path / "s",
+                     keep_episodes=2, log=lambda _: None)
+    thread = threading.Thread(target=lambda: ro.run(4), daemon=True)
+    thread.start()
+    rd.train_rounds(folder, FakeTrainer(), rounds=4, lr=0.1, log=lambda _: None)
+    thread.join(timeout=20)
+    kept = [r for r in range(4) if (folder.round(r) / "episodes.jsonl").exists()]
+    assert kept == [2, 3]
+    assert len((folder.round(3) / "episodes.jsonl").read_text(encoding="utf-8").splitlines()) == 4  # 2 groups of 2
+
+
 def sampling_side(folder, tmp_path, *, draw=None):
     """Rollouts on the scripted environment (every group mixed), on a thread; `draw` replaces the curriculum's."""
     def calls(policy, attempt):
@@ -925,6 +972,8 @@ def test_a_null_run_on_cpu_moves_nothing(pg_kind, tmp_path, word_tokenizer, tiny
     assert not (tmp_path / "served" / "step_0000" / "manifest.json").exists()
     assert (tmp_path / "served" / "step_0000" / "adapter_model.safetensors").exists()
     assert after == before
+    assert all(json.loads((folder.round(r) / "step.json").read_text(encoding="utf-8"))["null"] is True
+               for r in range(3))  # each round's record says it was a null round
     served = [json.loads((folder.round(r) / "served.json").read_text(encoding="utf-8")) for r in range(3)]
     assert {s["name"] for s in served} == {"pol-s0000"}  # the same tensors keep the name they were served under
     unchanged = json.loads((folder.round(2) / "next.json").read_text(encoding="utf-8"))["unchanged_from"]

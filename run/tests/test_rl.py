@@ -428,6 +428,16 @@ def test_a_gated_round_made_part_by_part_and_refused_moves_nothing(trainer):
         update.add(rows[:1])
 
 
+def test_a_round_made_part_by_part_counts_the_rows_over_seq_len_it_leaves_out(trainer):
+    rows = rows_for(trainer, n=4)
+    long = rl.Row(list(range(4, 74)), [False] * 60 + [True] * 10, [-1.0] * 10, "t", 0.0, 9, 0.5)  # 70 > seq_len 64
+    update = trainer.begin()
+    update.add([*rows[:2], long])
+    update.add(rows[2:])
+    out = update.finish(lr=1e-2)
+    assert out["rows_too_long"] == 1 and out["longest_row"] == 70 and out["parts"] == 2
+
+
 def test_a_trainer_that_cannot_make_a_round_part_by_part_steps_on_its_whole_rows(pg_kind, tmp_path, word_tokenizer,
                                                                                   tiny_base, tiny_records):
     """Constant aggregation divides by every position, weighed or not: its round is held and stepped at the end

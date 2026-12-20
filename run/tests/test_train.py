@@ -300,6 +300,28 @@ def test_a_verdict_recorded_again_keeps_the_one_it_replaces(tmp_path, word_token
         rejudge(first["control_run"], reason="x")
 
 
+def test_pruning_keeps_the_newest_checkpoints_only(tmp_path):
+    folder = RunFolder.create(tmp_path / "run", {})
+    made = [tmp_path / "run" / "checkpoints" / f"step_{s}" for s in (10, 20, 30)]
+    for d in made:
+        d.mkdir(parents=True)
+    held = list(made)
+    Runner._prune(None, held, keep=1, folder=folder)  # its own state is not read
+    assert held == made[2:] and [d.exists() for d in made] == [False, False, True]
+    assert [e["path"] for e in folder.events() if e["kind"] == "checkpoint_removed"] == [str(d) for d in made[:2]]
+
+
+def test_a_run_whose_recorded_recipe_no_longer_has_its_digest_is_not_concluded(tmp_path):
+    recipe = rc.from_dict(variant())
+    folder = RunFolder.create(tmp_path / "run", {"recipe": {**recipe.to_dict(), "steps": 61},
+                                                 "recipe_digest": recipe.digest})
+    (folder.path / "checkpoints" / "final" / "artifact").mkdir(parents=True)
+    folder.event("checkpoint", step=60, final=True)
+    with pytest.raises(ValueError, match="no longer has the digest recorded beside it"):
+        Runner.conclude(folder.path)
+    assert [e["kind"] for e in folder.events()] == ["checkpoint"]  # nothing resumed
+
+
 def synthetic_run(path, *, control=False, learned=1.0, lr_off=None, non_finite=False) -> RunFolder:
     """A finished run's folder written by hand from VALID: a falling train loss at the schedule's rate at every step
     (`lr_off`: that step's rate is off it), and two held-out evaluations of 16 items whose losses fall by `learned`

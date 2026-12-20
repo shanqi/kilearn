@@ -57,6 +57,9 @@ def test_a_reader_skips_a_line_still_being_written(tmp_path):
         f.write('{"step": 1, "lo')  # the run is half way through its next line
     assert folder.metrics() == [{"step": 0, "loss": 1.0}]
     assert RunFolder(tmp_path / "missing").metrics() == []
+    with (tmp_path / "r" / rf.METRICS).open("a", encoding="utf-8") as f:
+        f.write('\n{"step": 2, "loss": 3.0}\n')  # a whole line after the broken one: the reader stops at the break
+    assert folder.metrics() == [{"step": 0, "loss": 1.0}]
 
 
 def test_status_takes_only_the_known_states(tmp_path):

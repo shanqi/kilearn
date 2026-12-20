@@ -323,7 +323,7 @@ def test_a_recipe_runs_from_plan_to_verdict_through_the_command_line(capsys, tmp
     plan = json.loads(out)
     assert code == 0 and plan["recipe"] == "tiny-copy" and plan["plan"]["steps"] == 4 and plan["plan"]["evaluations"]
     trained, out, _ = run(capsys, "train", recipe, "--out", tmp_path / "runs", "--name", "tiny")
-    assert trained in (0, 2) and out.startswith(f"run tiny: 4 steps on torch:cpu, writing {tmp_path / 'runs' / 'tiny'}")
+    assert trained == 2 and out.startswith(f"run tiny: 4 steps on torch:cpu, writing {tmp_path / 'runs' / 'tiny'}")
     assert f"final checkpoint: {tmp_path / 'runs' / 'tiny' / 'checkpoints' / 'final'}" in out
     # the command owns its process: the global generators were seeded from the recipe's seed (0) before the backend
     # was built, the run drew nothing from them, and the checkpoint holds exactly that state; the manifest says so
@@ -336,6 +336,8 @@ def test_a_recipe_runs_from_plan_to_verdict_through_the_command_line(capsys, tmp
                        weights_only=True)["rng"]
     assert state["python"] == random.Random(0).getstate()
     assert torch.equal(state["torch_cpu"], torch.Generator().manual_seed(0).get_state())
+    summary = json.loads((tmp_path / "runs" / "tiny" / "summary.json").read_text())
+    assert summary["verdict"]["verdict"] == "INCONCLUSIVE"  # 4 steps, too few to decide: train exits 2
     code, out, _ = run(capsys, "verdict", tmp_path / "runs" / "tiny", "--json")
     again = json.loads(out[out.index("{"):])
     assert again["steps"] == 4 and code == trained  # the verdict the run recorded, with train's exit status
