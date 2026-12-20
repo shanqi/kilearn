@@ -99,3 +99,37 @@ def test_written_points_load_as_the_recipes_they_name(tmp_path):
         again = rc.load(path)
         assert again == point.recipe and again.digest == point.recipe.digest
         assert index["points"][s.points.index(point)]["digest"] == again.digest
+
+
+def test_a_relative_path_a_sweep_sets_is_resolved_against_the_sweeps_folder(tmp_path):
+    """Not against wherever its points are written: each written point loads as the recipe, and digest, that
+    sweep.json names, and its data is the sweep folder's. The base recipe's own relative paths are its folder's."""
+    (tmp_path / "recipes").mkdir()
+    (tmp_path / "sweeps").mkdir()
+    warm = {**VALID, "params": {"kind": "lora", "targets": ["q_proj"], "rank": 8, "alpha": 16.0, "init": "a/init"}}
+    (tmp_path / "recipes" / "r.yaml").write_text(yaml.safe_dump(warm), encoding="utf-8")
+    (tmp_path / "sweeps" / "s.yaml").write_text(yaml.safe_dump(sweep(
+        recipe="../recipes/r.yaml", fixed={"controls": [], "data": "other/compiled", "params.init": "init/adapter"})),
+        encoding="utf-8")
+    assert rc.load(tmp_path / "recipes" / "r.yaml").params.init == str((tmp_path / "recipes" / "a" / "init").resolve())
+    s = sw.load(tmp_path / "sweeps" / "s.yaml")
+    written = sw.write(s, tmp_path / "out")
+    index = json.loads(written[-1].read_text("utf-8"))
+    for i, (point, path) in enumerate(zip(s.points, written[:-1])):
+        again = rc.load(path)
+        assert again == point.recipe and again.digest == point.recipe.digest == index["points"][i]["digest"]
+        assert again.data == str((tmp_path / "sweeps" / "other" / "compiled").resolve())
+        assert again.params.init == str((tmp_path / "sweeps" / "init" / "adapter").resolve())
+        assert again.base == str((tmp_path / "recipes" / "base" / "artifact").resolve())
+    kept = sw.from_dict(sweep(fixed={"data": "other/compiled"}), base=lora_base())  # no folder: as written
+    assert {p.recipe.data for p in kept.points} == {"other/compiled"}
+
+
+def test_resolved_resolves_relative_paths_and_keeps_absolute_ones(tmp_path):
+    recipe = rc.from_dict({**VALID, "base": "/abs/base", "params": {"kind": "lora", "targets": ["q_proj"], "rank": 8,
+                                                                    "alpha": 16.0, "init": "a/init"}})
+    out = rc.resolved(recipe, tmp_path)
+    assert out.base == "/abs/base" and out.data == str((tmp_path / "data" / "compiled").resolve())
+    assert out.params.init == str((tmp_path / "a" / "init").resolve())
+    (tmp_path / "r.yaml").write_text(yaml.safe_dump(recipe.to_dict()), encoding="utf-8")
+    assert rc.load(tmp_path / "r.yaml") == out

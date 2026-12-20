@@ -983,12 +983,13 @@ module kilearn_run.recipe
   from_record: def kilearn_run.recipe.from_record(data: 'Mapping') -> 'Recipe'
   load: def kilearn_run.recipe.load(path: 'str | Path') -> 'Recipe'
   register_signal_kind: def kilearn_run.recipe.register_signal_kind(name: 'str', *, by: 'str', trains_on: 'str | None' = None) -> 'None'
+  resolved: def kilearn_run.recipe.resolved(recipe: 'Recipe', root: 'str | Path') -> 'Recipe'
   signal_kinds: def kilearn_run.recipe.signal_kinds() -> 'dict[str, str]'
   trains_on: def kilearn_run.recipe.trains_on(kind: 'str') -> 'str | None'
   with_overrides: def kilearn_run.recipe.with_overrides(recipe: 'Recipe', overrides: 'Mapping[str, Any]') -> 'Recipe'
 
 module kilearn_run.recipe.sweep
-  from_dict: def kilearn_run.recipe.sweep.from_dict(data: 'Mapping', *, base: 'rc.Recipe') -> 'Sweep'
+  from_dict: def kilearn_run.recipe.sweep.from_dict(data: 'Mapping', *, base: 'rc.Recipe', root: 'str | Path | None' = None) -> 'Sweep'
   load: def kilearn_run.recipe.sweep.load(path: 'str | Path') -> 'Sweep'
   write: def kilearn_run.recipe.sweep.write(sweep: 'Sweep', out_dir: 'str | Path') -> 'list[Path]'
 

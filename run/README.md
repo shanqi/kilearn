@@ -105,7 +105,9 @@ points:                                                # fields that move togeth
 ```
 
 Nothing is defaulted: a sweep with neither a grid nor points is refused, and so is a point that sets no field,
-repeats another, or sets a field the sweep fixes.
+repeats another, or sets a field the sweep fixes. A relative `base`, `data` or `params.init` that a sweep sets is
+resolved against the sweep's folder (`recipe.resolved`, as `recipe.load` resolves a recipe's against its own), so a
+point written anywhere loads as the recipe, and digest, that sweep.json names.
 
 ## The run folder (`kilearn_run.run`)
 
