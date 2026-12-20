@@ -29,8 +29,9 @@ written as asterisks, so the output never holds a term.
 
 A word matches case-insensitively, either as a whole token or, for `substring`, anywhere inside a token. A token is
 a maximal run of ASCII letters and digits (so `_`, `-`, `'` and `/` separate tokens), and each part of a run split
-where a lower-case letter meets an upper-case one or a letter meets a digit (`NameVoice`, `name2`). A name joined to
-other lower-case letters (`namevoice`) is not found by a token word; a short name is a token word because, as a
+where a lower-case letter meets an upper-case one or a letter meets a digit (`NameTool`, `name2`). A token word
+also matches with one trailing `s` (`names`: a plural, or a possessive written without its apostrophe). A name joined
+to other lower-case letters (`nametool`) is not found by a token word; a short name is a token word because, as a
 substring, it would match ordinary words.
 
 A third-party file that a NOTICE.json pins by name and sha256 is skipped while its bytes match the pin; a changed
@@ -137,7 +138,7 @@ class Scanner:
     def _token_hits(self, token: str) -> list[str]:
         if token not in self._seen:  # tokens repeat; each distinct one is looked up once
             hits = []
-            label = self.terms.token.get(token)
+            label = self.terms.token.get(token) or (self.terms.token.get(token[:-1]) if token.endswith("s") else None)
             if label:
                 hits.append(label)
             hits += [label for word, label in self.terms.substring.items() if word in token]

@@ -40,7 +40,7 @@ def test_each_screen_in_order(screen):
 
 
 def test_skeleton_masks_what_varies_and_keeps_protected_words():
-    s = ko.skeleton("Email sam@x.io the $1,200 invoice INV-2041 by Jan 5, 9:30 am, call +1 415 555 0101, "
+    s = ko.skeleton("Email sam@example.com the $1,200 invoice INV-2041 by Jan 5, 9:30 am, call +1 415 555 0101, "
                     "see https://a.b/c and \"the deck\" with Juniper Hall", entities=["Sam"])
     assert s == ("email <email> the <currency> invoice <code> by <date>, <time>, call <phone>, see <url> and <quote> "
                  "with <entity>")

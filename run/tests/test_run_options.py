@@ -108,7 +108,7 @@ def test_run_options_are_refused_by_name(options, says):
 
 
 def test_keep_every_recomputes_exactly_the_layers_the_old_lever_did():
-    """A downstream lever "keep every K-th layer" turned every layer's checkpointing on, then off for layers 0, K,
+    """The setting "keep every K-th layer" turned every layer's checkpointing on, then off for layers 0, K,
     2K, ... (i % K != 0 recomputes), counting transformers' GradientCheckpointingLayers in module order;
     `recompute: {keep_every: K}` recomputes exactly those."""
     from transformers.modeling_layers import GradientCheckpointingLayer

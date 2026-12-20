@@ -74,8 +74,10 @@ def test_a_clean_tree_passes(repo, terms):
 @pytest.mark.parametrize("line, column", [
     ("Zorbl wrote this.", 1),            # case-insensitive
     ("see zorbl's notes", 5),            # an apostrophe ends the token
+    ("the zorbls pair", 5),              # one trailing s: a plural, or a possessive without its apostrophe
+    ("ZORBLS and more", 1),              # the same, in capitals
     ("path/zorbl_data/x", 6),            # so do _ and /
-    ("the ZorblVoice demo", 5),          # joined to a capitalised word (the run's column)
+    ("the ZorblTool demo", 5),          # joined to a capitalised word (the run's column)
     ("zorbl2 and more", 1),              # joined to a number
     ("see API2Zorbl", 5),                # a run of capitals, a number, then the name
 ])
@@ -85,7 +87,7 @@ def test_negative_control_a_planted_name_fails(repo, terms, line, column):
 
 
 def test_a_token_word_does_not_match_inside_a_longer_token(repo, terms):
-    _track(repo, "doc.md", "zorblite and azorbl\n")
+    _track(repo, "doc.md", "zorblite and azorbl and zorblss and zorbless\n")  # one trailing s, no more
     assert cb.check(repo, terms) == []
 
 

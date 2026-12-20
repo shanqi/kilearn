@@ -269,7 +269,7 @@ def test_a_step_under_a_positions_budget_holds_the_rows_of_the_step_without_one(
 
 
 def test_the_same_data_compiled_from_another_folder_has_the_same_digest(word_tokenizer, tmp_path):
-    # until 2026-12-05 (the downstream project's dataset/1 schema) the tokenizer's folder was part of the digest: the
+    # until 2026-12-05 (an earlier schema) the tokenizer's folder was part of the digest: the
     # same data compiled on a Mac and on the cluster had two digests, and so did the lineage of every checkpoint
     # trained on it
     import shutil
