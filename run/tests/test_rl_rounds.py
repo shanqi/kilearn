@@ -453,6 +453,26 @@ def test_null_rounds_zero_advantages_and_a_refused_round_stops_the_run(tmp_path)
     assert not (folder2.round(1) / "TRAINED").exists()
 
 
+def test_a_null_run_on_a_recipe_with_weight_decay_is_refused_before_anything_is_written(tmp_path):
+    """A null round's rows keep their weight with every advantage zero, so each LoRA parameter has a zero gradient,
+    not none, and AdamW's decoupled decay still moves it: the null run would read as the pipeline moving the policy
+    with nothing to learn. The same trainer trains a run that is not null."""
+    from kilearn_run import recipe as rc
+    from kilearn_run.testing import variant
+
+    tr = FakeTrainer()
+    tr.recipe = rc.from_dict(variant(optimizer__weight_decay=0.01))
+    folder = rd.Folder(tmp_path / "null", poll=0.01, timeout=5)
+    rolled(folder, 0, [row(0)])
+    with pytest.raises(ValueError, match=r"weight decay \(0.01\).*optimizer.weight_decay 0"):
+        rd.train_rounds(folder, tr, rounds=1, lr=0.1, null=True, log=lambda _: None)
+    assert not folder.init.exists() and not tr.steps and not folder.stopped
+    folder = rd.Folder(tmp_path / "trained", poll=0.01, timeout=5)
+    rolled(folder, 0, [row(0)])
+    rd.train_rounds(folder, tr, rounds=1, lr=0.1, log=lambda _: None)
+    assert len(tr.steps) == 1
+
+
 class Dying(FakeTrainer):
     """A FakeTrainer whose round `at` fails as it begins."""
 

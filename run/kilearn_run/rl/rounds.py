@@ -607,7 +607,8 @@ def train_rounds(folder: Folder, trainer, *, rounds: int, lr: float, schedule: M
     saved: what the overlap leaves of training). `schedule` ({"warmup", "floor", "rounds"}): round n trains at
     cosine_lr(made, rounds, lr, ...), `made` the updates before it, over the schedule's "rounds" when given, else the
     run's; None: one rate.
-    `null` zeroes every advantage (the adapter must not move). `refused` are the exceptions with which the trainer
+    `null` zeroes every advantage (the adapter must not move): a trainer whose recipe has weight decay is refused, as
+    AdamW's decay moves the adapter with every gradient zero. `refused` are the exceptions with which the trainer
     refuses a round: the round is marked REFUSED, the run stops, and it is raised. None, the default, takes the
     trainer's own (`trainer.refusals`: an RLTrainer's are kilearn.loop.MismatchRefused, its mismatch gate's); () none.
     Any other error that ends this side writes FAILED and STOP (Folder.fail) before it goes on, so the sampling side
@@ -644,6 +645,10 @@ def train_rounds(folder: Folder, trainer, *, rounds: int, lr: float, schedule: M
                          "ppo form (its clip) or the masked form (its band)")
     if soup_every is not None:
         checkpoint_rounds([], soup_every)  # a bad interval is refused before anything runs
+    decay = getattr(getattr(getattr(trainer, "recipe", None), "optimizer", None), "weight_decay", 0.0)
+    if null and decay:
+        raise ValueError(f"a null run must not move the adapter, and AdamW's decoupled weight decay ({decay}) moves "
+                         "it with every advantage zero: give the null run's recipe optimizer.weight_decay 0")
     refusals = tuple(getattr(trainer, "refusals", ())) if refused is None else tuple(refused)
     _starts_empty(folder, "training", resume)
     marked: list[BaseException] = []  # a refusal this side marked REFUSED: the run ended, nothing died
