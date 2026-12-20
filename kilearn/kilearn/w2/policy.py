@@ -392,9 +392,7 @@ def sample_groups(model: nn.Module, prompts: Sequence[torch.Tensor], rows: int, 
         start[g * rows:(g + 1) * rows, width - len(prompt):] = prompt
         seen[g * rows:(g + 1) * rows, width - len(prompt):] = 1
     padded = not bool(seen.all())  # prompts of one length need no mask, and get none
-    modes = [(module, module.training) for module in model.modules()]
-    model.eval()
-    try:
+    with km.in_mode(model, training=False):
         generator = torch.Generator(device=device).manual_seed(seed)
         drawn, record = [], []
         ended = torch.zeros(len(start), dtype=torch.bool, device=device)
@@ -443,9 +441,6 @@ def sample_groups(model: nn.Module, prompts: Sequence[torch.Tensor], rows: int, 
                 seen = torch.cat([seen, torch.ones_like(token)], dim=1)
                 out = model(input_ids=token, past_key_values=out.past_key_values, use_cache=True,
                             **({"attention_mask": seen} if padded else {}))
-    finally:
-        for module, training in modes:
-            module.training = training
     drawn, record, batches = torch.cat(drawn, dim=1), torch.cat(record, dim=1), []
     for g, prompt in enumerate(prompts):
         mine, n = slice(g * rows, (g + 1) * rows), len(prompt)
@@ -652,14 +647,9 @@ def _moved(batch: ks.Batch, device) -> ks.Batch:
 @torch.no_grad()
 def _logits(model: nn.Module, precision: str, batch: ks.Batch) -> torch.Tensor:
     """The model's logits for a batch, in evaluation mode under its own precision contract."""
-    modes = [(module, module.training) for module in model.modules()]
-    model.eval()
-    try:
+    with km.in_mode(model, training=False):
         with kp.compute(precision, model, onboard.fp32_modules(model, precision), onboard.lowered(model, precision)):
             return loop._logits(model, batch)
-    finally:
-        for module, training in modes:
-            module.training = training
 
 
 # A row longer than READ_WHOLE positions is read with the vocabulary's logits held READ_SLICE positions at a time: four
@@ -679,9 +669,7 @@ def _sliced_logits(model: nn.Module, precision: str, batch: ks.Batch, positions:
         kept["hidden"] = inputs[0]
         return (inputs[0][:, :1],)
 
-    modes = [(module, module.training) for module in model.modules()]
-    model.eval()
-    try:
+    with km.in_mode(model, training=False):
         with torch.no_grad(), kp.compute(precision, model, onboard.fp32_modules(model, precision),
                                          onboard.lowered(model, precision)):
             handle = head.register_forward_pre_hook(later)
@@ -692,9 +680,6 @@ def _sliced_logits(model: nn.Module, precision: str, batch: ks.Batch, positions:
             hidden = kept.pop("hidden")
             for start in range(0, hidden.shape[1], positions):
                 yield start, min(start + positions, hidden.shape[1]), head(hidden[:, start:start + positions])
-    finally:
-        for module, training in modes:
-            module.training = training
 
 
 def read_logprobs(model: nn.Module, precision: str, batch: ks.Batch) -> torch.Tensor:

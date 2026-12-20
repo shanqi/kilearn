@@ -20,6 +20,7 @@ from torch import nn
 
 from kilearn import loop
 from kilearn import manifest as mf
+from kilearn import model as km
 from kilearn import onboard
 from kilearn import params as kp
 from kilearn import signals as ks
@@ -41,14 +42,9 @@ def targets(model: nn.Module, batch: ks.Batch, *, k: int, temperature: float, pr
             or not math.isfinite(temperature) or temperature <= 0):
         raise ValueError("a teacher temperature must be a finite positive number")
     kp.assert_realized(model, precision)
-    modes = [(module, module.training) for module in model.modules()]
-    model.eval()
-    try:
-        with kp.compute(precision, model, onboard.fp32_modules(model, precision), onboard.lowered(model, precision)):
-            logits = loop._logits(model, batch)
-    finally:
-        for module, training in modes:
-            module.training = training
+    with km.in_mode(model, training=False), kp.compute(precision, model, onboard.fp32_modules(model, precision),
+                                                       onboard.lowered(model, precision)):
+        logits = loop._logits(model, batch)
     logp = torch.log_softmax(logits.float() / temperature, dim=-1)
     if k > logp.shape[-1]:
         raise ValueError(f"k={k} exceeds the vocabulary of {logp.shape[-1]}")

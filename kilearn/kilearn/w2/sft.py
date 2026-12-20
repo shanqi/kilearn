@@ -176,11 +176,9 @@ def evaluate(model: nn.Module, precision: str, chat: ChatRows, teacher: kt.Store
     for each part, and each row's own sums (`per_row`). The KL is the bucketed forward KL the run trains on, without its T² or its mixing weight.
     On a mesh each rank scores every `world`-th row of the rows in order of length, and a row's sums are taken over
     the ranks: every rank returns the same record."""
-    modes = [(module, module.training) for module in model.modules()]
-    model.eval()
     signal, order = ks.ForwardKL(teacher.temperature), chat.length.argsort(stable=True)  # rows of a length together
     kl, ce, count = (torch.zeros(len(order), dtype=torch.float64) for _ in range(3))
-    try:
+    with km.in_mode(model, training=False):
         mine, real = order, len(order)
         if mesh is not None:
             # A forward of a sharded model is a collective: every rank must run the same number of passes. A rank
@@ -198,9 +196,6 @@ def evaluate(model: nn.Module, precision: str, chat: ChatRows, teacher: kt.Store
             kl[own] = (signal.loss(sparse[teacher.temperature], batch) * mask).cpu().double().sum(1)[:len(own)]
             ce[own] = (-logprobs * mask).cpu().double().sum(1)[:len(own)]
             count[own] = mask.cpu().double().sum(1)[:len(own)]
-    finally:
-        for module, training in modes:
-            module.training = training
     if mesh is not None:
         kl, ce, count = (kmesh.total(sums, mesh) for sums in (kl, ce, count))
 

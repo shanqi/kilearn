@@ -20,7 +20,7 @@ import torch
 from torch import nn
 
 from kilearn import adapters as ka
-from kilearn import loop, onboard, params as kp
+from kilearn import loop, model as km, onboard, params as kp
 from kilearn.signals import Batch
 
 __all__ = ["logprobs_of", "sample", "student_logprobs", "with_fields"]
@@ -40,9 +40,7 @@ def sample(model: nn.Module, prompts: torch.Tensor, max_new_tokens: int, *, seed
     if ka.bank_modules(model):
         raise ValueError("the reference sampler does not route an adapter bank: export the slot and attach it, or "
                          "sample the bare base")
-    was_training = model.training
-    model.eval()
-    try:
+    with km.in_mode(model, training=False):
         g = torch.Generator(device=prompts.device).manual_seed(seed)
         seqs = prompts.clone()
         with kp.compute(precision, model, onboard.fp32_modules(model, precision),
@@ -63,8 +61,6 @@ def sample(model: nn.Module, prompts: torch.Tensor, max_new_tokens: int, *, seed
         return Batch(input_ids, labels, loss_mask,
                      {"sampler_logprobs": logprobs_of(model, batch, precision=precision, temperature=temperature),
                       "sampler_temperature": torch.full((len(seqs),), float(temperature), device=seqs.device)})
-    finally:
-        model.train(was_training)
 
 
 @torch.no_grad()
@@ -76,12 +72,8 @@ def logprobs_of(model: nn.Module, batch: Batch, *, params: kp.Whole = kp.Full(),
     `temperature` is the sampler's: 1 scores the policy itself; the value a rollout sampled at reproduces the
     distribution it drew from.
     """
-    was_training = model.training
-    model.eval()
-    try:
+    with km.in_mode(model, training=False):
         return loop.token_logprobs(model, batch, params=params, precision=precision, temperature=temperature)
-    finally:
-        model.train(was_training)
 
 
 def student_logprobs(batch: Batch) -> torch.Tensor:

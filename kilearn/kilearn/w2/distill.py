@@ -206,10 +206,8 @@ def evaluate(model: nn.Module, precision: str, rows: torch.Tensor, teacher: ks.T
     """Held-out teacher KL at the targets' temperature and CE at temperature 1, each a mean over every position, in
     evaluation mode. The KL is the bucketed forward KL the run trains on, without its T² or its mixing weight.
     On a mesh each rank scores its share of the rows and the sums are taken over the ranks."""
-    modes = [(module, module.training) for module in model.modules()]
-    model.eval()
     kl_signal, kl, ce, count = ks.ForwardKL(teacher.temperature), 0.0, 0.0, 0
-    try:
+    with km.in_mode(model, training=False):
         mine = torch.arange(len(rows)) if mesh is None else kmesh.share(torch.arange(len(rows)), mesh)
         for i in range(0, len(mine), batch_rows):
             index = mine[i:i + batch_rows]
@@ -218,9 +216,6 @@ def evaluate(model: nn.Module, precision: str, rows: torch.Tensor, teacher: ks.T
             kl += float(kl_signal.loss(sparse[teacher.temperature], batch).cpu().double().sum())
             ce += float(-logprobs.cpu().double().sum())
             count += logprobs.numel()
-    finally:
-        for module, training in modes:
-            module.training = training
     if mesh is not None:
         kl, ce, count = (float(v) for v in kmesh.total([kl, ce, count], mesh))
     return {"held_out_kl": kl / count, "held_out_ce": ce / count}

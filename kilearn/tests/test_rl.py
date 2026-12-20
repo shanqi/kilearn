@@ -393,6 +393,33 @@ def test_the_step_reports_the_weight_the_ratio_band_excluded(model):
     assert metrics.masked == {"pg": float(batch.loss_mask[:2].sum())} == {"pg": 12.0} and metrics.weight == {"pg": 24.0}
 
 
+def test_every_evaluation_mode_scorer_puts_back_each_modules_own_mode(model):
+    """Sampling, scoring, a teacher's targets and a fingerprint run the model in evaluation mode and then put every
+    module's own mode back: a part the caller keeps in evaluation mode while the rest trains stays there. The rollout
+    used to restore with model.train(was_training), which sets every module to the top's mode."""
+    from kilearn import fingerprint as fp
+    from kilearn import model as km
+    from kilearn import teacher as kt
+
+    model.train()
+    model.model.layers[0].eval()  # a caller keeps one part in evaluation mode
+    modes = lambda: {name: m.training for name, m in model.named_modules()}
+    before = modes()
+    ids = torch.randint(0, VOCAB, (1, 6), generator=torch.Generator().manual_seed(0))
+    batch = ks.Batch(ids[:, :-1], ids[:, 1:], torch.ones(1, 5, dtype=torch.bool))
+    kr.logprobs_of(model, batch)
+    assert modes() == before
+    kr.sample(model, ids[:, :3], max_new_tokens=2, seed=0)
+    assert modes() == before
+    kt.targets(model, batch, k=2, temperature=1.0)
+    fp.compute(model, ids)
+    assert modes() == before and model.training and not model.model.layers[0].training
+    with pytest.raises(RuntimeError, match="inside"), km.in_mode(model, training=False):
+        assert not any(modes().values())
+        raise RuntimeError("inside")
+    assert modes() == before  # put back when the body raises too
+
+
 @pytest.mark.parametrize("aggregation", ["token", "sequence", "constant"])
 def test_masked_over_weight_is_the_share_the_band_took_out_under_every_aggregation(model, aggregation):
     """masked / weight is the share of the signal's weight the ratio band took out: 1.0 when it took every response
