@@ -113,7 +113,7 @@ module kilearn.data
   ConsentRefused: class kilearn.data.ConsentRefused(ValueError)(code: 'str', detail: 'str')
   DataExhausted: class kilearn.data.DataExhausted(RuntimeError)
   DropLimitExceeded: class kilearn.data.DropLimitExceeded(RuntimeError)
-  ShardStream: class kilearn.data.ShardStream(object)(compiled_dir: 'Path', batch_size: 'int', seed: 'int', start: 'int' = 0, max_drops: 'int' = 0, drops: 'Counter' = <factory>, epochs: 'int | None' = None, pack: 'bool' = False, slots: 'Mapping[str, int] | None' = None, evaluation: 'bool' = False, model_manifest: 'Mapping | None' = None, records: 'Sequence[dict] | None' = None, now: 'datetime | None' = None, purpose: 'str | None' = None, policy: 'Policy | None' = None) -> None
+  ShardStream: class kilearn.data.ShardStream(object)(compiled_dir: 'Path', batch_size: 'int', seed: 'int', start: 'int' = 0, epochs: 'int | None' = None, pack: 'bool' = False, slots: 'Mapping[str, int] | None' = None, evaluation: 'bool' = False, model_manifest: 'Mapping | None' = None, records: 'Sequence[dict] | None' = None, now: 'datetime | None' = None, purpose: 'str | None' = None, policy: 'Policy | None' = None) -> None
   TokenStream: class kilearn.data.TokenStream(object)(sequences: 'Sequence[Sequence[int]]', seq_len: 'int', batch_size: 'int', seed: 'int', start: 'int' = 0, max_drops: 'int' = 0, drops: 'Counter' = <factory>, epochs: 'int | None' = None) -> None
   permutation: def kilearn.data.permutation(n: 'int', seed: 'int', epoch: 'int') -> 'torch.Tensor'
 

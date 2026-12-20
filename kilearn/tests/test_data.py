@@ -72,6 +72,23 @@ def test_a_bounded_stream_ends_loudly_instead_of_cycling():
         next(stream)
 
 
+def test_the_sequences_a_bounded_stream_ends_on_that_fill_no_batch_are_counted():
+    """10 sequences in batches of 4: two full batches, and the last 2 sequences fill none. They are not trained, as
+    before, and no longer vanish uncounted: the stream and its DataExhausted say how many."""
+    stream = kd.TokenStream(sequences(10), seq_len=16, batch_size=4, seed=0, epochs=1)
+    assert [len(next(stream).input_ids) for _ in range(2)] == [4, 4] and stream.unbatched == 0
+    with pytest.raises(kd.DataExhausted, match="last 2 sequence"):
+        next(stream)
+    assert stream.unbatched == 2 and stream.position == 10 and not stream.drops
+    with pytest.raises(kd.DataExhausted, match="1 epoch"):  # the end stays loud
+        next(stream)
+    even = kd.TokenStream(sequences(8), seq_len=16, batch_size=4, seed=0, epochs=1)  # negative control: none left
+    next(even), next(even)
+    with pytest.raises(kd.DataExhausted) as end:
+        next(even)
+    assert even.unbatched == 0 and "not trained" not in str(end.value)
+
+
 def test_resume_state_carries_the_drop_count_so_the_budget_continues():
     """Resume state is (position, drops): passed back, the budget continues; dropped on the floor, it restarts."""
     from collections import Counter
