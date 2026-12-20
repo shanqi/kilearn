@@ -77,7 +77,7 @@ def test_a_clean_tree_passes(repo, terms):
     ("the zorbls pair", 5),              # one trailing s: a plural, or a possessive without its apostrophe
     ("ZORBLS and more", 1),              # the same, in capitals
     ("path/zorbl_data/x", 6),            # so do _ and /
-    ("the ZorblVoice demo", 5),          # joined to a capitalised word (the run's column)
+    ("the ZorblTool demo", 5),          # joined to a capitalised word (the run's column)
     ("zorbl2 and more", 1),              # joined to a number
     ("see API2Zorbl", 5),                # a run of capitals, a number, then the name
 ])
