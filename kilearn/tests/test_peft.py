@@ -191,6 +191,42 @@ def test_what_does_not_fit_is_refused_before_anything_is_copied(adapter, tmp_pat
         peft.load(ck.load(tmp_path / "base")[0], tmp_path / "served", names=NAMES)
 
 
+def test_load_refuses_a_folder_whose_tensors_are_narrower_than_its_config_says(adapter, tmp_path):
+    """A folder whose config says r=4 and whose tensors are rank 1 is refused before anything is copied: copy_ would
+    broadcast the one row (or column) into all four, and the live adapter would load a different adapter silently."""
+    from safetensors.torch import save_file
+
+    peft.export(adapter, tmp_path / "served", names=NAMES)
+    model = fresh(tmp_path)
+    before = {n: t.clone() for n, t in ka.adapter_state(model).items()}
+    whole = load_file(str(tmp_path / "served" / peft.WEIGHTS_FILE))
+    (tmp_path / "rank1").mkdir()
+    (tmp_path / "rank1" / peft.CONFIG_FILE).write_text(
+        (tmp_path / "served" / peft.CONFIG_FILE).read_text(encoding="utf-8"), encoding="utf-8")
+    save_file({n: (t[:1] if ".lora_A." in n else t[:, :1]).contiguous() for n, t in whole.items()},
+              str(tmp_path / "rank1" / peft.WEIGHTS_FILE))
+    with pytest.raises(ValueError, match="shape"):
+        peft.load(model, tmp_path / "rank1", names=NAMES)
+    assert all(torch.equal(t, before[n]) for n, t in ka.adapter_state(model).items())
+    peft.load(model, tmp_path / "served", names=NAMES)  # negative control: the folder at its own rank loads
+
+
+def test_export_refuses_an_adapter_with_per_module_ranks(tmp_path):
+    """One `r` in the config cannot describe tensors of several ranks: a PEFT loader would read them at the wrong
+    scale, or refuse them, so export refuses first and writes nothing."""
+    ck.save(km.build(tiny_config(), seed=0), tmp_path / "base", precision="fp32")
+    model, manifest = ck.load(tmp_path / "base")
+    ka.LoRA(TARGETS, rank=4, alpha=8.0, overrides=(ka.Override("layers.0.*", 8, 16.0),)).apply(model)
+    ka.save(model, tmp_path / "mixed", base_manifest=manifest, precision="fp32")
+    with pytest.raises(ValueError, match="per-module ranks"):
+        peft.export(tmp_path / "mixed", tmp_path / "served")
+    assert not (tmp_path / "served").exists()
+    model, _ = ck.load(tmp_path / "base")  # negative control: the same adapter at one rank goes out
+    ka.LoRA(TARGETS, rank=4, alpha=8.0).apply(model)
+    ka.save(model, tmp_path / "plain", base_manifest=manifest, precision="fp32")
+    assert peft.export(tmp_path / "plain", tmp_path / "served")["rank"] == 4
+
+
 def peft_folders(tmp_path, n=3, near=1e-2):
     """`n` PEFT folders of one run: each the last moved a little."""
     out, state = [], tensors(0)

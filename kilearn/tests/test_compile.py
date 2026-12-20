@@ -429,6 +429,25 @@ def test_packing_fills_rows_with_whole_examples_and_pads_into_its_own_segment(qw
         next(kd.ShardStream(c["dir"], batch_size=1, seed=1, slots={"p_nobody": 1}, purpose="personal_training", records=rs, now=NOW))
 
 
+def test_packing_puts_two_examples_that_fill_a_row_exactly_into_one_row(qwen, tmp_path):
+    """The packing fit is `<= seq_len`: two examples whose lengths add up to exactly the row's width share it. The
+    width is set to the stream's first two examples' lengths together; one token less, and they take a row each."""
+    rs = bundle()
+    _twin_session(rs, "se_other", text_suffix=" Different this time.")
+    _long_session(rs)
+    c = compiled(qwen, rs, tmp_path, seq_len=512)
+    rows = []
+    for spare in (0, -1):
+        stream = kd.ShardStream(c["dir"], batch_size=1, seed=1, pack=True, purpose="personal_training", records=rs,
+                                now=NOW)
+        stream.seq_len = sum(len(stream._row(stream._at(i))[0]) for i in (0, 1)) + spare
+        batch = next(stream)
+        rows.append((len(set(batch.fields["segment_ids"][0].tolist())), batch.input_ids.shape[1], stream.seq_len))
+    (together, width, fit), (apart, _, _) = rows
+    assert (together, width + 1) == (2, fit)  # both examples, no padding: the row (inputs and the last label) is full
+    assert apart == 1  # negative control: one token less and the second example opens the next batch
+
+
 def test_a_model_trains_from_the_compiled_set_and_its_artifact_binds_to_the_codec(qwen, gemma, tmp_path, monkeypatch):
     # CI memory. With the model's own vocabulary (248,077 tokens: the set uses Qwen's chat-control tokens, at the top
     # of it, so the vocabulary cannot shrink), each save fingerprints 64 probes of 33 tokens over every logit: about
