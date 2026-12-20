@@ -647,9 +647,9 @@ def _moved(batch: ks.Batch, device) -> ks.Batch:
 @torch.no_grad()
 def _logits(model: nn.Module, precision: str, batch: ks.Batch) -> torch.Tensor:
     """The model's logits for a batch, in evaluation mode under its own precision contract."""
-    with km.in_mode(model, training=False):
-        with kp.compute(precision, model, onboard.fp32_modules(model, precision), onboard.lowered(model, precision)):
-            return loop._logits(model, batch)
+    with km.in_mode(model, training=False), kp.compute(precision, model, onboard.fp32_modules(model, precision),
+                                                       onboard.lowered(model, precision)):
+        return loop._logits(model, batch)
 
 
 # A row longer than READ_WHOLE positions is read with the vocabulary's logits held READ_SLICE positions at a time: four
@@ -669,17 +669,16 @@ def _sliced_logits(model: nn.Module, precision: str, batch: ks.Batch, positions:
         kept["hidden"] = inputs[0]
         return (inputs[0][:, :1],)
 
-    with km.in_mode(model, training=False):
-        with torch.no_grad(), kp.compute(precision, model, onboard.fp32_modules(model, precision),
-                                         onboard.lowered(model, precision)):
-            handle = head.register_forward_pre_hook(later)
-            try:
-                model(input_ids=batch.input_ids)
-            finally:
-                handle.remove()
-            hidden = kept.pop("hidden")
-            for start in range(0, hidden.shape[1], positions):
-                yield start, min(start + positions, hidden.shape[1]), head(hidden[:, start:start + positions])
+    with km.in_mode(model, training=False), torch.no_grad(), kp.compute(
+            precision, model, onboard.fp32_modules(model, precision), onboard.lowered(model, precision)):
+        handle = head.register_forward_pre_hook(later)
+        try:
+            model(input_ids=batch.input_ids)
+        finally:
+            handle.remove()
+        hidden = kept.pop("hidden")
+        for start in range(0, hidden.shape[1], positions):
+            yield start, min(start + positions, hidden.shape[1]), head(hidden[:, start:start + positions])
 
 
 def read_logprobs(model: nn.Module, precision: str, batch: ks.Batch) -> torch.Tensor:
