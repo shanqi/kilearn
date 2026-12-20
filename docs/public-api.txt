@@ -315,7 +315,7 @@ module kilearn.routing
 module kilearn.signals
   AVOID: str = 'avoid_slot'
   Batch: class kilearn.signals.Batch(object)(input_ids: 'torch.Tensor', labels: 'torch.Tensor', loss_mask: 'torch.Tensor', fields: 'Mapping[str, torch.Tensor]' = <factory>, teacher: 'Teacher | None' = None) -> None
-  ClosedSet: class kilearn.signals.ClosedSet(object)(smoothing: 'float' = 0.0, avoid: 'float' = 0.0) -> None
+  ClosedSet: class kilearn.signals.ClosedSet(object)(smoothing: 'float' = 0.0, avoid: 'float' = 0.0, avoid_floor: 'float' = 0.0) -> None
     .excluded(self, token_logprobs, batch: 'Batch') -> 'torch.Tensor'
     .loss(self, student: 'Sparse', batch: 'Batch') -> 'torch.Tensor'
     .required_fields: property
@@ -978,7 +978,7 @@ module kilearn_run.recipe
   RecipeError: class kilearn_run.recipe.RecipeError(ValueError)
   SIGNAL_KINDS: tuple = ('ce', 'pair', 'soft', 'closed_set')
   ScheduleSpec: class kilearn_run.recipe.ScheduleSpec(object)(kind: 'str', warmup_steps: 'int', min_lr_ratio: 'float') -> None
-  SignalSpec: class kilearn_run.recipe.SignalSpec(object)(kind: 'str', beta: 'float | None' = None, ce: 'float | None' = None, smoothing: 'float | None' = None, avoid: 'float | None' = None, coefficient: 'float | None' = None) -> None
+  SignalSpec: class kilearn_run.recipe.SignalSpec(object)(kind: 'str', beta: 'float | None' = None, ce: 'float | None' = None, smoothing: 'float | None' = None, avoid: 'float | None' = None, avoid_floor: 'float | None' = None, coefficient: 'float | None' = None) -> None
   from_dict: def kilearn_run.recipe.from_dict(data: 'Mapping') -> 'Recipe'
   from_record: def kilearn_run.recipe.from_record(data: 'Mapping') -> 'Recipe'
   load: def kilearn_run.recipe.load(path: 'str | Path') -> 'Recipe'

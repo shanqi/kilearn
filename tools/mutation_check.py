@@ -654,6 +654,8 @@ MUTATIONS = [
      "            out = out + self.avoid * torch.where(on, -keep, 0.0)", "            out = out + self.avoid * -keep"),
     ("closed set: a label outside the candidates is trained", "kilearn/signals.py",
      "        if bool((hit.sum(-1)[mask] != 1).any()):", "        if False:"),
+    ("closed set: the avoided candidate's floor is not applied", "kilearn/signals.py",
+     "                keep = keep.clamp_min(math.log(self.avoid_floor))\n", "                pass\n"),
     # Failed setup and publication must preserve the state that preceded the transaction.
     ("adapter rollback re-enters a failing registration hook", "kilearn/adapters.py",
      '        owner._modules[name] = original', '        setattr(owner, name, original)'),

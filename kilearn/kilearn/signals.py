@@ -8,9 +8,9 @@ from typing import ClassVar, Mapping, NamedTuple, Protocol
 
 import torch
 
-__all__ = ["AVOID", "Batch", "ClosedSet", "CrossEntropy", "ForwardKL", "MismatchGate", "MixedKL", "PolicyGradient", "Reference",
-           "ReferenceKL", "Signal", "Sparse", "Weighted", "check_batch", "check_finite", "check_teacher", "distillation",
-           "mismatch_summary"]
+__all__ = ["AVOID", "Batch", "ClosedSet", "CrossEntropy", "ForwardKL", "MismatchGate", "MixedKL", "PolicyGradient",
+           "Reference", "ReferenceKL", "Signal", "Sparse", "Weighted", "check_batch", "check_finite", "check_teacher",
+           "distillation", "mismatch_summary"]
 
 
 AGGREGATIONS = ("token", "constant", "sequence")
@@ -418,7 +418,7 @@ class CrossEntropy:
         return torch.zeros_like(batch.loss_mask)
 
 
-AVOID = "avoid_slot"  # ClosedSet's field: the index, among a position's candidates, of the one to keep unlikely; -1 none
+AVOID = "avoid_slot"  # ClosedSet's field: the slot, among a position's candidates, to keep unlikely; -1 none
 
 
 @dataclass(frozen=True)
@@ -433,15 +433,18 @@ class ClosedSet:
     The loss at a position, with y the label's slot and eps = `smoothing`:
 
         -(1 - eps) * c_y - (eps / K) * sum_k c_k      (label smoothing as torch's cross_entropy has it)
-        + avoid * -log(1 - exp(c_a))                    where the field `avoid_slot` names a slot a (>= 0)
+        + avoid * -log(max(1 - exp(c_a), floor))        where the field `avoid_slot` names a slot a (>= 0)
 
     The second line keeps one wrong answer unlikely where choosing it costs more than the others (an asymmetric
-    penalty): -log of the mass the set gives everything but a, exact as a log-sum-exp over the other slots. Mass the
+    penalty): -log of the mass the set gives everything but a, exact as a log-sum-exp over the other slots. With
+    `avoid_floor` > 0 that mass is clamped from below at it, as a trainer that computes -log(clamp(1 - p, min=floor))
+    does: past the floor the penalty is constant and gives no gradient; 0 leaves it unclamped. Mass the
     student puts outside the set is not in this loss; `Weighted(CrossEntropy(), w)` beside it trains the label over the
     whole vocabulary too. Both are means over the step's loss positions (token aggregation)."""
 
     smoothing: float = 0.0
     avoid: float = 0.0
+    avoid_floor: float = 0.0
     name: ClassVar[str] = "closed_set"
     aggregation: ClassVar[str] = "token"
     temperature: ClassVar[float] = 1.0  # the student's own distribution: candidates are read at temperature 1
@@ -453,6 +456,9 @@ class ClosedSet:
         if (isinstance(self.avoid, bool) or not isinstance(self.avoid, (int, float))
                 or not math.isfinite(self.avoid) or self.avoid < 0):
             raise ValueError("the avoided candidate's weight is a finite nonnegative number")
+        if (isinstance(self.avoid_floor, bool) or not isinstance(self.avoid_floor, (int, float))
+                or not 0 <= self.avoid_floor < 1):
+            raise ValueError("the floor of the mass left beside the avoided candidate is a number in [0, 1)")
 
     @property
     def required_fields(self) -> tuple[str, ...]:
@@ -484,6 +490,8 @@ class ClosedSet:
                 raise ValueError(f"{AVOID} is -1 or the slot, below {k}, of a candidate that is not the label")
             others = logq.scatter(-1, at, -math.inf)
             keep = torch.logsumexp(others, dim=-1) - torch.logsumexp(logq, dim=-1)  # log(1 - exp(c_a))
+            if self.avoid_floor > 0:
+                keep = keep.clamp_min(math.log(self.avoid_floor))
             out = out + self.avoid * torch.where(on, -keep, 0.0)
         return out
 

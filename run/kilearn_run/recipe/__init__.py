@@ -3,8 +3,8 @@
 A recipe is YAML, validated into frozen dataclasses. There is no default for a required field and no unknown key:
 a misspelt field is refused by name rather than ignored, and a recipe that leaves a decision out is refused rather
 than completed with a guess. The resolved recipe's canonical JSON digest identifies the experiment. Fields added later may
-be left out: `run_options` (how the run uses its device), `params.ranks` and `params.init`, and `beta` and `ce`, which
-only the pair signal takes, `smoothing` and `avoid`, which only the closed_set signal takes, and a signal's
+be left out: `run_options` (how the run uses its device), `params.ranks` and `params.init`, `beta` and `ce`, which only
+the pair signal takes, `smoothing`, `avoid` and `avoid_floor`, which only the closed_set signal takes, and a signal's
 `coefficient`; the absence of each is what a recipe did before it existed.
 
 The signal kinds a recipe may name are a registry: `ce`, `pair`, `soft` and `closed_set` are built in, and a project that trains
@@ -219,6 +219,7 @@ class SignalSpec:
     ce: float | None = None  # pair: the weight of the cross-entropy on the chosen reply beside it
     smoothing: float | None = None  # closed_set: label smoothing over the candidates, in [0, 1)
     avoid: float | None = None  # closed_set: the weight of -log(1 - p) of the candidate a row names to avoid
+    avoid_floor: float | None = None  # closed_set: 1 - p clamped from below at this, in [0, 1); none is 0 (exact)
     coefficient: float | None = None  # any kind: its per-token loss times this (kilearn Weighted); none is 1
 
     def __post_init__(self):
@@ -233,8 +234,13 @@ class SignalSpec:
                     or not 0 <= self.smoothing < 1):
                 raise RecipeError("signals[].smoothing must be a number in [0, 1)")
             _finite_weight(self.avoid, "signals[].avoid")
-        elif self.smoothing is not None or self.avoid is not None:
-            raise RecipeError(f"signals[].smoothing and .avoid belong to the closed_set signal, not {self.kind!r}")
+            if self.avoid_floor is not None and (isinstance(self.avoid_floor, bool)
+                                                 or not isinstance(self.avoid_floor, (int, float))
+                                                 or not 0 <= self.avoid_floor < 1):
+                raise RecipeError("signals[].avoid_floor must be a number in [0, 1)")
+        elif self.smoothing is not None or self.avoid is not None or self.avoid_floor is not None:
+            raise RecipeError(f"signals[].smoothing, .avoid and .avoid_floor belong to the closed_set signal, not "
+                              f"{self.kind!r}")
         _positive_finite(self.coefficient, "signals[].coefficient", allow_none=True)
 
 

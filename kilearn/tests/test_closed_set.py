@@ -119,6 +119,36 @@ def test_the_penalty_stays_finite_when_the_avoided_candidate_takes_nearly_all_th
     assert out["loss"]["closed_set"] == pytest.approx(float(_reference(logits[:, :], 0.0) * 3 + exact) / 3, rel=1e-5)
 
 
+def test_a_floor_clamps_the_mass_left_beside_the_avoided_candidate_as_torch_clamp_does():
+    """avoid_floor f: the penalty is -log(max(1 - p, f)), with no gradient through it where 1 - p < f, as
+    -log(torch.clamp(1 - p, min=f)) has it; where 1 - p is above the floor nothing changes."""
+    logits = LOGITS.clone()
+    logits[0, 11] = 20.0  # row 0's avoided slot 3: 1 - p ~ 1e-8, under a floor of 1e-6
+    slots = [3, -1, 0]
+    floor = 1e-6
+
+    def written(leaf):
+        sub = leaf.gather(-1, torch.tensor(CANDIDATES))
+        target = torch.tensor([row.index(y) for row, y in zip(CANDIDATES, LABELS)])
+        ce = F.cross_entropy(sub, target, label_smoothing=0.02, reduction="none")
+        p = sub.softmax(-1).gather(-1, torch.tensor(slots).clamp_min(0)[:, None]).squeeze(-1)
+        pen = -torch.log(torch.clamp(1.0 - p, min=floor))
+        return (ce + 2.5 * torch.where(torch.tensor(slots) >= 0, pen, 0.0)).mean()
+
+    model = Table(logits)
+    out = loop.step_loss(model, [_batch(avoid=slots)], [ks.ClosedSet(smoothing=0.02, avoid=2.5, avoid_floor=floor)])
+    leaf = logits.clone().requires_grad_(True)
+    want = written(leaf)
+    want.backward()
+    assert out["loss"]["closed_set"] == pytest.approx(float(want), rel=1e-5)
+    torch.testing.assert_close(model.table.grad, leaf.grad.float(), atol=1e-6, rtol=0)
+    # Negative control: unclamped, row 0's penalty is ~18.4 nats, not 13.8, and it trains.
+    exact = loop.step_loss(Table(logits), [_batch(avoid=slots)], [ks.ClosedSet(smoothing=0.02, avoid=2.5)])
+    assert exact["loss"]["closed_set"] - out["loss"]["closed_set"] > 2.5 * 4 / 3 * 0.9
+    with pytest.raises(ValueError, match="floor"):
+        ks.ClosedSet(avoid=1.0, avoid_floor=1.0)
+
+
 def test_masked_positions_count_for_nothing_and_their_labels_are_not_checked():
     mask = [True, False, True]
     labels = [5, 1, 9]  # row 1's label is not a candidate: masked, so allowed
@@ -182,4 +212,4 @@ def test_it_is_an_interface_signal_on_rows():
     spec.check_stream([ks.ClosedSet(0.04, 2.5), ks.Weighted(ks.CrossEntropy(), 0.05)], "rows")
     with pytest.raises(ValueError, match="do not train on"):
         spec.check_stream([ks.ClosedSet()], "rollouts")
-    assert spec.from_spec(spec.to_spec(ks.ClosedSet(0.04, 2.5))) == ks.ClosedSet(0.04, 2.5)
+    assert spec.from_spec(spec.to_spec(ks.ClosedSet(0.04, 2.5, 1e-6))) == ks.ClosedSet(0.04, 2.5, 1e-6)

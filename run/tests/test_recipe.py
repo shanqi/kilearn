@@ -198,7 +198,8 @@ def test_a_project_registers_a_signal_kind_and_recipes_name_it_with_the_digest_o
     (the negative control); registering it again for the same project changes nothing, for another it is refused, and
     a built-in kind cannot be taken."""
     data = variant(signals=[{"kind": "rollout_pg"}], controls=[])
-    with pytest.raises(rc.RecipeError, match=r"signals\[\]\.kind must be one of \['ce', 'pair', 'soft', 'closed_set'\]"):
+    refused = r"signals\[\]\.kind must be one of \['ce', 'pair', 'soft', 'closed_set'\]"
+    with pytest.raises(rc.RecipeError, match=refused):
         rc.from_dict(data)
     rc.register_signal_kind("rollout_pg", by="a-project")
     rc.register_signal_kind("rollout_pg", by="a-project")
@@ -234,9 +235,13 @@ def test_the_closed_set_signal_takes_its_smoothing_and_avoid_weight_and_any_sign
                            ({"kind": "closed_set", "smoothing": 0.04, "avoid": -1}, "avoid must be a finite weight"),
                            ({"kind": "ce", "smoothing": 0.04}, "belong to the closed_set signal"),
                            ({"kind": "ce", "avoid": 1.0}, "belong to the closed_set signal"),
+                           ({"kind": "ce", "avoid_floor": 1e-6}, "belong to the closed_set signal"),
+                           ({"kind": "closed_set", "smoothing": 0.02, "avoid": 2.5, "avoid_floor": 1.0},
+                            "avoid_floor must be a number in"),
                            ({"kind": "ce", "coefficient": 0}, "coefficient must be a positive finite number"),
                            ({"kind": "ce", "coefficient": float("inf")}, "coefficient must be a positive finite"),
-                           ({"kind": "closed_set", "smoothing": 0.04, "avoid": 2.5, "beta": 0.1}, "belong to the pair")]:
+                           ({"kind": "closed_set", "smoothing": 0.04, "avoid": 2.5, "beta": 0.1},
+                            "belong to the pair")]:
         with pytest.raises(rc.RecipeError, match=message):
             rc.from_dict(variant(signals=[given], controls=[]))
 
@@ -251,6 +256,10 @@ def test_the_runner_builds_a_recipes_signals_and_refuses_to_train_closed_set_on_
     r = rc.from_dict(variant(signals=[{"kind": "closed_set", "smoothing": 0.04, "avoid": 2.5},
                                       {"kind": "ce", "coefficient": 0.05}], controls=[]))
     assert build_signals(r) == [ks.ClosedSet(smoothing=0.04, avoid=2.5), ks.Weighted(ks.CrossEntropy(), 0.05)]
+    floored = rc.from_dict(variant(signals=[{"kind": "closed_set", "smoothing": 0.02, "avoid": 2.5,
+                                             "avoid_floor": 1e-6}], controls=[]))
+    assert build_signals(floored) == [ks.ClosedSet(smoothing=0.02, avoid=2.5, avoid_floor=1e-6)]
+    assert floored.to_dict()["signals"][0]["avoid_floor"] == 1e-6
     assert build_signals(rc.from_dict(VALID)) == [ks.CrossEntropy()]  # the negative control: no coefficient, no wrap
     with pytest.raises(ValueError, match="closed_set signal trains on rows whose teacher lists each loss position's"):
         stream_class(r, {"source": {}})

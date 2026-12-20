@@ -74,7 +74,8 @@ recipe (`Recipe.digest`) identifies the experiment.
 - **Fields added later may be left out,** and their absence means what a recipe meant before they existed, so the
   recipes and digests of earlier runs stay what they were: `run_options` (below), `params.ranks`, `params.init`, and
   `beta` and `ce`, which only the pair signal takes (and requires), `smoothing` and `avoid`, which only the closed_set
-  signal takes (and requires), and any signal's `coefficient` (its loss times that, kilearn's `Weighted`). A recorded recipe is read with `from_record`, which fills a field the schema
+  signal takes (and requires), and its optional `avoid_floor`, and any signal's `coefficient` (its loss times that,
+  kilearn's `Weighted`). A recorded recipe is read with `from_record`, which fills a field the schema
   gained after the run with the value that reproduces what the run did.
 - **The signal kinds are a registry.** `ce`, `pair`, `soft` and `closed_set` are built in. A project that trains another kind
   through its own loop registers it, `register_signal_kind("name", by="project")`; a recipe then names it like the

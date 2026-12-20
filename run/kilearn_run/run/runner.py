@@ -41,7 +41,8 @@ __all__ = ["Runner", "build_signal", "build_signals", "rejudge", "save_train_sta
 SIGNALS = {"ce": lambda spec: ks.CrossEntropy(),
            "pair": lambda spec: ls.PairPreference(beta=float(spec.beta), ce=float(spec.ce)),
            "soft": lambda spec: ls.SoftTargets(),
-           "closed_set": lambda spec: ks.ClosedSet(smoothing=float(spec.smoothing), avoid=float(spec.avoid))}
+           "closed_set": lambda spec: ks.ClosedSet(smoothing=float(spec.smoothing), avoid=float(spec.avoid),
+                                                    avoid_floor=float(spec.avoid_floor or 0.0))}
 OWN_LOOP = ("closed_set",)  # built here for a project's loop; a compiled set has no candidates to train them on
 
 
