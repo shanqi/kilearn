@@ -10,7 +10,6 @@ cadence, records and refusals.
 
 from __future__ import annotations
 
-import json
 import shutil
 import time
 import traceback
@@ -445,7 +444,3 @@ def load_train_state(checkpoint_dir: str | Path) -> dict:
     if sidecar.exists():
         return torch.load(sidecar, map_location="cpu", weights_only=True)
     return ck.load_train_state(checkpoint_dir / "artifact")
-
-
-def read_json(path: Path) -> dict:
-    return json.loads(path.read_text(encoding="utf-8"))
