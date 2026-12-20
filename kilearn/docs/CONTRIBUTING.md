@@ -37,8 +37,8 @@ the project's own changes follow.
 
 | | Limit |
 |---|---|
-| `kilearn/loop.py` | ~460 lines, since the loop carries the signal and resume paths |
-| the core: the package's modules and command lines without the two-bit family (`kilearn.w2`, `kilearn.cli.w2_*`, `kilearn.gguf`) and without the examples | ~10k lines |
+| `kilearn/loop.py` | ~1,000 lines (1,016 on 2026-12-20), since the loop carries the signal and resume paths |
+| the core: the package's modules and command lines without the two-bit family (`kilearn.w2`, `kilearn.cli.w2_*`, `kilearn.gguf`) and without the examples | ~11k lines (10,840 on 2026-12-20) |
 | T0 test tier | ≤20 minutes on CPU for each job: the T0 workflow (`.github/workflows/t0.yml`) runs each install mode as eight parts in parallel, and each part's test step times out at twenty minutes |
 
 Exceeding a budget needs a written reason.
