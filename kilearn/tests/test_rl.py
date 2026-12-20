@@ -393,6 +393,33 @@ def test_the_step_reports_the_weight_the_ratio_band_excluded(model):
     assert metrics.masked == {"pg": float(batch.loss_mask[:2].sum())} == {"pg": 12.0} and metrics.weight == {"pg": 24.0}
 
 
+@pytest.mark.parametrize("aggregation", ["token", "sequence", "constant"])
+def test_masked_over_weight_is_the_share_the_band_took_out_under_every_aggregation(model, aggregation):
+    """masked / weight is the share of the signal's weight the ratio band took out: 1.0 when it took every response
+    token, 0.5 when it took one of two rows of equal length, 0.0 when it took none. Under "constant", `weight` stays
+    the step's denominator, every position of the rows (16 here, the prompts included), and `masked` is reported in
+    that unit; it was in tokens, and the share read 0.625 when the band took every token."""
+    g = torch.Generator().manual_seed(0)
+    ids = torch.randint(0, 64, (2, 9), generator=g)
+    mask = torch.zeros(2, 8, dtype=torch.bool)
+    mask[:, 3:] = True  # a 3-token prompt and 5 response tokens a row
+    with torch.no_grad():
+        own = loop.token_logprobs(model, ks.Batch(ids[:, :-1], ids[:, 1:], mask))
+    opt = torch.optim.SGD(model.parameters(), lr=0.0)
+    run = loop.start(model, kp.Full(), "fp32", opt)
+    shares = []
+    for off in ([0, 1], [0], []):  # rows whose record is 5 nats off: out of the band
+        record = own.clone()
+        record[off] -= 5.0
+        batch = ks.Batch(ids[:, :-1], ids[:, 1:], mask, {"advantages": torch.ones(2, 8),
+                                                         "sampler_logprobs": record.clamp(max=0.0)})
+        m = loop.step(model, run, [batch], [ks.PolicyGradient(aggregation=aggregation)], opt)
+        shares.append(m.masked["pg"] / m.weight["pg"])
+    assert shares == pytest.approx([1.0, 0.5, 0.0], abs=1e-12)
+    if aggregation == "constant":
+        assert m.weight["pg"] == 16.0  # the denominator is unchanged: positions, not tokens
+
+
 def test_a_signal_field_of_another_shape_is_refused_before_the_forward(model):
     """Before the fix, PolicyGradient with advantages of shape [1, T] gave every row row 0's values; a field is per
     token, [B, T] like the labels, and the [B, T] field of the same values trains."""

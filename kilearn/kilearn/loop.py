@@ -31,10 +31,12 @@ __all__ = ["MismatchRefused", "Partial", "Run", "StepMetrics", "accumulate", "be
 class StepMetrics:
     step: int
     loss: dict[str, float]  # per signal, normalised (the mean over groups that had weight)
-    weight: dict[str, float]  # per signal, total weight this step
+    # per signal, the step's denominator: its total weight, or under "constant" aggregation its positions
+    weight: dict[str, float]
     grad_norm: float  # over the partitions that were not quarantined
     quarantined: tuple[str, ...] = ()  # partitions whose gradient went non-finite this step
-    masked: dict[str, float] = field(default_factory=dict)  # per signal, the weight the signal itself excluded
+    # per signal, the part of `weight` the signal itself excluded, in weight's unit: masked / weight is its share
+    masked: dict[str, float] = field(default_factory=dict)
     # per policy-gradient signal, how far the trainer sat from the sampler as the step began (signals.mismatch_summary)
     mismatch: dict[str, dict] = field(default_factory=dict)
     # when the step replayed a sampler's routing (kilearn.routing): its positions, and where the trainer would have
@@ -622,7 +624,23 @@ def step_loss(model: nn.Module, micro_batches: Sequence[Batch], signals: Sequenc
         partial.routed = partial.routed or routed
         return {"passes": partial.passes}
     _drop_inactive(model, params, totals)
-    return _summary(signals, totals, sums, masked, measured, replayed, routed=routed)
+    return _summary(signals, totals, sums, _masked_as_weight(signals, masked, weights, own), measured, replayed,
+                    routed=routed)
+
+
+def _masked_as_weight(signals: Sequence[Signal], masked: dict, weights: Sequence[dict], own: dict) -> dict:
+    """Each signal's masked weight in the unit of its reported `weight`. The two are one unit already, except under
+    constant aggregation: its `weight` is the step's denominator, positions (prompt and padding included), while what
+    the signal excluded is summed over its weight. There each unit of weight counts as positions / weight, so that
+    masked / weight is the share of the signal's weight it excluded, 1.0 when it excluded all of it. Only the report
+    changes: the loss and the gradient never read it."""
+    out = dict(masked)
+    for s in signals:
+        if s.aggregation == "constant":
+            given = sum(float(w[s.name].detach().cpu().double().sum()) for w in weights)
+            if given > 0:
+                out[s.name] = masked[s.name] / given * float(own[s.name].sum())
+    return out
 
 
 def _drop_inactive(model: nn.Module, params: kp.Whole, totals: dict) -> None:
