@@ -39,6 +39,8 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from kilearn_run.files import write_json
+
 __all__ = ["DEFAULT", "Settings", "add_commands", "entry", "key_values", "load_teacher", "main", "program"]
 
 
@@ -288,7 +290,7 @@ def cmd_answers(args, settings: Settings) -> int:
     record = {"teacher": teacher, "setting": setting, "shard": [k, n], "answered": len(rows),
               "correct": sum(r["correct"] for r in rows), "kept": sum(teacher_answers.kept(r, task) for r in rows),
               "answer_lines": sum("####" in r["reply"] for r in rows), "rows_sha256": sha256_file(rows_path)}
-    (out / f"{name}.json").write_text(json.dumps(record, indent=1), encoding="utf-8")
+    write_json(out / f"{name}.json", record, indent=1, newline=False)
     print(json.dumps(record, indent=1))
     return 0
 
@@ -464,7 +466,7 @@ def cmd_probe(args, settings: Settings) -> int:
     out = folder.path / "probes"
     out.mkdir(exist_ok=True)
     report = {"items": ids, "setting": setting, "before": results["before"], "after": results["after"], "C4": c4}
-    (out / f"{results['after']['name']}.json").write_text(json.dumps(report, indent=1), encoding="utf-8")
+    write_json(out / f"{results['after']['name']}.json", report, indent=1, newline=False)
     print(json.dumps(c4, indent=1))
     return 0
 
@@ -584,25 +586,23 @@ def cmd_profile(args, settings: Settings) -> int:
 def cmd_verdict(args, settings: Settings) -> int:
     from kilearn_run.run import convergence
     from kilearn_run.run.folder import MANIFEST, RunFolder
+    from kilearn_run.run.runner import judged, rejudge
 
     for run in (args.run, args.control):  # a verdict of a folder with no run in it would read as one of no steps
         if run is not None and not (Path(run) / MANIFEST).is_file():
             raise SystemExit(f"{run} is not a run folder: it has no {MANIFEST}")
     if args.record:
-        from kilearn_run.run.runner import rejudge
-
-        summary = rejudge(args.run, reason=args.record).summary
+        summary = rejudge(args.run, reason=args.record, control=args.control).summary
         replaced = summary["supersedes"][0]
         print(summary["text"])
         print(f"recorded; it follows: {replaced['verdict']['verdict']} ({replaced['written']})")
-        return 0
-    folder = RunFolder(args.run)
-    control = RunFolder(args.control) if args.control else None
-    result = convergence.verdict(folder, control=control)
-    print(convergence.summarize(result))
-    if args.json:
-        print(json.dumps(result, indent=1))
-    return 0
+        result = summary["verdict"]
+    else:  # as the run judged it: its recorded control (or --control) and its recipe's schedule
+        result = judged(RunFolder(args.run), control=RunFolder(args.control) if args.control else None)
+        print(convergence.summarize(result))
+        if args.json:
+            print(json.dumps(result, indent=1))
+    return 0 if result["verdict"] in ("CONVERGING",) else 2  # as `train` exits
 
 
 def cmd_sweep(args, settings: Settings) -> int:
@@ -798,9 +798,10 @@ def add_commands(sub, settings: Settings = DEFAULT) -> None:
     p.add_argument("--out")
     _runs(p, cmd_profile, settings)
 
-    p = sub.add_parser("verdict", help="compute a finished run's verdict again")
+    p = sub.add_parser("verdict", help="compute a finished run's verdict again, as the run judges it (exit status 2 "
+                                       "unless CONVERGING, as train)")
     p.add_argument("run")
-    p.add_argument("--control", default=None)
+    p.add_argument("--control", default=None, help="judge against this control run, not the one the run records")
     p.add_argument("--json", action="store_true")
     p.add_argument("--record", metavar="REASON", default=None,
                    help="write the verdict into the run: a verdict event and a summary that keeps the one it replaces")

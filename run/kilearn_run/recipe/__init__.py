@@ -26,7 +26,7 @@ from kilearn_run.hashing import sha256_json
 
 __all__ = ["BatchSpec", "CheckpointSpec", "EvalSpec", "OptimizerSpec", "ParamsSpec", "RankSpec", "Recipe",
            "RecipeError", "SIGNAL_KINDS", "ScheduleSpec", "SignalSpec", "from_dict", "from_record", "load",
-           "register_signal_kind", "signal_kinds", "trains_on", "with_overrides"]
+           "register_signal_kind", "resolved", "signal_kinds", "trains_on", "with_overrides"]
 
 
 PRECISIONS = ("fp32", "bf16", "bf16-narrow")  # bf16-narrow: kilearn's bf16 with the fp32 islands narrowed (kilearn params.CONTRACTS)
@@ -506,19 +506,24 @@ def from_record(data: Mapping) -> Recipe:
     return from_dict(data)
 
 
-def load(path: str | Path) -> Recipe:
-    """A recipe from a YAML file. Relative `base` and `data` paths are resolved against the recipe's directory."""
-    path = Path(path)
-    text = path.read_text(encoding="utf-8")
-    data = yaml.safe_load(text)
-    recipe = from_dict(data)
-    resolved = {}
+def resolved(recipe: Recipe, root: str | Path) -> Recipe:
+    """`recipe` with its relative `base`, `data` and `params.init` paths resolved against `root`: the folder of the
+    file they were written in (a recipe's, a sweep's). Absolute paths are kept as they are."""
+    root = Path(root)
+    changed = {}
     for field in ("base", "data"):
         p = Path(getattr(recipe, field))
-        resolved[field] = str(p if p.is_absolute() else (path.parent / p).resolve())
+        changed[field] = str(p if p.is_absolute() else (root / p).resolve())
     if recipe.params.init is not None and not Path(recipe.params.init).is_absolute():
-        resolved["params"] = dataclasses.replace(recipe.params, init=str((path.parent / recipe.params.init).resolve()))
-    return dataclasses.replace(recipe, **resolved)
+        changed["params"] = dataclasses.replace(recipe.params, init=str((root / recipe.params.init).resolve()))
+    return dataclasses.replace(recipe, **changed)
+
+
+def load(path: str | Path) -> Recipe:
+    """A recipe from a YAML file. Relative `base`, `data` and `params.init` paths are resolved against the recipe's
+    directory (`resolved`)."""
+    path = Path(path)
+    return resolved(from_dict(yaml.safe_load(path.read_text(encoding="utf-8"))), path.parent)
 
 
 def with_overrides(recipe: Recipe, overrides: Mapping[str, Any]) -> Recipe:

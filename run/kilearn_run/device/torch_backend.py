@@ -139,7 +139,7 @@ class TorchBackend:
                       "allocator": {"settings": next((os.environ[n] for n in ALLOC_ENV if n in os.environ), None),
                                     "from": self.allocator_from}}
         elif kind == "mps":
-            facts |= {"device_name": _apple_chip(), "total_memory_bytes": _host_memory(),
+            facts |= {"device_name": _cpu_name(), "total_memory_bytes": _host_memory(),
                       "recommended_max_memory_bytes": torch.mps.recommended_max_memory(), "bf16": True,
                       "mps_memory": dict(self.mps_memory), "mps_fp32_rotary": list(self.mps_fp32_rotary)}
         else:
@@ -518,14 +518,6 @@ def rank_overrides(spec: ParamsSpec) -> tuple:
     return tuple(overrides)
 
 
-class _nothing:
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        return False
-
-
 def _host_memory() -> int | None:
     try:
         if platform.system() == "Darwin":
@@ -540,10 +532,6 @@ def _host_memory() -> int | None:
     return None
 
 
-def _apple_chip() -> str | None:
-    return _cpu_name()
-
-
 def _cpu_name() -> str | None:
     try:
         if platform.system() == "Darwin":
@@ -556,7 +544,3 @@ def _cpu_name() -> str | None:
     except (OSError, subprocess.SubprocessError):
         pass
     return platform.processor() or None
-
-
-def is_module(obj) -> bool:
-    return isinstance(obj, nn.Module)

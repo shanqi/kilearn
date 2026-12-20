@@ -10,6 +10,8 @@ own, and a saved adapter is verified before its tensors are returned."""
 
 from __future__ import annotations
 
+import math
+import shutil
 from pathlib import Path
 
 import pytest
@@ -142,6 +144,31 @@ def test_an_injected_policy_cannot_widen_packing_without_a_certifying_record():
         _started(model, params, admit=policy, packing=True)
     record = onboard.require(model, "fp32")  # negative control: a policy that returns kilearn's record packs
     assert _started(model, params, admit=lambda m, p: record, packing=True).packing is True
+
+
+@pytest.mark.parametrize("head_chunk", [None, 4])
+@pytest.mark.parametrize("reference", [False, True])
+def test_a_run_admitted_from_another_records_directory_packs_by_its_admission_alone(tmp_path, monkeypatch, head_chunk,
+                                                                                     reference):
+    """A caller's own records directory admits the run and certifies its packing; kilearn's own directory has no
+    record for the architecture. Every step's scorer (plain, with a reference, chunked) takes the run's admission;
+    a public scorer called outside the run still asks kilearn's own records."""
+    model = _gemma()
+    own = onboard.record_path(km.architecture(model), "fp32")
+    mine, empty = tmp_path / "records", tmp_path / "kilearn-records"
+    mine.mkdir()
+    empty.mkdir()
+    shutil.copy(own, mine / own.name)
+    monkeypatch.setattr(onboard, "RECORDS", empty)
+    params = ka.Bank(TARGETS, SLOTS)
+    run = _started(model, params, packing=True, head_chunk=head_chunk,
+                   admit=lambda m, p: onboard.require(m, p, records=mine))
+    assert run.packing is True
+    signals = [ks.CrossEntropy()] + ([ks.ReferenceKL("k3")] if reference else [])
+    metrics = loop.step(model, run, [_packed(1)], signals, _sgd(model))
+    assert metrics.weight["ce"] > 0 and math.isfinite(metrics.loss["ce"])
+    with pytest.raises(onboard.NotOnboarded, match="no support record"):  # negative control: outside the run
+        loop.token_logprobs(model, _packed(2), params=params)
 
 
 @pytest.mark.parametrize("packing", ["yes", 1, 0])

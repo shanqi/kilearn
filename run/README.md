@@ -105,7 +105,9 @@ points:                                                # fields that move togeth
 ```
 
 Nothing is defaulted: a sweep with neither a grid nor points is refused, and so is a point that sets no field,
-repeats another, or sets a field the sweep fixes.
+repeats another, or sets a field the sweep fixes. A relative `base`, `data` or `params.init` that a sweep sets is
+resolved against the sweep's folder (`recipe.resolved`, as `recipe.load` resolves a recipe's against its own), so a
+point written anywhere loads as the recipe, and digest, that sweep.json names.
 
 ## The run folder (`kilearn_run.run`)
 
@@ -148,8 +150,9 @@ and marked `export-subst` in .gitattributes, so `git archive <commit>` writes th
 own wheels named does the same in its package. Nothing is a silent None: `unknown` names every commit or digest that
 is None, with why.
 
-`kilearn_run.hashing` has the digests the rest uses: `sha256_json` (kilearn's canonical JSON), `sha256_text`, and
-`sha256_file`, which streams a file and gives its size too.
+`kilearn_run.files` writes a file whole (`write_json`, `write_text`: through `<name>.tmp`, then renamed), each caller
+keeping its own JSON format. `kilearn_run.hashing` has the digests the rest uses: `sha256_json` (kilearn's canonical
+JSON), `sha256_text`, and `sha256_file`, which streams a file and gives its size too.
 
 ## The schedule and the verdict (`kilearn_run.run.schedule`, `kilearn_run.run.convergence`)
 
@@ -167,9 +170,9 @@ whether the run learned:
 | C3 health | every gradient norm finite, nothing quarantined, the learning rate followed its schedule, no failure in training |
 | C4 task probe | (when a probe ran) the paired interval of (after − before) excludes zero |
 
-CONVERGING when C1–C3 pass; DIVERGING when the loss rises or C3 fails; FLAT when nothing moved beyond noise;
-INCONCLUSIVE with too little to decide, or when a shuffled-labels control learned too. `convergence.summarize` is the
-paragraph a person reads.
+CONVERGING when C1–C3 pass; DIVERGING when the loss rises, a held-out loss is not finite (recorded as null) or C3
+fails; FLAT when nothing moved beyond noise; INCONCLUSIVE with too little to decide, or when a shuffled-labels control
+learned too. `convergence.summarize` is the paragraph a person reads.
 
 ## The site (`kilearn_run.site`)
 
@@ -238,7 +241,9 @@ registered for its own loop is refused with what the project said it trains on. 
 teacher), which the runner does not train: a compiled set has no candidates, so a project's loop builds its batches. A recipe whose signals the set
 cannot train is refused before the model loads, and a run's `name` is one folder under `out_root` (nonempty, no
 `/`, not `.` or `..`). Admission and the environment record come from the site. `Runner.conclude` finishes a run
-whose training completed and whose conclusion did not, and `rejudge` records a verdict again.
+whose training completed and whose conclusion did not; `judged` computes a run's verdict again as the run judges it
+(its recorded control, its recipe's schedule for C3), and `rejudge` records it. `kilearn-run verdict` prints it (and
+records it with `--record`), with exit status 2 unless it is CONVERGING, as `train` exits.
 
 The global random generators (Python's `random`, NumPy's, torch's on every device) belong to the process's owner.
 Every draw a run makes is from a generator of its own, seeded from the recipe, so its losses and weights do not depend

@@ -453,6 +453,26 @@ def test_null_rounds_zero_advantages_and_a_refused_round_stops_the_run(tmp_path)
     assert not (folder2.round(1) / "TRAINED").exists()
 
 
+def test_a_null_run_on_a_recipe_with_weight_decay_is_refused_before_anything_is_written(tmp_path):
+    """A null round's rows keep their weight with every advantage zero, so each LoRA parameter has a zero gradient,
+    not none, and AdamW's decoupled decay still moves it: the null run would read as the pipeline moving the policy
+    with nothing to learn. The same trainer trains a run that is not null."""
+    from kilearn_run import recipe as rc
+    from kilearn_run.testing import variant
+
+    tr = FakeTrainer()
+    tr.recipe = rc.from_dict(variant(optimizer__weight_decay=0.01))
+    folder = rd.Folder(tmp_path / "null", poll=0.01, timeout=5)
+    rolled(folder, 0, [row(0)])
+    with pytest.raises(ValueError, match=r"weight decay \(0.01\).*optimizer.weight_decay 0"):
+        rd.train_rounds(folder, tr, rounds=1, lr=0.1, null=True, log=lambda _: None)
+    assert not folder.init.exists() and not tr.steps and not folder.stopped
+    folder = rd.Folder(tmp_path / "trained", poll=0.01, timeout=5)
+    rolled(folder, 0, [row(0)])
+    rd.train_rounds(folder, tr, rounds=1, lr=0.1, log=lambda _: None)
+    assert len(tr.steps) == 1
+
+
 class Dying(FakeTrainer):
     """A FakeTrainer whose round `at` fails as it begins."""
 
@@ -465,6 +485,53 @@ class Dying(FakeTrainer):
         if self.began > self.at:
             raise RuntimeError("the trainer's device went away")
         return super().begin(drop_zero=drop_zero, **given)
+
+
+def mixed_sampler(**kw):
+    """A GroupSampler on the scripted environment whose every group is mixed (each trains)."""
+    def calls(policy, attempt):
+        return [Call(prompt_ids=[1], completion_ids=[2], logprobs=[-0.1], model=policy.model, version=policy.version)]
+
+    return GroupSampler(scripted_env(calls), Curriculum([Task(0), Task(1)]), group_size=2, groups=2, **kw)
+
+
+def test_a_round_whose_parts_are_not_its_training_groups_in_draw_order_is_refused(tmp_path):
+    """The parts the training side reads must be the groups that train, in the order drawn: a sampler that lands one
+    of them without telling (here the first) fails the round before ROLLED is written."""
+    sampler = mixed_sampler()
+    collect = sampler.collect
+
+    def first_unlanded(step, policy, *, stop=None, on_group=None):
+        seen = []
+
+        def landed(group):
+            seen.append(group)
+            if len(seen) > 1:
+                on_group(group)
+
+        return collect(step, policy, stop=stop, on_group=landed)
+
+    sampler.collect = first_unlanded
+    folder = rd.Folder(tmp_path / "r", poll=0.01, timeout=5)
+    ro = rd.Rollouts(folder, sampler, FakeServer(), name="pol", served_dir=tmp_path / "s", log=lambda _: None)
+    adapter(folder.init / "adapter", b"w0")
+    (folder.init / "TRAINED").touch()
+    with pytest.raises(RuntimeError, match=r"the parts written \(1\) are not the groups that train \(2\)"):
+        ro.run(1)
+    assert not (folder.round(0) / "ROLLED").exists() and folder.stopped
+
+
+def test_episodes_are_kept_for_the_last_keep_episodes_rounds_only(tmp_path):
+    folder = rd.Folder(tmp_path / "r", poll=0.01, timeout=20)
+    ro = rd.Rollouts(folder, mixed_sampler(), FakeServer(), name="pol", served_dir=tmp_path / "s",
+                     keep_episodes=2, log=lambda _: None)
+    thread = threading.Thread(target=lambda: ro.run(4), daemon=True)
+    thread.start()
+    rd.train_rounds(folder, FakeTrainer(), rounds=4, lr=0.1, log=lambda _: None)
+    thread.join(timeout=20)
+    kept = [r for r in range(4) if (folder.round(r) / "episodes.jsonl").exists()]
+    assert kept == [2, 3]
+    assert len((folder.round(3) / "episodes.jsonl").read_text(encoding="utf-8").splitlines()) == 4  # 2 groups of 2
 
 
 def sampling_side(folder, tmp_path, *, draw=None):
@@ -905,6 +972,8 @@ def test_a_null_run_on_cpu_moves_nothing(pg_kind, tmp_path, word_tokenizer, tiny
     assert not (tmp_path / "served" / "step_0000" / "manifest.json").exists()
     assert (tmp_path / "served" / "step_0000" / "adapter_model.safetensors").exists()
     assert after == before
+    assert all(json.loads((folder.round(r) / "step.json").read_text(encoding="utf-8"))["null"] is True
+               for r in range(3))  # each round's record says it was a null round
     served = [json.loads((folder.round(r) / "served.json").read_text(encoding="utf-8")) for r in range(3)]
     assert {s["name"] for s in served} == {"pol-s0000"}  # the same tensors keep the name they were served under
     unchanged = json.loads((folder.round(2) / "next.json").read_text(encoding="utf-8"))["unchanged_from"]

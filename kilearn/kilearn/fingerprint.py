@@ -11,7 +11,7 @@ import torch
 from safetensors.torch import load_file, save_file
 from torch import nn
 
-from kilearn import manifest as mf, onboard, params as kp
+from kilearn import manifest as mf, model as km, onboard, params as kp
 
 __all__ = ["compute", "max_abs_diff", "probe_ids", "probes", "read", "verify"]
 
@@ -30,15 +30,9 @@ def probes(vocab_size: int, *, seed: int = PROBE_SEED, n: int = N_PROBES, length
 def compute(model: nn.Module, probe_ids: torch.Tensor, *, precision: str = "fp32") -> torch.Tensor:
     """Logprob of each next probe token, [n, length-1], under an explicit precision contract."""
     kp.assert_realized(model, precision)
-    modes = [(module, module.training) for module in model.modules()]
-    model.eval()
-    try:
-        with kp.compute(precision, model, onboard.fp32_modules(model, precision),
-                        onboard.lowered(model, precision)):
-            logits = model(input_ids=probe_ids.to(next(model.parameters()).device)).logits.float()
-    finally:
-        for module, training in modes:
-            module.training = training
+    with km.in_mode(model, training=False), kp.compute(precision, model, onboard.fp32_modules(model, precision),
+                                                       onboard.lowered(model, precision)):
+        logits = model(input_ids=probe_ids.to(next(model.parameters()).device)).logits.float()
     logprobs = torch.log_softmax(logits[:, :-1], dim=-1)
     return logprobs.gather(-1, probe_ids[:, 1:, None].to(logits.device)).squeeze(-1).cpu()
 

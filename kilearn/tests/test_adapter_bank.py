@@ -355,6 +355,30 @@ def test_constant_aggregation_refuses_a_micro_batch_whose_rows_train_different_s
     assert not calls
 
 
+def test_constant_aggregation_leaves_a_slot_without_loss_positions_untouched(config):
+    """A slot whose rows weigh no position this step gets a zero denominator under constant aggregation, as under
+    token aggregation, so the step drops its gradient (None) and AdamW neither decays it nor moves it on its stored
+    momentum. Counted by its rows' positions alone, the slot would be stepped with a zero gradient."""
+    model = km.build(config, seed=0)
+    bank = ka.Bank(TARGETS, (A, OTHERS[0]))
+    bank.apply(model)
+    with torch.no_grad():
+        for m in ka.bank_modules(model).values():
+            for b in m.lora_B:
+                b.normal_(0, 0.1)
+    opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=1e-2, weight_decay=0.1)
+    run = loop.start(model, bank, "fp32", opt)
+    one, two = (_with_record(model, bank, b) for b in _uneven_rows(5, split=True))
+    two = dataclasses.replace(two, loss_mask=torch.zeros_like(two.loss_mask))  # slot 2 weighs nothing this step
+    slot = lambda i: {n: t.detach().clone() for n, t in model.named_parameters()
+                      if n.endswith((f".lora_A.{i}", f".lora_B.{i}"))}
+    first, second = slot(0), slot(1)
+    assert first and second
+    loop.step(model, run, [one, two], [ks.PolicyGradient(aggregation="constant")], opt)
+    assert all(torch.equal(t, second[n]) for n, t in slot(1).items())
+    assert not all(torch.equal(t, first[n]) for n, t in slot(0).items())  # negative control: slot 1 trained
+
+
 def test_negative_control_one_micro_batch_per_slot_keeps_slot_one_independent_of_slot_two(config):
     """The way the refusal names: each slot in its own micro-batch, and slot 1's gradient is the same bit for bit
     whatever slot 2's row length; under token aggregation a shared micro-batch is still accepted."""

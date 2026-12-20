@@ -10,7 +10,6 @@ cadence, records and refusals.
 
 from __future__ import annotations
 
-import json
 import shutil
 import time
 import traceback
@@ -35,7 +34,8 @@ from kilearn_run.run import convergence
 from kilearn_run.run.folder import RunFolder, run_id
 from kilearn_run.run.schedule import lr_at
 
-__all__ = ["Runner", "build_signal", "build_signals", "rejudge", "save_train_state", "stream_class", "train_state"]
+__all__ = ["Runner", "build_signal", "build_signals", "judged", "rejudge", "save_train_state", "stream_class",
+           "train_state"]
 
 
 SIGNALS = {"ce": lambda spec: ks.CrossEntropy(),
@@ -93,9 +93,22 @@ def expected_lrs(recipe: Recipe) -> dict[int, float]:
     return {s: lr_at(s, recipe.schedule, lr=recipe.optimizer.lr, total_steps=recipe.steps) for s in range(recipe.steps)}
 
 
-def rejudge(run_dir: str | Path, *, reason: str) -> RunFolder:
-    """The verdict of a concluded main run computed again from its folder and recorded: a `verdict` event that names
-    the one it follows, and a summary that carries the one it replaces. Nothing is loaded, trained or deleted."""
+def judged(folder: RunFolder, *, control: RunFolder | None = None) -> dict:
+    """A run's verdict from its folder, as the run judges it: against `control`, else the control its summary
+    records (found beside the run when its runs folder was copied), and with C3's LR check against its recipe's
+    schedule (the recipe its manifest records). Nothing is written."""
+    previous = folder.summary or {}
+    if control is None and previous.get("control_run"):
+        named = Path(previous["control_run"])
+        control = RunFolder(named if named.is_dir() else folder.path.parent / named.name)  # a copied runs folder
+    recipe = recipe_from_record(folder.manifest["recipe"])
+    return convergence.verdict(folder, control=control, expected_lr=expected_lrs(recipe))
+
+
+def rejudge(run_dir: str | Path, *, reason: str, control: str | Path | None = None) -> RunFolder:
+    """The verdict of a concluded main run computed again from its folder (`judged`, against `control` when given)
+    and recorded: a `verdict` event that names the one it follows, and a summary that carries the one it replaces.
+    Nothing is loaded, trained or deleted."""
     folder = RunFolder(run_dir)
     manifest, previous = folder.manifest, folder.summary
     if manifest.get("control"):
@@ -104,13 +117,10 @@ def rejudge(run_dir: str | Path, *, reason: str) -> RunFolder:
         raise ValueError(f"{folder.path} has no summary; conclude it first")
     if not reason.strip():
         raise ValueError("a verdict recorded again says why")
-    control = None
-    if previous.get("control_run"):
-        named = Path(previous["control_run"])
-        control = RunFolder(named if named.is_dir() else folder.path.parent / named.name)  # a copied runs folder
-    recipe = recipe_from_record(manifest["recipe"])
-    result = convergence.verdict(folder, control=control, expected_lr=expected_lrs(recipe))
+    result = judged(folder, control=None if control is None else RunFolder(control))
     kept = {k: previous[k] for k in ("final_step", "final_checkpoint", "control_run", "last_metrics")}
+    if control is not None:  # the summary names the control it was judged against
+        kept["control_run"] = str(control)
     # the summary first: a folder it cannot be written into gets no event of a verdict it does not hold
     folder.amend_summary({**kept, "verdict": result, "text": convergence.summarize(result)}, reason=reason)
     folder.event("verdict", step=previous["final_step"], verdict=result["verdict"], reasons=result["reasons"],
@@ -273,7 +283,7 @@ class Runner:
             control_folder = None
             if self.control is None and "shuffled_labels" in recipe.controls:
                 control_folder = self._run_control("shuffled_labels", folder)
-            result = convergence.verdict(folder, control=control_folder, expected_lr=expected_lrs(recipe))
+            result = judged(folder, control=control_folder)
             folder.event("verdict", step=final_step, **{"verdict": result["verdict"], "reasons": result["reasons"]})
             folder.write_summary({"verdict": result, "text": convergence.summarize(result), "final_step": final_step,
                                   "final_checkpoint": str(final),
@@ -434,7 +444,3 @@ def load_train_state(checkpoint_dir: str | Path) -> dict:
     if sidecar.exists():
         return torch.load(sidecar, map_location="cpu", weights_only=True)
     return ck.load_train_state(checkpoint_dir / "artifact")
-
-
-def read_json(path: Path) -> dict:
-    return json.loads(path.read_text(encoding="utf-8"))

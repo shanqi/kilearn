@@ -9,6 +9,7 @@ import collections
 import functools
 import math
 import sys
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Callable, Mapping, Sequence
 
@@ -388,6 +389,19 @@ def architecture(model: nn.Module) -> str:
     keyed by. torch's fully_shard regroups a module under a subclass it names FSDP<Class> (kilearn/mesh.py); the
     architecture is the class underneath, and a sharded model is the model it was."""
     return next(c for c in type(model).__mro__ if not issubclass(c, FSDPModule)).__name__
+
+
+@contextmanager
+def in_mode(model: nn.Module, *, training: bool):
+    """`model.train(training)` for the duration, then every module's own mode put back: a part the caller keeps in
+    evaluation mode stays there, which `model.train(was_training)` would undo (it sets every module to the top's)."""
+    modes = [(module, module.training) for module in model.modules()]
+    model.train(training)
+    try:
+        yield model
+    finally:
+        for module, was in modes:
+            module.training = was
 
 
 def place(model: nn.Module, device: str | torch.device, *, host: Sequence[str] = ()) -> None:

@@ -16,10 +16,10 @@ Computed from the run folder alone, against numbers it names. Four checks:
                      failure of the conclusion, counted and printed apart: the training it judges had ended)
   C4 task probe      (optional, when probe events exist) the paired interval of (after − before) excludes zero
 
-Verdict: CONVERGING when C1–C3 pass; DIVERGING when the loss rises or C3 fails; FLAT when nothing moved beyond
-noise; INCONCLUSIVE when there is too little to decide (fewer than MIN_STEPS steps, fewer than two evaluations), or
-when a shuffled-labels control learned too — a control that learns means the pipeline measures something other than
-learning, and the main run's verdict waits until that is explained.
+Verdict: CONVERGING when C1–C3 pass; DIVERGING when the loss rises, a held-out loss is not finite or C3 fails; FLAT
+when nothing moved beyond noise; INCONCLUSIVE when there is too little to decide (fewer than MIN_STEPS steps, fewer
+than two evaluations), or when a shuffled-labels control learned too — a control that learns means the pipeline
+measures something other than learning, and the main run's verdict waits until that is explained.
 """
 
 from __future__ import annotations
@@ -113,6 +113,8 @@ def heldout_change(evals: Sequence[Mapping]) -> dict:
     if len(evals) < 2:
         return {"passed": None, "reason": f"{len(evals)} evaluation(s); two are needed"}
     first, last = evals[0], evals[-1]
+    if any(x is None for e in evals for x in e["losses"]):  # a non-finite loss is recorded as null (RunFolder)
+        return {"passed": False, "non_finite": True, "reason": "a held-out loss is not finite"}
     if len(first["losses"]) != len(last["losses"]):
         return {"passed": None, "reason": "the evaluations scored different numbers of items"}
     boot = paired_bootstrap(last["losses"], first["losses"])
@@ -184,8 +186,10 @@ def verdict(folder: RunFolder, *, control: RunFolder | None = None,
         # What must hold is that the main run learned *more*, item by item: (main change − control change) < 0.
         for split, evs in evals_by_split.items():
             cevs = control_evals.get(split, [])
-            sizes = {len(e["losses"]) for e in (evs[:1] + evs[-1:] + cevs[:1] + cevs[-1:])}
-            if len(evs) >= 2 and len(cevs) >= 2 and len(sizes) == 1:
+            ends = evs[:1] + evs[-1:] + cevs[:1] + cevs[-1:]
+            sizes = {len(e["losses"]) for e in ends}
+            finite = all(x is not None for e in ends for x in e["losses"])
+            if len(evs) >= 2 and len(cevs) >= 2 and len(sizes) == 1 and finite:
                 main_change = np.asarray(evs[-1]["losses"]) - np.asarray(evs[0]["losses"])
                 control_change = np.asarray(cevs[-1]["losses"]) - np.asarray(cevs[0]["losses"])
                 boot = paired_bootstrap(main_change.tolist(), control_change.tolist())
@@ -193,8 +197,9 @@ def verdict(folder: RunFolder, *, control: RunFolder | None = None,
                                                    "main_change": float(main_change.mean()),
                                                    "control_change": float(control_change.mean())}
             else:
-                control_result["excess"][split] = {"passed": None, "reason": "the control's evaluations do not pair "
-                                                                              "with the main run's"}
+                why = "the control's evaluations do not pair with the main run's" if finite else \
+                    "a held-out loss is not finite"
+                control_result["excess"][split] = {"passed": None, "reason": why}
         control_result["learned_heldout"] = any(r.get("passed") for r in control_result["heldout"].values())
         excess = control_result["excess"]
         control_result["main_exceeds_control"] = bool(excess) and all(r.get("passed") is True for r in excess.values())
@@ -209,7 +214,8 @@ def verdict(folder: RunFolder, *, control: RunFolder | None = None,
     if control_result is not None and not control_result["main_exceeds_control"]:
         reasons.append("the main run's held-out improvement does not exceed the shuffled-labels control's beyond "
                        "its interval: what was learned is what label-shuffled training learns")
-    if any(r.get("diverging") for r in c1.values()) or not c3["passed"]:
+    if (any(r.get("diverging") for r in c1.values()) or any(r.get("non_finite") for r in c2.values())
+            or not c3["passed"]):
         state = "DIVERGING"
     elif reasons:
         state = "INCONCLUSIVE"
@@ -241,7 +247,7 @@ def summarize(verdict_result: Mapping[str, Any]) -> str:
                             else "") + "): "
                          f"{'pass' if r['passed'] else 'fail'}.")
     for split, r in v["C2_heldout"].items():
-        if r.get("passed") is None:
+        if "reason" in r:
             parts.append(f"C2 {split}: {r['reason']}.")
         else:
             d = r["difference"]

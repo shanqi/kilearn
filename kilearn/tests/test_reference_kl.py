@@ -103,6 +103,22 @@ def test_k3_equals_the_schulman_formula_on_the_same_tensors():
     assert bool((ks.ReferenceKL("k3").loss(scores, batch) >= 0).all())
 
 
+def test_the_k3_clip_binds_on_both_sides():
+    """Log-ratios of -19 and +19 under clip 10 are scored at -10 and +10; the test above draws |r| <= 5, where the
+    clip never binds. Without the clip, or with one side of it, k3 at +19 is e^19 - 20 instead of e^10 - 11."""
+    policy = torch.tensor([[-1.0, -20.0, -1.0, -2.0]])
+    reference = torch.tensor([[-20.0, -1.0, -1.5, -2.0]])  # r = -19, +19, -0.5, 0
+    batch = ks.Batch(torch.zeros(1, 4, dtype=torch.long), torch.zeros(1, 4, dtype=torch.long),
+                     torch.ones(1, 4, dtype=torch.bool))
+    scores = ks.Reference(policy, reference, None)
+    got = ks.ReferenceKL("k3", clip=10.0).loss(scores, batch)
+    expected = torch.tensor([[math.exp(-10.0) + 10.0 - 1.0, math.exp(10.0) - 10.0 - 1.0,
+                              math.exp(-0.5) + 0.5 - 1.0, 0.0]])
+    torch.testing.assert_close(got, expected)
+    unclipped = ks.ReferenceKL("k3").loss(scores, batch)  # negative control: the clip changes both ends, nothing else
+    assert bool((got[0, :2] != unclipped[0, :2]).all()) and torch.equal(got[0, 2:], unclipped[0, 2:])
+
+
 def test_k3_through_the_loop_equals_the_formula_with_the_base_scored_with_the_adapter_off(model):
     _moved(model)
     batch = _batch(model)

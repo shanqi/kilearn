@@ -433,6 +433,11 @@ def verify(artifact_dir: str | Path) -> tuple[dict, dict[str, torch.Tensor]]:
     """
     artifact_dir = Path(artifact_dir)
     manifest = mf.read(artifact_dir)
+    return manifest, _verified_tensors(artifact_dir, manifest)
+
+
+def _verified_tensors(artifact_dir: Path, manifest: Mapping) -> dict[str, torch.Tensor]:
+    """verify() of an artifact whose manifest is read already: its tensors, after every check verify() makes."""
     if manifest["kind"] not in ("adapter", "bank"):
         raise ValueError(f"{artifact_dir} is a {manifest['kind']}, not an adapter or an adapter bank")
     weights, config_file = (WEIGHTS_FILE, CONFIG_FILE) if manifest["kind"] == "adapter" else (BANK_WEIGHTS_FILE,
@@ -447,10 +452,24 @@ def verify(artifact_dir: str | Path) -> tuple[dict, dict[str, torch.Tensor]]:
         raise km.StrictLoadError(mismatches)
     if manifest["kind"] == "adapter":
         fp.verify(artifact_dir, manifest.get("fingerprint"))
-    return manifest, stored
+    return stored
 
 
 _verified = verify  # the name before verify() was public
+
+
+def _on_base(manifest: Mapping, base_manifest: Mapping, what: str) -> None:
+    """An adapter or bank artifact is on this verified base: its compatibility key is the base's digest, its lineage
+    names that base, and its architecture and runtime configuration are the base's. `what` names it in a refusal."""
+    info = manifest["adapter"]
+    if info["base_compat_key"] != base_manifest["digest"]:
+        raise ValueError(f"{what} was trained on base {info['base_compat_key'][:12]}, "
+                         f"not {base_manifest['digest'][:12]}")
+    if manifest["lineage"]["base"] != info["base_compat_key"]:
+        raise ValueError(f"{what} lineage disagrees with its base compatibility identity")
+    for name in ("architecture", "runtime_config_sha256"):
+        if manifest["model"].get(name) != base_manifest["model"][name]:
+            raise ValueError(f"{what} model.{name} disagrees with its verified base")
 
 
 def load_train_state(artifact_dir: str | Path, *, restore_rng: bool = False) -> dict:
@@ -505,32 +524,19 @@ def attach(model: nn.Module, adapter_dir: str | Path, *, base_manifest: Mapping)
     if manifest["kind"] != "adapter":
         raise ValueError(f"{adapter_dir} is a {manifest['kind']}, not an adapter")
     km.verify_base(model, base_manifest)
+    _on_base(manifest, base_manifest, "adapter")
     info = manifest["adapter"]
-    if info["base_compat_key"] != base_manifest["digest"]:
-        raise ValueError(f"adapter was trained on base {info['base_compat_key'][:12]}, not {base_manifest['digest'][:12]}")
-    if manifest["lineage"]["base"] != info["base_compat_key"]:
-        raise ValueError("adapter lineage disagrees with its base compatibility identity")
-    for name in ("architecture", "runtime_config_sha256"):
-        if manifest["model"].get(name) != base_manifest["model"][name]:
-            raise ValueError(f"adapter model.{name} disagrees with its verified base")
     peft_config = json.loads((adapter_dir / CONFIG_FILE).read_text(encoding="utf-8"))
     overrides = tuple(Override(o["pattern"], o["rank"], o["alpha"]) for o in info.get("overrides", ()))
     if (peft_config["r"], peft_config["lora_alpha"]) != (info["rank"], info["alpha"]):
         raise ValueError("adapter_config.json disagrees with the manifest on rank or alpha")
-    if mf.sha256_bytes(mf.canonical_json(peft_config)) != manifest["model"]["config_sha256"]:
-        raise ValueError("adapter_config.json canonical content hash disagrees with the manifest")
     if info["moe_layout"] != "none" or peft_config != _peft_config(info["targets"], info["rank"], info["alpha"], overrides):
         raise ValueError("adapter_config.json contains unsupported settings or disagrees with the adapter specification")
-    mf.verify_files(adapter_dir, manifest["files"])
+    stored = _verified_tensors(adapter_dir, manifest)  # verify(): every file, the config's hash, tensors, fingerprint
     descriptor = manifest.get("fingerprint")
-    fp.verify(adapter_dir, descriptor)
     if (descriptor["precision"] != manifest["precision"]
             or descriptor["probes"]["vocab_size"] != model.config.vocab_size):
         raise ValueError("adapter fingerprint disagrees with its precision or model vocabulary")
-    stored = load_file(str(adapter_dir / WEIGHTS_FILE))
-    mismatches = mf.diff_tensors(manifest["tensors"], {n: mf.tensor_entry(t) for n, t in stored.items()})
-    if mismatches:
-        raise km.StrictLoadError(mismatches)
     masters = _masters(adapter_dir, manifest, stored)
     selected, ranks = _lora_targets(model, tuple(info["targets"]), info["rank"], info["alpha"], overrides)
     _named_in_full(overrides, selected)
@@ -815,14 +821,8 @@ def load_bank(model: nn.Module, bank_dir: str | Path, *, base_manifest: Mapping)
     if manifest["kind"] != "bank":
         raise ValueError(f"{bank_dir} is a {manifest['kind']}, not an adapter bank")
     km.verify_base(model, base_manifest)
+    _on_base(manifest, base_manifest, "bank")
     info = manifest["adapter"]
-    if base_manifest["digest"] != info["base_compat_key"]:
-        raise ValueError(f"bank was trained on base {info['base_compat_key'][:12]}, not {base_manifest['digest'][:12]}")
-    if manifest["lineage"]["base"] != info["base_compat_key"]:
-        raise ValueError("bank lineage disagrees with its base compatibility identity")
-    for name in ("architecture", "runtime_config_sha256"):
-        if manifest["model"].get(name) != base_manifest["model"][name]:
-            raise ValueError(f"bank model.{name} disagrees with its verified base")
     config = json.loads((bank_dir / BANK_CONFIG_FILE).read_text(encoding="utf-8"))
     slots = tuple(Slot(**s) for s in config["slots"])
     targets = tuple(config["targets"])
@@ -902,13 +902,8 @@ def _soup_source(adapter_dir: Path, base_manifest: Mapping) -> tuple[dict, dict[
     manifest, stored = verify(adapter_dir)
     if manifest["kind"] != "adapter":
         raise ValueError(f"{adapter_dir} is a {manifest['kind']}, not an adapter: export the bank's slot to soup it")
+    _on_base(manifest, base_manifest, str(adapter_dir))
     info = manifest["adapter"]
-    if info["base_compat_key"] != base_manifest["digest"] or manifest["lineage"]["base"] != info["base_compat_key"]:
-        raise ValueError(f"{adapter_dir} was trained on base {info['base_compat_key'][:12]}, "
-                         f"not {base_manifest['digest'][:12]}")
-    for name in ("architecture", "runtime_config_sha256"):
-        if manifest["model"].get(name) != base_manifest["model"][name]:
-            raise ValueError(f"{adapter_dir}: model.{name} disagrees with the base")
     overrides = tuple(Override(o["pattern"], o["rank"], o["alpha"]) for o in info.get("overrides", ()))
     config = json.loads((adapter_dir / CONFIG_FILE).read_text(encoding="utf-8"))
     if info["moe_layout"] != "none" or config != _peft_config(info["targets"], info["rank"], info["alpha"], overrides):

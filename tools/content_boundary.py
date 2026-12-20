@@ -4,12 +4,18 @@
     python tools/content_boundary.py                  check every tracked file; exit 1 and list the hits
     python tools/content_boundary.py --root DIR       the same for another checkout
     python tools/content_boundary.py --terms FILE     add the terms in FILE to the generic rules
+    python tools/content_boundary.py --worktree       screen the working tree even where it differs from HEAD
 
 kilearn is a general training core. Names from the projects built on it do not belong in it:
 not in code, docs, review records, file names or test data. This check reads the path of every tracked file and its
 content: as UTF-8 when it is, and otherwise byte for byte (latin-1) and as UTF-16 in both byte orders, so a term in a
 file with one bad byte, or in UTF-16, is still found. It reads the tree, not the history: commit messages and
 removed files are outside it.
+
+What is pushed is the commit, and what is read is the working tree, so the command refuses (exit 2) a root whose
+tracked files differ from HEAD, naming how many, unless `--worktree` asks for the working tree as it is; and it
+refuses (exit 2) a root that is not the top folder of a git checkout, whose tracked files it cannot list. Exit 1
+means hits, 0 none.
 
 Two sources of rules:
 - GENERIC, in this file: regular expressions that name nothing themselves, a home directory and a mount.
@@ -248,15 +254,50 @@ def check(root: Path, terms: Terms | None = None, generic=GENERIC) -> list[str]:
     return hits
 
 
+def unscreened(root: Path, worktree: bool = False) -> str | None:
+    """Why the tracked files under `root` cannot be screened as what would be pushed, or None: `root` is not the top
+    folder of a git checkout, or (unless `worktree`) tracked files differ from HEAD, staged or not."""
+    def git(*args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", *args], cwd=root, capture_output=True, check=False)
+
+    try:
+        top = git("rev-parse", "--show-toplevel")
+    except OSError:  # no such folder, or no git
+        top = None
+    if top is None or top.returncode != 0:
+        return "is not a git checkout"
+    if Path(top.stdout.decode("utf-8").strip()).resolve() != Path(root).resolve():
+        return "is not a git checkout: it is a folder inside one; give the checkout's top folder"
+    if worktree:
+        return None
+    entries = iter(git("status", "--porcelain=v1", "-z", "--untracked-files=no").stdout.decode("utf-8").split("\0"))
+    differ = 0
+    for entry in entries:
+        if entry:
+            differ += 1
+            if entry[0] in "RC":  # a rename or copy: its source path follows
+                next(entries, None)
+    if differ:
+        return (f"has {differ} tracked file(s) that differ from HEAD; what is pushed is the commit: commit them, or "
+                "pass --worktree to screen the working tree as it is")
+    return None
+
+
 def main(argv: list[str] | None = None, environ=os.environ) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--root", type=Path, default=ROOT)
     parser.add_argument("--terms", type=Path, help=f"a terms file (default: the file ${ENV} names, if set)")
+    parser.add_argument("--worktree", action="store_true",
+                        help="screen the working tree as it is, where tracked files differ from HEAD too")
     args = parser.parse_args(argv)
     try:
         terms = Terms.named(args.terms, environ)
     except ValueError as exc:
         print(f"content boundary: {exc}", file=sys.stderr)
+        return 2
+    why = unscreened(args.root, args.worktree)
+    if why is not None:
+        print(f"content boundary: {Scanner(terms).mask(str(args.root))} {why}", file=sys.stderr)
         return 2
     hits = check(args.root, terms)
     for hit in hits:

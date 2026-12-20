@@ -15,6 +15,7 @@ from pathlib import Path
 
 from huggingface_hub import HfApi, hf_hub_download
 
+from kilearn_run.files import write_json
 from kilearn_run.hashing import sha256_file
 from kilearn_run.run.folder import now_iso
 
@@ -50,7 +51,7 @@ def fetch_release(repo: str, revision: str, out_dir: str | Path, *, include_pref
                                     "lfs_sha256": getattr(lfs, "sha256", None) if lfs else None}
     record = {"schema": SCHEMA, "repo": repo, "revision": revision, "files": files,
               "total_bytes": sum(f["bytes"] for f in files.values()), "fetched": now_iso()}
-    (out_dir / RECORD).write_text(json.dumps(record, indent=1, sort_keys=True), encoding="utf-8")
+    write_json(out_dir / RECORD, record, indent=1, sort_keys=True, newline=False)
     return record
 
 

@@ -24,7 +24,6 @@ trains (a multimodal release puts the text layers one level deeper, say). This m
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
@@ -38,6 +37,7 @@ from typing import Any
 import torch
 from safetensors.torch import load_file, save_file
 
+from kilearn import manifest as mf
 from kilearn.tensorfile import digest, header  # torch-free, so a sampling process reads digests without torch
 
 __all__ = ["CONFIG_FILE", "DTYPES", "Names", "SOUP_FILE", "WEIGHTS_FILE", "digest", "export", "header", "load",
@@ -77,14 +77,6 @@ class Names:
 # ---------------------------------------------------------------------------------------------- safetensors files
 
 
-def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        while chunk := f.read(1 << 20):
-            h.update(chunk)
-    return h.hexdigest()
-
-
 def _dtype(dtype: str) -> torch.dtype:
     if dtype not in DTYPES:
         raise ValueError(f"a PEFT folder's dtype is one of {sorted(DTYPES)}, not {dtype!r}")
@@ -115,7 +107,7 @@ def write(tensors: Mapping[str, torch.Tensor], path: str | Path, *, dtype: str =
     save_file(out, str(tmp), metadata=meta)
     os.replace(tmp, path)
     return {"tensor_count": len(out), "max_abs_delta_from_fp32": round(largest, 8), "size_bytes": path.stat().st_size,
-            "sha256": _sha256_file(path), "tensor_sha256": digest(path)}
+            "sha256": mf.file_entry(path)["sha256"], "tensor_sha256": digest(path)}
 
 
 def _check_dtype(path: Path, dtype: str, expected: int | None) -> dict[str, int]:

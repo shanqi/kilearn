@@ -57,6 +57,8 @@ class TokenStream:
     Resume state is `(position, drops)`: `start` resumes at a global index, and `drops` — every sequence refused, by
     reason — continues the run's drop budget when passed back. `epochs` bounds the stream: at the end of its last
     epoch it raises DataExhausted rather than cycling; None cycles forever, and a batch may straddle two epochs.
+    Every batch is full: the sequences a bounded stream takes at its end that do not fill one are not trained, and
+    are counted, in `unbatched` and in DataExhausted's message.
     """
 
     sequences: Sequence[Sequence[int]]
@@ -70,6 +72,7 @@ class TokenStream:
 
     def __post_init__(self) -> None:
         self.position = self.start
+        self.unbatched = 0  # sequences taken at the end of a bounded stream that filled no batch, so never trained
         self._epoch: int | None = None
         self._permutation: torch.Tensor | None = None
 
@@ -106,7 +109,14 @@ class TokenStream:
 
         rows: list[list[int]] = []
         while len(rows) < self.batch_size:
-            ex = self._example(self.position)
+            try:
+                ex = self._example(self.position)
+            except DataExhausted as end:
+                if not rows:
+                    raise
+                self.unbatched = len(rows)  # taken, and too few for a batch: counted, never trained
+                raise DataExhausted(f"{end}; its last {len(rows)} sequence(s) do not fill a batch of "
+                                    f"{self.batch_size} and are not trained") from None
             self.position += 1
             if ex is not None:
                 rows.append(ex)
@@ -123,8 +133,9 @@ class TokenStream:
 class ShardStream:
     """Batches from a compiled set (spec F5).
 
-    Order is a pure function of (seed, index) over the set's examples; resume state is `(position, drops)`; `epochs`
-    bounds the stream and the end is loud. The stored mask marks target tokens; the batch's `loss_mask` marks the
+    Order is a pure function of (seed, index) over the set's examples; resume state is `position` (the stream drops
+    nothing: the compiler counted every drop); `epochs` bounds the stream, the end is loud, and its last batch may be
+    short. The stored mask marks target tokens; the batch's `loss_mask` marks the
     positions that predict them, one earlier. `pack=True` is the caller's word that the architecture's record
     certifies segment isolation (G7): rows are then filled with whole examples and carry `segment_ids`. `slots` maps
     a person to a bank slot and emits `adapter_id`; a person without a slot is refused, never routed to the base.
@@ -143,8 +154,6 @@ class ShardStream:
     batch_size: int
     seed: int
     start: int = 0
-    max_drops: int = 0
-    drops: Counter = field(default_factory=Counter)
     epochs: int | None = None
     pack: bool = False
     slots: Mapping[str, int] | None = None

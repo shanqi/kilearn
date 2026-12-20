@@ -1,14 +1,16 @@
 """Sweeps (run/README.md, "Sweeps"): a YAML that names a recipe and its points, expanded to one recipe per point.
 
     name: example-lr
-    recipe: example-lora-r8.yaml                                      # relative to this file
+    recipe: example-lora-r8.yaml                                      # relative to this file, as are the paths below
     fixed: {controls: [], checkpoint.every: 0}                        # applied to every point
     grid: {optimizer.lr: [5.0e-5, 1.0e-4, 2.0e-4]}                    # the product of its axes, labelled by value
     points:                                                           # fields that move together, labelled by hand
     - {label: r16, set: {params.rank: 16, params.alpha: 32.0}}
 
 Every point is a whole recipe with its own name (`<sweep>-<label>`), digest and run folder; `<sweep>.sweep.json` names
-them, so a table or a chart of the sweep is a read of that file and the run folders. Nothing is defaulted: a sweep
+them, so a table or a chart of the sweep is a read of that file and the run folders. A relative `base`, `data` or
+`params.init` a sweep sets is resolved against the sweep's folder, where the recipe's own were resolved against the
+recipe's, so a written point is the recipe sweep.json names wherever it is written. Nothing is defaulted: a sweep
 with neither a grid nor points is refused, and so is a point that sets no field or repeats another.
 """
 
@@ -23,6 +25,7 @@ from typing import Any, Mapping
 import yaml
 
 from kilearn_run import recipe as rc
+from kilearn_run.files import write_json, write_text
 
 __all__ = ["from_dict", "load", "write"]
 
@@ -62,7 +65,9 @@ def _label(overrides: Mapping[str, Any]) -> str:
     return "-".join(parts)
 
 
-def from_dict(data: Mapping, *, base: rc.Recipe) -> Sweep:
+def from_dict(data: Mapping, *, base: rc.Recipe, root: str | Path | None = None) -> Sweep:
+    """The sweep `data` over `base`. `root`, the sweep file's folder: each point's relative paths are resolved
+    against it (rc.resolved); None keeps them as written."""
     if not isinstance(data, Mapping) or set(data) - KEYS:
         raise rc.RecipeError(f"a sweep has the keys {sorted(KEYS)}; unknown: {sorted(set(data) - KEYS)}")
     missing = KEYS - set(data)
@@ -95,6 +100,8 @@ def from_dict(data: Mapping, *, base: rc.Recipe) -> Sweep:
         if overlap:
             raise rc.RecipeError(f"point {label!r} sets {sorted(overlap)}, which the sweep fixes")
         recipe = rc.with_overrides(base, {**fixed, **overrides, "name": f"{name}-{label}"})
+        if root is not None:
+            recipe = rc.resolved(recipe, root)
         same = digests.get(_content(recipe))
         if same is not None:
             raise rc.RecipeError(f"points {same!r} and {label!r} are the same recipe")
@@ -117,7 +124,7 @@ def load(path: str | Path) -> Sweep:
         raise rc.RecipeError("a sweep names its recipe")
     recipe_path = Path(data["recipe"])
     base = rc.load(recipe_path if recipe_path.is_absolute() else path.parent / recipe_path)
-    return from_dict(data, base=base)
+    return from_dict(data, base=base, root=path.parent)
 
 
 def write(sweep: Sweep, out_dir: str | Path) -> list[Path]:
@@ -127,9 +134,9 @@ def write(sweep: Sweep, out_dir: str | Path) -> list[Path]:
     written = []
     for p in sweep.points:
         target = out_dir / f"{p.recipe.name}.yaml"
-        target.write_text(f"# point {p.label!r} of sweep {sweep.name}: {json.dumps(dict(p.overrides))}\n"
-                          + yaml.safe_dump(p.recipe.to_dict(), sort_keys=False), encoding="utf-8")
+        write_text(target, f"# point {p.label!r} of sweep {sweep.name}: {json.dumps(dict(p.overrides))}\n"
+                   + yaml.safe_dump(p.recipe.to_dict(), sort_keys=False))
         written.append(target)
     index = out_dir / f"{sweep.name}.sweep.json"
-    index.write_text(json.dumps(sweep.to_dict(), indent=1), encoding="utf-8")
+    write_json(index, sweep.to_dict(), indent=1, newline=False)
     return [*written, index]

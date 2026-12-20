@@ -43,6 +43,15 @@ def test_N6_drops_are_counted_and_raise_by_default():
             next(stream)
 
 
+def test_a_sequence_of_exactly_seq_len_plus_one_tokens_is_kept_and_one_more_is_dropped():
+    """seq_len positions predict seq_len + 1 tokens: such a sequence fills its row and is kept, not dropped."""
+    full = next(kd.TokenStream([list(range(1, 18))], seq_len=16, batch_size=1, seed=0))
+    assert full.input_ids[0].tolist() == list(range(1, 17)) and full.labels[0].tolist() == list(range(2, 18))
+    assert bool(full.loss_mask.all())
+    with pytest.raises(kd.DropLimitExceeded, match="too_long"):  # negative control: one token more is too long
+        next(kd.TokenStream([list(range(1, 19))], seq_len=16, batch_size=1, seed=0))
+
+
 def test_drops_within_an_explicit_budget_are_counted():
     stream = kd.TokenStream([list(range(40))] + sequences(8), seq_len=16, batch_size=4, seed=0, max_drops=10)
     for _ in range(4):
@@ -61,6 +70,23 @@ def test_a_bounded_stream_ends_loudly_instead_of_cycling():
     next(stream), next(stream)
     with pytest.raises(kd.DataExhausted, match="1 epoch"):
         next(stream)
+
+
+def test_the_sequences_a_bounded_stream_ends_on_that_fill_no_batch_are_counted():
+    """10 sequences in batches of 4: two full batches, and the last 2 sequences fill none. They are not trained, as
+    before, and no longer vanish uncounted: the stream and its DataExhausted say how many."""
+    stream = kd.TokenStream(sequences(10), seq_len=16, batch_size=4, seed=0, epochs=1)
+    assert [len(next(stream).input_ids) for _ in range(2)] == [4, 4] and stream.unbatched == 0
+    with pytest.raises(kd.DataExhausted, match="last 2 sequence"):
+        next(stream)
+    assert stream.unbatched == 2 and stream.position == 10 and not stream.drops
+    with pytest.raises(kd.DataExhausted, match="1 epoch"):  # the end stays loud
+        next(stream)
+    even = kd.TokenStream(sequences(8), seq_len=16, batch_size=4, seed=0, epochs=1)  # negative control: none left
+    next(even), next(even)
+    with pytest.raises(kd.DataExhausted) as end:
+        next(even)
+    assert even.unbatched == 0 and "not trained" not in str(end.value)
 
 
 def test_resume_state_carries_the_drop_count_so_the_budget_continues():
