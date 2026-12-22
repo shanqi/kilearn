@@ -4,7 +4,9 @@ model served by a vLLM stand-in, the toy words environment, kilearn's trainer) t
 from __future__ import annotations
 
 import json
+import os
 import random
+import socket
 import subprocess
 import sys
 import threading
@@ -717,11 +719,11 @@ def scripted_rollouts(root, folder, curriculum=None):
     return rd.Rollouts(folder, sampler, FakeServer(), name="pol", served_dir=root / "s", log=lambda _: None)
 
 
-def both_sides(root, trainer, *, rounds, resume=False, die_drawing=None, timeout=20):
+def both_sides(root, trainer, *, rounds, resume=False, die_drawing=None, timeout=20, stale=None):
     """One run in root/r on the scripted environment (every group mixed) with an adaptive curriculum, so each step's
     draws depend on everything before it: the sampling side on a thread, the training side here, as two processes
-    run them. `die_drawing`: the curriculum's draw raises at that step. Returns the folder, what the training side
-    returned or raised, and what the sampling side raised."""
+    run them. `die_drawing`: the curriculum's draw raises at that step; `stale`: the folder's. Returns the folder, what
+    the training side returned or raised, and what the sampling side raised."""
     curriculum = Curriculum([Task(i) for i in range(5)], adaptive=True, seed=7)
     if die_drawing is not None:
         real = curriculum.draw
@@ -732,7 +734,7 @@ def both_sides(root, trainer, *, rounds, resume=False, die_drawing=None, timeout
             return real(n, exclude=exclude, step=step)
 
         curriculum.draw = draw
-    folder = rd.Folder(root / "r", poll=0.01, timeout=timeout)
+    folder = rd.Folder(root / "r", poll=0.01, timeout=timeout, stale=stale)
     ro = scripted_rollouts(root, folder, curriculum)
     errors = []
 
@@ -931,6 +933,314 @@ def test_a_resume_that_fails_to_record_itself_leaves_a_run_that_resumes_again(tm
     again, trained, errors = both_sides(tmp_path, trainer, rounds=5, resume=True)
     assert errors == [] and trainer.resumed == ("001", 2) and [rec["round"] for rec in trained] == [2, 3, 4]
     assert json.loads((again.root / "resumes" / "002" / "resume.json").read_text(encoding="utf-8"))["resume"] == 2
+
+
+# ---------------------------------------------------------------------------------------------------------- liveness
+
+
+def beaten(folder, side, beats=2, within=10.0):
+    """What ALIVE.<side> says once its side has beaten `beats` times; AssertionError after `within` s."""
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < within:
+        held = folder.alive(side)
+        if held and held.get("beats", 0) >= beats:
+            return held
+        time.sleep(0.01)
+    raise AssertionError(f"ALIVE.{side} did not beat {beats} times in {within} s: {folder.alive(side)}")
+
+
+def listing(folder):
+    """Every path under the folder, but a heartbeat's file on its way into place."""
+    return sorted(p.relative_to(folder.root).as_posix() for p in folder.root.rglob("*") if not p.name.endswith(".tmp"))
+
+
+def stale_heartbeat(folder, side, **record):
+    """ALIVE.<side> as a process killed without a word left it: it never beats again. Its last beat's time is written
+    by another host's clock, which never counts."""
+    folder.root.mkdir(parents=True, exist_ok=True)
+    held = {"side": side, "token": "f" * 32, "pid": 4242, "host": "elsewhere", "started": "2026-12-23T01:00:00Z",
+            "beat": "2026-12-23T01:05:00Z", "beats": 60, "every": folder.beat, "resuming": False, **record}
+    (folder.root / f"ALIVE.{side}").write_text(json.dumps(held), encoding="utf-8")
+    return held
+
+
+def test_a_heartbeat_beats_every_few_polls_and_goes_stale_after_two_minutes_or_ten_beats(tmp_path):
+    f = rd.Folder(tmp_path)
+    assert (f.beat, f.stale, f.alive("training")) == (5.0, 120.0, None)  # 5 polls; 120 s, or 10 beats if longer
+    fast, slow = rd.Folder(tmp_path, poll=0.01), rd.Folder(tmp_path, poll=30)
+    assert (fast.beat, fast.stale) == (0.05, 120.0) and (slow.beat, slow.stale) == (150.0, 1500.0)
+    assert rd.Folder(tmp_path, beat=1, stale=3).stale == 3.0
+    assert f._lost_after({"every": 60.0}) == 180.0  # a side that says it beats slower is given 3 of its beats
+    for bad in ({"beat": 0}, {"beat": 1, "stale": 2.9}):
+        with pytest.raises(ValueError, match="goes stale after at least 3 beats"):
+            rd.Folder(tmp_path, **bad)
+    (tmp_path / "ALIVE.sampling").write_text('{"side": "samp', encoding="utf-8")  # an exclusive create, not whole
+    assert f.alive("sampling") == {}
+
+
+def test_a_second_process_for_a_side_another_process_holds_and_beats_is_refused(tmp_path):
+    """A sampling side holds its heartbeat before it writes anything: one waiting for round 0's adapter holds no
+    records yet, and a second process started for that side is refused all the same, at its first beat, writing
+    nothing. The first ends as it would: its ENDED.sampling names its process, and its heartbeat is taken away."""
+    folder = rd.Folder(tmp_path / "r", poll=0.01, timeout=20, stale=3)
+    first = scripted_rollouts(tmp_path, folder)
+    thread = threading.Thread(target=lambda: first.run(2), daemon=True)
+    thread.start()
+    held = beaten(folder, "sampling")
+    assert held["side"] == "sampling" and held["pid"] == os.getpid() and held["host"] == socket.gethostname()
+    assert held["resuming"] is False and held["every"] == folder.beat and len(held["token"]) == 32
+    before, t0 = listing(folder), time.monotonic()
+    for resume in (False, True):
+        with pytest.raises(RuntimeError, match=r"sampling side of .* is held by a process that is running: pid \d+ "
+                                               r"on .* beats \(ALIVE.sampling\); one process a side"):
+            scripted_rollouts(tmp_path, folder).run(2, resume=resume)
+    assert time.monotonic() - t0 < 2.5  # it saw a beat: it did not wait for the heartbeat to go stale
+    assert listing(folder) == before and folder.alive("sampling")["token"] == held["token"]
+    folder.stop()
+    thread.join(timeout=10)
+    assert not thread.is_alive() and folder.alive("sampling") is None
+    ended = folder.ended("sampling")
+    assert ended["ended"] == "stopped" and (ended["token"], ended["pid"]) == (held["token"], os.getpid())
+
+
+def test_a_resume_while_a_side_of_the_run_beats_and_the_run_is_not_stopped_is_refused(tmp_path):
+    """A training side waiting for round 0's rows beats: a resume of its run (resume=True, a second process) is
+    refused at once and writes nothing, rather than wait for a side that does not end. Once that side has ended the
+    run resumes."""
+    folder = rd.Folder(tmp_path / "r", poll=0.01, timeout=20)
+    trained = []
+    thread = threading.Thread(target=lambda: trained.append(rd.train_rounds(
+        folder, Resuming(), rounds=2, lr=0.1, schedule={"warmup": 1}, keep_train_states=True, log=lambda _: None)),
+        daemon=True)
+    thread.start()
+    held = beaten(folder, "training")
+    before = listing(folder)
+    with pytest.raises(RuntimeError, match=r"the training side of the run in .* is running: pid \d+ on .* beats "
+                                           r"\(ALIVE.training\) and the run is not stopped. Stop it \(Folder.stop\)"):
+        rd.train_rounds(folder, Resuming(), rounds=2, lr=0.1, schedule={"warmup": 1}, keep_train_states=True,
+                        resume=True, log=lambda _: None)
+    assert listing(folder) == before and folder.alive("training")["token"] == held["token"]
+    folder.stop()
+    thread.join(timeout=10)
+    assert trained == [[]] and folder.ended("training")["token"] == held["token"]
+    _, again, errors = both_sides(tmp_path, Resuming(), rounds=2, resume=True)
+    assert errors == [] and [rec["round"] for rec in again] == [0, 1]
+
+
+def test_a_side_killed_without_a_word_is_lost_once_its_heartbeat_is_stale_and_the_other_side_stops_at_once(tmp_path):
+    """A side killed without a word writes no FAILED, and its heartbeat stops changing. The other side waits for what
+    the killed side would have written. It finds that side lost once the heartbeat has not changed for the folder's
+    `stale` seconds, counted by its own clock. It marks the side ended, "lost", takes its heartbeat away, STOPs the
+    run and ends, long before the folder's timeout."""
+    folder = rd.Folder(tmp_path / "t", poll=0.01, timeout=20, stale=1)  # a sampler killed once round 0 was rolled
+    rolled(folder, 0, [row(0)])
+    dead = stale_heartbeat(folder, "sampling")
+    said, t0 = [], time.monotonic()
+    out = rd.train_rounds(folder, FakeTrainer(), rounds=3, lr=0.1, log=said.append)
+    assert time.monotonic() - t0 < 10 and [rec["round"] for rec in out] == [0]
+    lost = folder.ended("sampling")
+    keys = ("token", "pid", "host", "started", "beats")
+    assert lost["ended"] == "lost" and lost["noticed_by"] == "training" and lost["after_s"] == 1.0
+    assert {k: lost[k] for k in keys} == {k: dead[k] for k in keys} and lost["last_beat"] == dead["beat"]
+    assert folder.alive("sampling") is None and folder.alive("training") is None
+    assert folder.stopped and folder.failed is None and folder.ended("training")["ended"] == "stopped"
+    assert any(line.startswith("the sampling side is lost: pid 4242 on elsewhere") for line in said)
+    assert "round 001: not trained, the sampling side is lost (no heartbeat)" in said
+
+    folder = rd.Folder(tmp_path / "s", poll=0.01, timeout=20, stale=1)  # a trainer killed once it had saved init
+    adapter(folder.init / "adapter", b"w0")
+    (folder.init / "TRAINED").touch()
+    stale_heartbeat(folder, "training")
+    t0 = time.monotonic()
+    out = scripted_rollouts(tmp_path, folder).run(3)
+    assert time.monotonic() - t0 < 10 and [rec["round"] for rec in out] == [0]
+    assert folder.ended("training")["ended"] == "lost" and folder.ended("training")["noticed_by"] == "sampling"
+    done = json.loads((folder.root / "done.json").read_text(encoding="utf-8"))
+    assert done["ended"] == "training lost" and folder.ended("sampling")["ended"] == "training lost"
+    assert folder.alive("training") is None and folder.alive("sampling") is None and folder.failed is None
+
+
+@pytest.fixture
+def lives(monkeypatch):
+    """Each side's hold on its heartbeat (rd._Live) as it is made, so a test can stop one's beats, as a kill does."""
+    made = []
+
+    class Recorded(rd._Live):
+        def __init__(self, *args, **kw):
+            super().__init__(*args, **kw)
+            made.append(self)
+
+    monkeypatch.setattr(rd, "_Live", Recorded)
+    return made
+
+
+def killed(lives, side, release, gone=None):
+    """`side` killed without a word, as kill -9 kills its process: its heartbeat stops as it was (then `gone` is set),
+    and the side does nothing more (its thread waits for `release`, then raises)."""
+    live = next(live for live in reversed(lives)
+                if live.side == side and live._thread is not None and not live._halt.is_set())
+    live._halt.set()
+    live._thread.join()
+    if gone is not None:
+        gone.set()
+    release.wait()
+    raise RuntimeError("the killed side's thread let go")
+
+
+@pytest.mark.parametrize("dies", ["training", "sampling"])
+def test_a_side_killed_without_a_word_stops_the_run_and_it_resumes_with_no_marking_by_hand(tmp_path, lives, dies):
+    """Round 2 dies without a word (no FAILED, no ENDED, its heartbeat left as it was): the trainer at its update, or
+    the sampler drawing it. The other side finds it lost, STOPs and ends; both sides started again with resume=True
+    resume the run, nothing marked by hand, and every round's records are those of the run that never stopped. The
+    killed side's thread, let go at the end, writes nothing more: its side is not its own any more."""
+    rounds, release, root = 5, threading.Event(), tmp_path / "halves"
+    whole, _, errors = both_sides(tmp_path / "whole", Resuming(), rounds=rounds)
+    assert errors == []
+    curriculum, trainer = Curriculum([Task(i) for i in range(5)], adaptive=True, seed=7), Resuming()
+    if dies == "sampling":
+        draw = curriculum.draw
+        curriculum.draw = lambda n, *, exclude=frozenset(), step=None: (
+            killed(lives, "sampling", release) if step == 3 else draw(n, exclude=exclude, step=step))
+    else:
+        step = trainer.step
+        trainer.step = lambda rr, **kw: killed(lives, "training", release) if len(trainer.steps) == 2 else step(rr, **kw)
+    folder = rd.Folder(root / "r", poll=0.01, timeout=20, stale=0.5)
+    ro, ends, threads = scripted_rollouts(root, folder, curriculum), {}, {}
+    runs = {"sampling": lambda: ro.run(rounds),
+            "training": lambda: rd.train_rounds(folder, trainer, rounds=rounds, lr=0.1, schedule={"warmup": 1},
+                                                keep_train_states=True, log=lambda _: None)}
+    for side, run in runs.items():
+        def go(side=side, run=run):
+            try:
+                ends[side] = run()
+            except BaseException as exc:  # noqa: BLE001 - the test reads it
+                ends[side] = exc
+
+        threads[side] = threading.Thread(target=go, daemon=True)
+        threads[side].start()
+    other = "training" if dies == "sampling" else "sampling"
+    threads[other].join(timeout=15)  # well within the folder's timeout
+    assert not threads[other].is_alive() and threads[dies].is_alive()  # the killed side never ends
+    lost = folder.ended(dies)
+    assert lost["ended"] == "lost" and lost["noticed_by"] == other and folder.alive(dies) is None
+    assert folder.stopped and folder.failed is None and rd._last_trained(folder) == 1
+    if dies == "sampling":
+        assert [rec["round"] for rec in ends["training"]] == [0, 1]
+        assert folder.ended("training")["ended"] == "stopped"
+    else:
+        assert [rec["round"] for rec in ends["sampling"]] == [0, 1, 2]
+        assert folder.ended("sampling")["ended"] == "training lost"
+
+    again, trained, errors = both_sides(root, Resuming(), rounds=rounds, resume=True)
+    assert errors == [] and again.failed is None and not again.stopped
+    assert [rec["round"] for rec in trained] == [2, 3, 4]
+    resumed = json.loads((again.root / "resumes" / "001" / "resume.json").read_text(encoding="utf-8"))
+    assert resumed["rolled"] is (dies == "training")
+    aside = again.root / "resumes" / "001" / "set_aside"
+    assert json.loads((aside / f"ENDED.{dies}").read_text(encoding="utf-8"))["ended"] == "lost"
+    assert records(again, rounds, root) == records(whole, rounds, tmp_path / "whole")
+    before = listing(again)
+    release.set()
+    threads[dies].join(timeout=10)
+    assert isinstance(ends[dies], RuntimeError) and str(ends[dies]) == "the killed side's thread let go"
+    assert listing(again) == before  # no FAILED, STOP, ENDED or heartbeat of its own
+
+
+def test_a_resume_finds_sides_killed_without_a_word_lost_by_their_heartbeats_with_no_marking_by_hand(tmp_path):
+    """Both sides killed without a word, as by a lost machine running both: no ENDED, each heartbeat left as it was.
+    A resume waits until each has not changed for the folder's `stale` seconds, marks it lost, and resumes the run;
+    a sampling side started at once for the resume may find its side's heartbeat stale first, which comes to the same
+    thing."""
+    rounds = 5
+    whole, _, _ = both_sides(tmp_path / "whole", Resuming(), rounds=rounds)
+    folder, _, errors = both_sides(tmp_path / "halves", Resuming(), rounds=rounds, die_drawing=3)
+    assert isinstance(errors[0], KeyError)
+    dead = {}
+    for side in ("training", "sampling"):  # as if both had been killed: no ENDED, their heartbeats as they were
+        (folder.root / f"ENDED.{side}").unlink()
+        dead[side] = stale_heartbeat(folder, side, token=side[0] * 32)
+    trainer = Resuming()
+    again, trained, errors = both_sides(tmp_path / "halves", trainer, rounds=rounds, resume=True, stale=0.5)
+    assert errors == [] and trainer.resumed == ("001", 2) and [rec["round"] for rec in trained] == [2, 3, 4]
+    aside = again.root / "resumes" / "001" / "set_aside"
+    for side in ("training", "sampling"):
+        lost = json.loads((aside / f"ENDED.{side}").read_text(encoding="utf-8"))
+        assert lost["ended"] == "lost" and lost["token"] == dead[side]["token"] and lost["pid"] == 4242
+    assert json.loads((aside / "ENDED.training").read_text(encoding="utf-8"))["noticed_by"] == "a resume"
+    assert records(again, rounds, tmp_path / "halves") == records(whole, rounds, tmp_path / "whole")
+
+
+def test_a_resume_started_before_the_other_side_noticed_a_side_killed_without_a_word_waits_for_it(tmp_path, lives):
+    """The trainer is killed without a word at round 2, in a run whose sampler would find it lost only after a
+    minute. A resume started at once finds it lost by its own look, STOPs the run, waits for the sampler to end there,
+    and resumes, rather than refuse a run whose sampler still beats. A sampler started for the resume while the old
+    one beats is refused (one process a side); started once the old one has ended, it takes the resume up."""
+    rounds, release, root = 5, threading.Event(), tmp_path / "halves"
+    whole, _, _ = both_sides(tmp_path / "whole", Resuming(), rounds=rounds)
+    folder = rd.Folder(root / "r", poll=0.01, timeout=30, stale=60)
+    trainer, ends, gone = Resuming(), {}, threading.Event()
+    step = trainer.step
+    trainer.step = lambda rr, **kw: (killed(lives, "training", release, gone) if len(trainer.steps) == 2
+                                     else step(rr, **kw))
+
+    def side(name, run):
+        def go():
+            try:
+                ends[name] = run()
+            except BaseException as exc:  # noqa: BLE001 - the test reads it
+                ends[name] = exc
+
+        thread = threading.Thread(target=go, daemon=True)
+        thread.start()
+        return thread
+
+    train = dict(rounds=rounds, lr=0.1, schedule={"warmup": 1}, keep_train_states=True, log=lambda _: None)
+    old = {"sampling": side("sampling", lambda: scripted_rollouts(root, folder).run(rounds)),
+           "training": side("training", lambda: rd.train_rounds(folder, trainer, **train))}
+    assert gone.wait(10)  # the trainer is killed
+    quick = rd.Folder(root / "r", poll=0.01, timeout=30, stale=1)
+    resuming = side("resume", lambda: rd.train_rounds(quick, Resuming(), resume=True, **train))
+    with pytest.raises(RuntimeError, match="sampling side of .* is held by a process that is running"):
+        scripted_rollouts(root, quick).run(rounds, resume=True)
+    old["sampling"].join(timeout=15)
+    assert not old["sampling"].is_alive() and [rec["round"] for rec in ends["sampling"]] == [0, 1, 2]
+    sampling = side("sampling again", lambda: scripted_rollouts(root, quick).run(rounds, resume=True))
+    resuming.join(timeout=30)
+    sampling.join(timeout=30)
+    assert [rec["round"] for rec in ends["resume"]] == [2, 3, 4] and len(ends["sampling again"]) == 2
+    aside = quick.root / "resumes" / "001" / "set_aside"
+    lost = json.loads((aside / "ENDED.training").read_text(encoding="utf-8"))
+    assert lost["ended"] == "lost" and lost["noticed_by"] == "a resume"
+    assert json.loads((aside / "ENDED.sampling").read_text(encoding="utf-8"))["ended"] == "training lost"
+    assert records(quick, rounds, root) == records(whole, rounds, tmp_path / "whole")
+    release.set()
+    old["training"].join(timeout=10)
+    assert isinstance(ends["training"], RuntimeError) and not quick.stopped and quick.failed is None
+
+
+class Usurped(FakeTrainer):
+    """A FakeTrainer during whose first step another process takes the training side's heartbeat (it found this one
+    lost, and it is not)."""
+
+    def __init__(self, folder):
+        super().__init__()
+        self.folder = folder
+
+    def step(self, rr, *, lr, drop_zero=True):
+        if not self.steps:
+            stale_heartbeat(self.folder, "training", token="o" * 32)
+        return super().step(rr, lr=lr, drop_zero=drop_zero)
+
+
+def test_a_side_whose_heartbeat_another_process_took_stops_at_its_next_round_and_writes_nothing_more(tmp_path):
+    folder = rd.Folder(tmp_path / "r", poll=0.01, timeout=20, beat=10, stale=30)  # no beat of its own meanwhile
+    for r in range(3):
+        rolled(folder, r, [row(r)])
+    with pytest.raises(RuntimeError, match="ALIVE.training in .* is no longer this process's"):
+        rd.train_rounds(folder, Usurped(folder), rounds=3, lr=0.1, log=lambda _: None)
+    assert (folder.round(0) / "TRAINED").exists() and not (folder.round(1) / "TRAINED").exists()
+    assert folder.failed is None and not folder.stopped and folder.ended("training") is None
+    assert folder.alive("training")["token"] == "o" * 32  # the other process's, left as it was
 
 
 @dataclass(frozen=True)

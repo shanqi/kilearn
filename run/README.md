@@ -271,10 +271,33 @@ positions it replayed and where the trainer would have chosen other experts (`ro
 weighted mean of saved adapters' updates, such as the run's own rounds, as one adapter (`kilearn.adapters.soup`), from
 the model it holds, which then trains on as it was.
 
+The two sides of an RL run (`rl.rounds`: the sampling side, `Rollouts.run`, and the training side, `train_rounds`) each
+run in a process of their own and share only a rounds folder.
+
+- **Heartbeats.** Each side holds a heartbeat there while it runs: `ALIVE.<side>`, with its process (a token, pid,
+  host and start time) and its last beat.
+  - A thread of the side's own refreshes it every `Folder(beat=)` seconds (5 polls by default). A side blocked in a
+    long step (a server's load, a probe, a long update) keeps beating.
+  - A second process started for a side that another process holds and beats is refused before it writes anything.
+- **A side killed without a word.** A side killed by kill -9 or a lost machine writes no `FAILED`, but its heartbeat
+  stops changing.
+  - Once it has not changed for `Folder(stale=)` seconds, the side is lost. The seconds are counted by the clock of
+    the process looking, so another host's clock never counts.
+  - The default is 120 s or 10 beats, whichever is longer, and at least 3 beats. That is twice the 60 s a default NFS
+    mount may cache a file's attributes, and leaves room for a stalled file system or a paused process.
+  - The other side marks it ended, "lost" (`ENDED.<side>`), and STOPs the run. It stops waiting within that bound
+    rather than the folder's `timeout` (2 h).
+
 An RL run that ended before its last round (a side died, or was stopped) resumes in its rounds folder: each side is
 started again with `resume=True` (`rl.rounds.train_rounds`, `Rollouts.run`), built as it was. The training side waits
-for both sides of the earlier run to have ended (each writes `ENDED.<side>` however it ends; one killed without a word
-is marked by hand, `Folder.mark_ended`), takes back its last trained round's adapter and state (`RLTrainer.resume`:
+for both sides of the earlier run to have ended.
+
+- A side has ended once it has written `ENDED.<side>` and taken its heartbeat away. A side whose heartbeat has gone
+  stale was killed without a word: the resume marks it lost, with no marking by hand.
+- Only a run from before heartbeats needs a side marked by hand (`Folder.mark_ended`).
+- A side of the earlier run that still beats while that run is not stopped is running, so the resume is refused.
+
+The training side then takes back its last trained round's adapter and state (`RLTrainer.resume`:
 the optimizer's state, the step counts, the fp32 masters of a base held in bf16, the KL reference and the gate), and
 sets the rest aside under `resumes/NNN/`; the sampling side takes back the curriculum (`Curriculum.restore`; an
 evolver keeps its own state with `state` and `restore`) and serves the last adapter under the name the run gave it.

@@ -39,7 +39,11 @@ later.
     NNN/REFUSED, STOP                             either: the round was refused, the run ends
     FAILED, STOP                                  either: that side died (which side, its error, its traceback); the
                                                   other stops at once rather than wait out the folder's timeout
-    ENDED.training, ENDED.sampling                each its own: that side has ended, and how (Folder.mark_ended)
+    ALIVE.training, ALIVE.sampling                each its own: that side's heartbeat while it runs (its process:
+                                                  token, pid, host, start; its last beat), beaten from a thread every
+                                                  Folder.beat seconds, taken away once the side has ended
+    ENDED.training, ENDED.sampling                each its own: that side has ended, and how (Folder.mark_ended); or
+                                                  either, with STOP: the other side's heartbeat went stale, "lost"
     soup/adapter or soup/peft, soup/soup.json     training: the late/mid/early soup, when asked
     done.json                                     sampling: how the run ended
     resumes/NNN/resume.json, resumes/NNN/set_aside/   training: a resume (where, from what) and what it set aside
@@ -49,10 +53,21 @@ Each side starts in a rounds folder that holds none of its own records (an earli
 one that does with FileExistsError, before it writes anything, unless it is told to resume the run there
 (resume=True).
 
+One process runs each side, and each keeps a heartbeat while it runs (Folder). Before it writes anything, a side
+holds ALIVE.<side>; a second process for the same side of one folder is refused (RuntimeError) while the first
+beats. The heartbeat is beaten from a thread of the side's own, so a side blocked in a long step (a server's load, a
+probe, a long update) keeps beating. The same thread looks at the other side's heartbeat. A side killed without a
+word (kill -9, a lost machine) writes no FAILED, but its heartbeat stops changing. Once it has not changed for the
+folder's `stale` seconds (120 s by default), counted by the looking process's own clock, the side is lost. The other
+side marks it ended, "lost" (ENDED.<side>), and STOPs the run, so it stops waiting at once rather than wait out the
+folder's timeout.
+
 A run that ended before its last round (a side died, or was stopped) resumes in its folder, each side started again
 with resume=True and built as it was (the same settings, refused otherwise). The training side waits for both sides
-of the earlier run to have ended (ENDED.<side>: a side killed without a word writes none, and is marked by hand,
-Folder.mark_ended), then takes back its last trained round's adapter and state (`RLTrainer.resume`: the run's
+of the earlier run to have ended: ENDED.<side> written and the side's heartbeat gone, or its heartbeat stale (a side
+killed without a word: it is marked lost then, with no marking by hand; only a run from before heartbeats needs
+Folder.mark_ended). A side of the earlier run that still beats in a run not stopped is running: the resume is
+refused. The training side then takes back its last trained round's adapter and state (`RLTrainer.resume`: the run's
 optimizer state, step counts, masters, KL reference and gate, checked against the round's record), sets aside what
 the run left after that round (resumes/NNN/set_aside: how it ended, what of the next round the trainer wrote, and that
 round itself unless it was rolled whole), and records the resume, which the sampling side waits for. The sampling side
@@ -79,8 +94,11 @@ import json
 import math
 import os
 import shutil
+import socket
+import threading
 import time
 import traceback
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -101,12 +119,41 @@ SOUP_WEIGHTS = (0.50, 0.35, 0.15)  # late, mid, early
 # ------------------------------------------------------------------------------------------------------------ folder
 
 
+STALE = 120.0  # seconds: the least a heartbeat goes unchanged before its side counts as lost (Folder's `stale`)
+
+
 class Folder:
     """A rounds folder's paths and markers. `poll` is how often a side looks for what the other writes; `timeout` how
-    long it waits for something new before it gives up (TimeoutError). A side that sees STOP or FAILED stops at once."""
+    long it waits for something new before it gives up (TimeoutError). A side that sees STOP or FAILED stops at once.
 
-    def __init__(self, root: str | Path, *, poll: float = 1.0, timeout: float = 7200.0):
+    While a side runs, its process holds the side's heartbeat, ALIVE.<side> (`alive`: a token, pid, host and start
+    time; the last beat and how many). It is refreshed every `beat` seconds (5 polls by default) from a thread of its
+    own, so a side blocked in a long step (a server's load, a probe, a long update) still beats. A side whose
+    heartbeat has not changed for `stale` seconds is lost: it was killed without a word (kill -9, a lost machine). The
+    seconds are counted by the clock of the process looking, so a clock on another host never counts. The other side
+    marks it ended ("lost", ENDED.<side>) and STOPs the run, and a resume counts it ended with no marking by hand.
+
+    `stale` defaults to 120 s or 10 beats, whichever is longer, and must be at least 3 beats. Three things can hold
+    a live side's beats up: a paused process, a stalled file system, or a long call that keeps Python's interpreter
+    lock. Another host may also see a file's new content only once its cached attributes expire (60 s at most on a
+    default NFS mount). A process that holds a side another process holds does not run (one process a side). A side
+    whose holder still beats is waited for as before, up to `timeout` for something new. Keep `stale` below `timeout`,
+    or a dead side's peer gives up on the timeout first."""
+
+    def __init__(self, root: str | Path, *, poll: float = 1.0, timeout: float = 7200.0, beat: float | None = None,
+                 stale: float | None = None):
         self.root, self.poll, self.timeout = Path(root), float(poll), float(timeout)
+        self.beat = 5.0 * self.poll if beat is None else float(beat)
+        self.stale = max(STALE, 10.0 * self.beat) if stale is None else float(stale)
+        if not self.beat > 0 or not self.stale >= 3 * self.beat:
+            raise ValueError(f"a heartbeat beats every beat > 0 seconds and goes stale after at least 3 beats: beat "
+                             f"{self.beat}, stale {self.stale}")
+
+    def _lost_after(self, holder: Mapping[str, Any] | None = None) -> float:
+        """How long `holder`'s heartbeat may go unchanged before its side counts as lost: `stale`, or 3 of the beats
+        it says it makes, when those are longer (a side started with a slower beat)."""
+        every = (holder or {}).get("every")
+        return max(self.stale, 3.0 * float(every)) if isinstance(every, (int, float)) else self.stale
 
     @property
     def init(self) -> Path:
@@ -150,9 +197,11 @@ class Folder:
 
     def mark_ended(self, side: str, ended: str = "marked by hand", **record: Any) -> None:
         """`side` ("training" or "sampling") has ended: ENDED.<side>, how ("rounds", "stopped", "refused", "failed")
-        and `record`. Each side writes its own as it ends, whatever ends it, and a resume waits for both
-        (`train_rounds(resume=True)`), so it never moves what a side still running writes. A side killed without a
-        word (kill -9, a machine lost) writes none: mark it by hand, once it is gone, to resume its run."""
+        and `record`. Each side writes its own as it ends, whatever ends it, with its process (token, pid, host),
+        then takes its heartbeat away. A resume waits for both (`train_rounds(resume=True)`), so it never moves what
+        a side still running writes. A side killed without a word (kill -9, a lost machine) writes none; its
+        heartbeat goes stale, and whoever finds it so marks it ended, "lost". Mark a side by hand, once it is gone,
+        only where it kept no heartbeat (a run started before heartbeats existed)."""
         if side not in _OWN:
             raise ValueError(f"a rounds folder's sides are {sorted(_OWN)}, not {side!r}")
         _write_json(self.root / f"ENDED.{side}", {"side": side, "ended": ended, "time": _now(), **record})
@@ -163,6 +212,17 @@ class Folder:
             return json.loads((self.root / f"ENDED.{side}").read_text(encoding="utf-8"))
         except FileNotFoundError:
             return None
+
+    def alive(self, side: str) -> dict | None:
+        """What ALIVE.<side> says: the process holding that side (token, pid, host, started), its last beat ("beat"),
+        how many it has made ("beats") and how often it beats ("every"); "resuming" while it waits to take up a
+        resume. None when no process holds the side; {} for one not readable whole."""
+        try:
+            return json.loads((self.root / f"ALIVE.{side}").read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return None
+        except (ValueError, UnicodeDecodeError):  # written by a file system without hard links, and not whole yet
+            return {}
 
     def wait(self, *done: Path) -> Path | None:
         """The first of `done` to appear; None when the folder is stopped first. TimeoutError after `timeout`."""
@@ -189,6 +249,248 @@ def _read_json(path: Path) -> Any:
 
 def _now() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+# ---------------------------------------------------------------------------------------------------------- liveness
+
+
+def _write_whole(path: Path, payload: Any) -> None:
+    """`payload` as JSON at `path`, written whole under a name of this writer's own, then renamed over it."""
+    tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex[:12]}.tmp")
+    tmp.write_text(json.dumps(payload, sort_keys=True, default=float) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _create_whole(path: Path, payload: Any) -> bool:
+    """`payload` as JSON at `path` where nothing is there yet, written whole beside it and linked into place; False,
+    nothing written, where something is. A file system without hard links gets an exclusive create instead, which a
+    reader may find not yet whole."""
+    tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex[:12]}.tmp")
+    text = json.dumps(payload, sort_keys=True, default=float) + "\n"
+    tmp.write_text(text, encoding="utf-8")
+    try:
+        os.link(tmp, path)
+        return True
+    except FileExistsError:
+        return False
+    except OSError:
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            return False
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        return True
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _who(holder: Mapping[str, Any]) -> str:
+    return f"pid {holder.get('pid')} on {holder.get('host')} (started {holder.get('started')})"
+
+
+def _drop(folder: Folder, side: str, token: str | None) -> None:
+    """ALIVE.<side> taken away, where it is still the heartbeat of the process with `token`."""
+    held = folder.alive(side)
+    if held is not None and held.get("token") == token:
+        (folder.root / f"ALIVE.{side}").unlink(missing_ok=True)
+
+
+def _ended_itself(folder: Folder, side: str, holder: Mapping[str, Any]) -> bool:
+    """Whether `holder`, the process holding `side`, has written its own ENDED.<side>: it is taking its heartbeat
+    away."""
+    ended = folder.ended(side)
+    return (ended is not None and holder.get("token") is not None and ended.get("token") == holder.get("token")
+            and ended.get("ended") != "lost")
+
+
+class _Look:
+    """One side's heartbeat as this process sees it: when its beats last changed, by this process's clock
+    (time.monotonic), so a clock on another host never counts."""
+
+    def __init__(self, folder: Folder):
+        self.folder = folder
+        self.key: tuple | None = None
+        self.since = 0.0
+        self.beating = False  # its beats changed while this process looked
+
+    def see(self, holder: Mapping[str, Any]) -> str:
+        """"new" (a holder not seen before), "beating" (it beat since the last look), "same", or "stale" (no beat for
+        the folder's bound, `Folder._lost_after`)."""
+        key, now = (holder.get("token"), holder.get("beats")), time.monotonic()
+        if key != self.key:
+            new = self.key is None or self.key[0] != key[0]
+            self.key, self.since, self.beating = key, now, not new
+            return "new" if new else "beating"
+        return "stale" if now - self.since > self.folder._lost_after(holder) else "same"
+
+
+def _lose(folder: Folder, side: str, holder: Mapping[str, Any], *, by: str, log: Callable[[str], None]) -> bool:
+    """`side`'s holder (`holder`, as ALIVE.<side> said) is lost: ENDED.<side> says so, where no ENDED.<side> is there
+    yet, and its heartbeat goes. False, nothing done, where ALIVE.<side> no longer holds it (another look found it
+    first, or another process holds the side)."""
+    held = folder.alive(side)
+    if held is None or held.get("token") != holder.get("token"):
+        return False
+    after = folder._lost_after(holder)
+    _create_whole(folder.root / f"ENDED.{side}", {
+        "side": side, "ended": "lost", "time": _now(), "noticed_by": by, "after_s": after,
+        "last_beat": holder.get("beat"), **{k: holder.get(k) for k in ("token", "pid", "host", "started", "beats")}})
+    _drop(folder, side, holder.get("token"))
+    log(f"the {side} side is lost: {_who(holder)} last beat at {holder.get('beat')}, none for {after:.0f} s")
+    return True
+
+
+class _Live:
+    """This process's hold on one side of a rounds folder: its heartbeat, ALIVE.<side>. It is claimed before the
+    side writes anything (`claim`: refused while another process holds the side and beats), beaten every
+    `Folder.beat` seconds from a thread of its own, and taken away once the side has written its ENDED.<side>
+    (`close`). From the same thread, once `watch` is called, it looks at the other side's heartbeat: the process the
+    other side ran with is gone when its heartbeat went stale (it is marked ended, "lost"), when another look marked
+    it lost, or when another process holds that side now. The run then STOPs. A side whose own heartbeat another
+    process has taken (it was found lost and is not) stops at its next round (`check`) and writes nothing more."""
+
+    def __init__(self, folder: Folder, side: str, log: Callable[[str], None]):
+        self.folder, self.side, self.log = folder, side, log
+        self.token = uuid.uuid4().hex
+        self.path = folder.root / f"ALIVE.{side}"
+        self.record: dict[str, Any] | None = None
+        self.taken = self.ended = self.running = False
+        self._lock = threading.Lock()
+        self._halt = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._peer: str | None = None
+        self._following: str | None = None
+        self._look = _Look(folder)
+        self._failing = False  # said once: a beat could not be written
+
+    def identity(self) -> dict[str, Any]:
+        return {"token": self.token, "pid": os.getpid(), "host": socket.gethostname()}
+
+    def claim(self, *, resuming: bool = False) -> None:
+        """Hold the side, or refuse (RuntimeError, nothing written) while another process holds it and beats. A
+        holder that has ended is waited out; one whose heartbeat goes stale while this looks (`Folder.stale`) is
+        marked lost, and the side is this process's."""
+        folder = self.folder
+        folder.root.mkdir(parents=True, exist_ok=True)
+        now = _now()
+        self.record = {"side": self.side, **self.identity(), "started": now, "beat": now, "beats": 0,
+                       "every": folder.beat, "resuming": resuming}
+        look, said = _Look(folder), False
+        while not _create_whole(self.path, self.record):
+            holder = folder.alive(self.side)
+            if holder is None:  # it went between the two looks
+                continue
+            seen = look.see(holder)
+            if seen == "beating":
+                self.record = None
+                raise RuntimeError(f"the {self.side} side of {folder.root} is held by a process that is running: "
+                                   f"{_who(holder)} beats (ALIVE.{self.side}); one process a side")
+            if seen == "stale":
+                _lose(folder, self.side, holder, by=f"a {self.side} side starting", log=self.log)
+                continue
+            if _ended_itself(folder, self.side, holder):
+                _drop(folder, self.side, holder.get("token"))
+                continue
+            if not said:
+                said = True
+                self.log(f"the {self.side} side of {folder.root} is held by {_who(holder)}, last beat at "
+                         f"{holder.get('beat')}: waiting up to {folder._lost_after(holder):.0f} s to see whether it "
+                         "still beats")
+            time.sleep(folder.poll)
+        self._thread = threading.Thread(target=self._beating, name=f"rounds-{self.side}-heartbeat", daemon=True)
+        self._thread.start()
+
+    def resumed(self) -> None:
+        """This side has taken up its resume: it is the run's side now, no longer one waiting to resume it."""
+        with self._lock:
+            if self.record is not None and not self.taken:
+                self.record = {**self.record, "resuming": False}
+                _write_whole(self.path, self.record)
+
+    def watch(self, peer: str) -> None:
+        """Look at `peer`'s heartbeat at every beat from now on, and stop the run when the process it runs with is
+        gone."""
+        self.running, self._peer = True, peer
+
+    def holds(self) -> bool:
+        """Whether ALIVE.<side> is still this process's."""
+        if self.record is None or self.taken:
+            return False
+        held = self.folder.alive(self.side)
+        return held is not None and held.get("token") == self.token
+
+    def check(self) -> None:
+        """RuntimeError when this side's heartbeat is no longer this process's (read now, not at the last beat)."""
+        if not self.holds():
+            raise RuntimeError(f"ALIVE.{self.side} in {self.folder.root} is no longer this process's: it was found "
+                               f"lost, or another process holds the {self.side} side; this one stops and writes "
+                               "nothing more")
+
+    def close(self) -> None:
+        """Stop beating, and take the heartbeat away: once ENDED.<side> is written, or when the side never ran. A
+        side that ran and could not write it keeps its heartbeat, which goes stale: it is found lost."""
+        self._halt.set()
+        if self._thread is not None:
+            self._thread.join(timeout=max(10.0, 2 * self.folder.beat))
+        with self._lock:
+            if self.record is not None and not self.taken and (self.ended or not self.running):
+                _drop(self.folder, self.side, self.token)
+
+    def _beating(self) -> None:
+        while not self._halt.wait(self.folder.beat):
+            try:
+                self._beat()
+                if self._peer is not None and not self.taken:
+                    self._look_at_peer()
+            except Exception as error:  # noqa: BLE001 - a file system that fails a beat: the next one tries again
+                if not self._failing:
+                    self._failing = True
+                    self.log(f"the {self.side} side's heartbeat: {type(error).__name__}: {error}; trying again")
+            if self.taken:
+                return
+
+    def _beat(self) -> None:
+        with self._lock:
+            if self._halt.is_set() or self.record is None:
+                return
+            held = self.folder.alive(self.side)
+            if held is None or held.get("token") != self.token:
+                self.taken = True
+                self.log(f"ALIVE.{self.side} is no longer this process's ("
+                         + ("taken away" if held is None else f"held by {_who(held)}")
+                         + f"): the {self.side} side was found lost, or another process holds it; this one stops")
+                return
+            self.record = {**self.record, "beat": _now(), "beats": self.record["beats"] + 1}
+            _write_whole(self.path, self.record)
+
+    def _look_at_peer(self) -> None:
+        peer = self._peer
+        assert peer is not None
+        if self._following is None:
+            holder = self.folder.alive(peer)
+            if holder is None or holder.get("resuming"):
+                return
+            self._following = holder.get("token")
+        ended = self.folder.ended(peer)
+        if ended is not None and ended.get("token") == self._following:
+            self._peer = None
+            if ended.get("ended") != "lost":
+                return  # it ended itself
+            why = "is lost"
+        else:
+            holder = self.folder.alive(peer)
+            if holder is None:
+                return
+            if holder.get("token") != self._following:
+                why = f"is held by another process now, {_who(holder)}"
+            elif self._look.see(holder) == "stale" and _lose(self.folder, peer, holder, by=self.side, log=self.log):
+                why = "is lost"
+            else:
+                return
+        self._peer = None
+        self.log(f"the {peer} side this {self.side} side ran with {why}: the run stops")
+        self.folder.stop()
 
 
 def _plain(settings: Mapping[str, Any]) -> dict:
@@ -259,8 +561,12 @@ def _last_trained(folder: Folder) -> int:
 
 def _sampling_started(folder: Folder) -> bool:
     """Whether the run's sampling side started: it holds records, or it recorded its settings (init/run.json), which
-    it does as soon as round 0's adapter is there, before it serves and probes it."""
+    it does as soon as round 0's adapter is there, before it serves and probes it, or a process holds that side (its
+    heartbeat, ALIVE.sampling) for the run, not to resume it."""
     if _held(folder, "sampling"):
+        return True
+    holder = folder.alive("sampling")
+    if holder is not None and not holder.get("resuming"):
         return True
     try:
         return "sampling" in _read_json(folder.init / "run.json")
@@ -268,24 +574,58 @@ def _sampling_started(folder: Folder) -> bool:
         return False
 
 
+def _not_ended(folder: Folder, side: str, look: _Look, log: Callable[[str], None]) -> str | None:
+    """Why `side` of the earlier run has not ended (what to wait for), or None once it has. It has ended when it wrote
+    ENDED.<side> and no process of that run holds the side any more (a process holding it to resume the run does not
+    count). It has also ended when its heartbeat went stale while this looked (`Folder.stale`): it is marked ended,
+    "lost", and the run STOPs, so the other side ends too."""
+    root, holder = folder.root, folder.alive(side)
+    if holder is not None and holder.get("resuming"):
+        holder = None  # it holds the side to resume the run: the earlier run's ended before it could hold it
+    if holder is None:
+        if folder.ended(side) is not None:
+            return None
+        return (f"waiting for the {side} side of the run in {root} to end: it holds no heartbeat (ALIVE.{side}) and has "
+                f"not ended (ENDED.{side}). A side from before heartbeats ends at STOP; one killed without a word never "
+                "writes it, so mark it once it is gone (Folder.mark_ended)")
+    if _ended_itself(folder, side, holder):
+        return None  # it ended, and is taking its heartbeat away
+    if look.see(holder) == "stale" and _lose(folder, side, holder, by="a resume", log=log):
+        folder.stop()
+        return None
+    return (f"waiting for the {side} side of the run in {root} to end: {_who(holder)} holds it (ALIVE.{side})"
+            + ("" if look.beating else ", no beat seen yet")
+            + f"; it ends at STOP, or counts as lost once its heartbeat has not changed for "
+              f"{folder._lost_after(holder):.0f} s")
+
+
 def _wait_ended(folder: Folder, log: Callable[[str], None]) -> None:
-    """Wait for each side of the earlier run to have ended (ENDED.<side>, `Folder.mark_ended`): the training side, and
-    the sampling side where it started (`_sampling_started`). TimeoutError after the folder's timeout."""
+    """Wait for each side of the earlier run to have ended (`_not_ended`): the training side, and the sampling side
+    where it started (`_sampling_started`). A side killed without a word is found lost once its heartbeat has not
+    changed for the folder's `stale` seconds; one from before heartbeats is waited for until it is marked ended by hand
+    (Folder.mark_ended). A run that is running is refused (RuntimeError): one not stopped, each of whose sides has
+    ended or beats, a beat seen of one at least. TimeoutError after the folder's timeout."""
     sides = ["training"] + (["sampling"] if _sampling_started(folder) else [])
-    t0, said = time.monotonic(), False
+    looks = {side: _Look(folder) for side in sides}
+    t0, said = time.monotonic(), {}
     while True:
-        waiting = [side for side in sides if folder.ended(side) is None]
+        waiting = {side: why for side in sides if (why := _not_ended(folder, side, looks[side], log)) is not None}
         if not waiting:
             return
-        if not said:
-            said = True
-            log(f"waiting for the {' and '.join(waiting)} side of the run in {folder.root} to end (ENDED.<side>): a "
-                "side still running ends at STOP; one killed without a word never writes it, so mark it once it is "
-                "gone (Folder.mark_ended)")
+        beating = [side for side in waiting if looks[side].beating]
+        if beating and len(beating) == len(waiting) and not folder.stopped:
+            holder = folder.alive(beating[0]) or {}
+            raise RuntimeError(f"the {' and '.join(beating)} side of the run in {folder.root} is running: "
+                               f"{_who(holder)} beats (ALIVE.{beating[0]}) and the run is not stopped. Stop it "
+                               "(Folder.stop), then resume once it has ended")
+        for side, why in waiting.items():
+            if said.get(side) != why:
+                said[side] = why
+                log(why)
         if time.monotonic() - t0 > folder.timeout:
             raise TimeoutError(f"the {' and '.join(waiting)} side of the run in {folder.root} has not ended after "
-                               f"{folder.timeout:.0f} s: stop it (Folder.stop), or, if it was killed, mark it ended "
-                               "(Folder.mark_ended), then resume")
+                               f"{folder.timeout:.0f} s: stop it (Folder.stop), or, if it was killed before it kept a "
+                               "heartbeat, mark it ended (Folder.mark_ended), then resume")
         time.sleep(folder.poll)
 
 
@@ -320,11 +660,13 @@ def _set_aside(folder: Folder, r: int, to: Path) -> tuple[list[str], bool]:
     return moved, kept
 
 
-def _resume_training(folder: Folder, trainer, settings: Mapping[str, Any], *, log: Callable[[str], None]) -> dict:
+def _resume_training(folder: Folder, trainer, settings: Mapping[str, Any], *, live: _Live,
+                     log: Callable[[str], None]) -> dict:
     """Resume the training side of the run in `folder` (`train_rounds(resume=True)`): checked first, nothing written
-    until every check passed; then the trainer takes back its last trained round's adapter and state, what the run
-    left after that round is set aside, and the resume is recorded (resumes/NNN/resume.json), which the sampling side
-    waits for. Returns that record."""
+    until every check passed but this side's heartbeat, which it holds once both sides of the earlier run have ended
+    (`live`); then the trainer takes back its last trained round's adapter and state, what the run left after that
+    round is set aside, and the resume is recorded (resumes/NNN/resume.json), which the sampling side waits for.
+    Returns that record."""
     try:
         run = _read_json(folder.init / "run.json")
     except FileNotFoundError:
@@ -352,6 +694,7 @@ def _resume_training(folder: Folder, trainer, settings: Mapping[str, Any], *, lo
 
     last_trained()  # a run that finished is refused at once
     _wait_ended(folder, log)
+    live.claim(resuming=True)  # one process resumes the training side: a second one is refused here
     r = last_trained()  # read again: a side still ending may train a round, and drop the state before it, meanwhile
     d = folder.init if r < 0 else folder.round(r)
     record = _read_json(d / ("load.json" if r < 0 else "step.json")).get("train_state")
@@ -371,6 +714,7 @@ def _resume_training(folder: Folder, trainer, settings: Mapping[str, Any], *, lo
     if not callable(resume):
         raise TypeError(f"{type(trainer).__name__} cannot take back a saved adapter and state (no `resume`)")
     taken = resume(d / "adapter", state_path)
+    live.check()  # still this side's, before anything moves
     made = folder.root / "resumes"
     k = max((int(p.name) for p in made.iterdir() if p.name.isdigit()), default=0) + 1 if made.is_dir() else 1
     to = _resume_dir(folder, k)
@@ -385,6 +729,7 @@ def _resume_training(folder: Folder, trainer, settings: Mapping[str, Any], *, lo
             if (to / "set_aside" / name).exists():
                 os.replace(to / "set_aside" / name, folder.root / name)
         raise
+    live.resumed()
     log(f"resumed at round {r + 1:03d} from {d.name}'s adapter and state" + (", its rows kept" if kept else "")
         + (f"; set aside {len(moved)} paths in {to}" if moved else ""))
     return out
@@ -714,29 +1059,45 @@ class Rollouts:
         it. Ends after `rounds`, at STOP, at FAILED (the training side died), or at a refused round. Returns each
         round's record (the rounds this call rolled). An error that ends this side writes FAILED and STOP
         (Folder.fail) before it goes on, so the training side stops at once; however it ends, it writes ENDED.sampling
-        (Folder.mark_ended). A folder that holds sampling records already is refused, unless `resume` (module
-        docstring): then this side waits for the training side's resume and goes on from it. The sampling settings go
-        into init/run.json once round 0's adapter is there."""
-        resumed = None
-        if resume and (_held(self.folder, "sampling") or self.folder.ended("training") is not None
-                       or _unclaimed(self.folder) is not None or (self.folder.root / "resumes").is_dir()):
-            resumed = self._claim(rounds)
-        else:
-            _starts_empty(self.folder, "sampling")
-        ended = "failed"
+        (Folder.mark_ended), then takes its heartbeat away. A folder that holds sampling records already is refused,
+        unless `resume` (module docstring): then this side waits for the training side's resume and goes on from it.
+        The sampling settings go into init/run.json once round 0's adapter is there.
+        Before it writes anything this side holds its heartbeat, ALIVE.sampling, beaten from a thread (Folder): a
+        second process for the sampling side of one folder is refused (RuntimeError) while the first beats. The same
+        thread looks at the training side's heartbeat. When the trainer this side runs with is lost (killed without
+        a word: its heartbeat has not changed for the folder's `stale` seconds), it is marked ended, "lost", and the
+        run STOPs. This side then stops at once, as at FAILED, and done.json says "training lost"."""
+        live = _Live(self.folder, "sampling", self.log)
         try:
-            out, ended = self._run(rounds, resumed)
-            return out
-        except BaseException as error:
-            self.folder.fail("sampling", error)
-            raise
+            resumed = None
+            if resume and (_held(self.folder, "sampling") or self.folder.ended("training") is not None
+                           or _unclaimed(self.folder) is not None or (self.folder.root / "resumes").is_dir()):
+                resumed = self._claim(rounds, live)
+            else:
+                _starts_empty(self.folder, "sampling")
+                live.claim()
+            live.watch("training")
+            ended = "failed"
+            try:
+                out, ended = self._run(rounds, resumed, live)
+                return out
+            except BaseException as error:
+                if live.holds():  # a side another process holds now writes nothing more
+                    self.folder.fail("sampling", error)
+                raise
+            finally:
+                if live.holds():
+                    self.folder.mark_ended("sampling", ended, **live.identity(),
+                                           **({"resume": resumed["resume"]} if resumed else {}))
+                    live.ended = True
         finally:
-            self.folder.mark_ended("sampling", ended, **({"resume": resumed["resume"]} if resumed else {}))
+            live.close()
 
-    def _claim(self, rounds: int) -> dict[str, Any]:
+    def _claim(self, rounds: int, live: _Live) -> dict[str, Any]:
         """A resumed run's sampling side: its settings checked against init/run.json's (refused, ValueError, when they
-        differ: nothing written), then the training side's resume waited for (resumes/NNN/resume.json, one this side
-        has not claimed: TimeoutError after the folder's timeout) and claimed (resumes/NNN/sampling.json). Returns the
+        differ: nothing written), then its heartbeat held (`live`, "resuming": refused while another process holds
+        the sampling side), the training side's resume waited for (resumes/NNN/resume.json, one this side has not
+        claimed: TimeoutError after the folder's timeout) and claimed (resumes/NNN/sampling.json). Returns the
         training side's record."""
         try:
             held = _read_json(self.folder.init / "run.json").get("sampling")
@@ -754,6 +1115,7 @@ class Rollouts:
         if done is not None and done.get("ended") == "rounds" and _unclaimed(self.folder) is None:
             raise ValueError(f"nothing to resume in {self.folder.root}: the sampling side rolled all its rounds "
                              f"(done.json)")
+        live.claim(resuming=True)
         t0, said = time.monotonic(), False
         while True:
             k = _unclaimed(self.folder)
@@ -768,6 +1130,7 @@ class Rollouts:
                     with os.fdopen(fd, "w", encoding="utf-8") as f:
                         json.dump({"round": record["round"], "rolled": record["rolled"], "time": _now()}, f,
                                   sort_keys=True)
+                    live.resumed()
                     return record
             if not said:
                 said = True
@@ -838,14 +1201,15 @@ class Rollouts:
             _write_json(recorded, {**self.served, "unchanged_from": str(d / "adapter")} if same else self.served)
 
     def _ended(self) -> str:
-        """Why a stopped run ended, for done.json: "stop", or the side that failed."""
+        """Why a stopped run ended, for done.json: "stop", the side that failed, or "training lost"."""
         failed = self.folder.failed
         if failed is None:
-            return "stop"
+            return "training lost" if (self.folder.ended("training") or {}).get("ended") == "lost" else "stop"
         self.log(f"the run stopped: {failed.splitlines()[0]}")
         return f"{failed.split(':', 1)[0]} failed"
 
-    def _run(self, rounds: int, resumed: Mapping[str, Any] | None) -> tuple[list[dict[str, Any]], str]:
+    def _run(self, rounds: int, resumed: Mapping[str, Any] | None,
+             live: _Live) -> tuple[list[dict[str, Any]], str]:
         out: list[dict[str, Any]] = []
         init = self.folder.init
         if resumed is not None and _held(self.folder, "sampling"):
@@ -868,6 +1232,7 @@ class Rollouts:
             start, rolled = 0, False
         ended = "rounds"
         for r in range(start, rounds):
+            live.check()
             if not (rolled and r == start):  # a round kept whole from before the resume trains as it is
                 if self.folder.stopped:
                     ended = self._ended()
@@ -951,11 +1316,18 @@ def train_rounds(folder: Folder, trainer, *, rounds: int, lr: float, schedule: M
     trainer's own (`trainer.refusals`: an RLTrainer's are kilearn.loop.MismatchRefused, its mismatch gate's); () none.
     Any other error that ends this side writes FAILED and STOP (Folder.fail) before it goes on, so the sampling side
     stops at once; when the sampling side stops or dies first, this side returns the rounds it trained. However it
-    ends, it writes ENDED.training (Folder.mark_ended).
+    ends, it writes ENDED.training (Folder.mark_ended), then takes its heartbeat away.
+    Before it writes anything this side holds its heartbeat, ALIVE.training, beaten from a thread, so a long step
+    keeps it beating (Folder). A second process for the training side of one folder is refused (RuntimeError) while
+    the first beats. The same thread looks at the sampling side's heartbeat. When the sampler this side runs with is
+    lost (killed without a word: its heartbeat has not changed for the folder's `stale` seconds), it is marked ended,
+    "lost", and the run STOPs: this side stops waiting at once and returns the rounds it trained.
     A folder that holds training records already is refused, unless `resume`: then the run in it resumes after its
-    last trained round (module docstring), with the trainer's `resume`, and this returns the rounds trained since. The
-    training settings (these and the trainer's `settings()`) go into init/run.json before round 0's adapter is saved;
-    a resumed run's must equal them.
+    last trained round (module docstring), with the trainer's `resume`, and this returns the rounds trained since.
+    The resume waits for both sides of the earlier run to have ended, and counts a side whose heartbeat went stale as
+    ended, "lost", with no marking by hand. A side of it that still beats in a run that is not stopped is running:
+    refused (RuntimeError). The training settings (these and the trainer's `settings()`) go into init/run.json before
+    round 0's adapter is saved; a resumed run's must equal them.
     Where the trainer keeps its optimizer's state (`save_state`), train_state.pt is written beside each adapter and
     its hash recorded in that round's step.json (init's in load.json); once it is, the one before it is removed, so
     the folder holds the latest only (each is about twice the adapter, in fp32, and nothing reads the older ones).
@@ -995,29 +1367,37 @@ def train_rounds(folder: Folder, trainer, *, rounds: int, lr: float, schedule: M
                 "soup_every": soup_every, "soup_form": soup_form, "overlap": overlap, "updates": updates,
                 "publish": None if publish is None else described(publish), "refused": [described(t) for t in refusals],
                 "keep_train_states": keep_train_states, "trainer": _settings(trainer)}
-    resumed = None
-    if resume and _held(folder, "training"):
-        resumed = _resume_training(folder, trainer, settings, log=log)
-    else:
-        _starts_empty(folder, "training")
-    marked: list[BaseException] = []  # a refusal this side marked REFUSED: the run ended, nothing died
-    ended = "failed"
+    live = _Live(folder, "training", log)
     try:
-        out = _train_rounds(folder, trainer, settings, rounds=rounds, lr=lr, schedule=schedule, null=null,
-                            soup_every=soup_every, soup_form=soup_form, publish=publish, refusals=refusals,
-                            marked=marked, overlap=overlap, updates=updates, keep_train_states=keep_train_states,
-                            resumed=resumed, log=log)
-        ended = "rounds" if _last_trained(folder) >= rounds - 1 else "stopped"
-        return out
-    except BaseException as error:
-        if any(error is m for m in marked):
-            ended = "refused"
+        resumed = None
+        if resume and _held(folder, "training"):
+            resumed = _resume_training(folder, trainer, settings, live=live, log=log)
         else:
-            folder.fail("training", error)
-        raise
+            _starts_empty(folder, "training")
+            live.claim()
+        live.watch("sampling")
+        marked: list[BaseException] = []  # a refusal this side marked REFUSED: the run ended, nothing died
+        ended = "failed"
+        try:
+            out = _train_rounds(folder, trainer, settings, rounds=rounds, lr=lr, schedule=schedule, null=null,
+                                soup_every=soup_every, soup_form=soup_form, publish=publish, refusals=refusals,
+                                marked=marked, overlap=overlap, updates=updates, keep_train_states=keep_train_states,
+                                resumed=resumed, live=live, log=log)
+            ended = "rounds" if _last_trained(folder) >= rounds - 1 else "stopped"
+            return out
+        except BaseException as error:
+            if any(error is m for m in marked):
+                ended = "refused"
+            elif live.holds():  # a side another process holds now writes nothing more
+                folder.fail("training", error)
+            raise
+        finally:
+            if live.holds():
+                folder.mark_ended("training", ended, trained=_last_trained(folder) + 1, **live.identity(),
+                                  **({"resume": resumed["resume"]} if resumed else {}))
+                live.ended = True
     finally:
-        folder.mark_ended("training", ended, trained=_last_trained(folder) + 1,
-                          **({"resume": resumed["resume"]} if resumed else {}))
+        live.close()
 
 
 def _save_state(trainer, d: Path, folder: Folder) -> dict | None:
@@ -1041,7 +1421,7 @@ def _train_rounds(folder: Folder, trainer, settings: Mapping[str, Any], *, round
                   schedule: Mapping[str, Any] | None, null: bool, soup_every: int | None, soup_form: str,
                   publish: Callable[[Path, Path], Mapping] | None, refusals: tuple[type[BaseException], ...],
                   marked: list[BaseException], overlap: bool, updates: int, keep_train_states: bool,
-                  resumed: Mapping[str, Any] | None, log: Callable[[str], None]) -> list[dict]:
+                  resumed: Mapping[str, Any] | None, live: _Live, log: Callable[[str], None]) -> list[dict]:
     init = folder.init
     if resumed is None:
         init.mkdir(parents=True, exist_ok=True)
@@ -1060,6 +1440,7 @@ def _train_rounds(folder: Folder, trainer, settings: Mapping[str, Any], *, round
     applied: list[bool] = ["skipped" not in _read_json(folder.round(n) / "step.json") for n in range(start)]
     out: list[dict] = []
     for r in range(start, rounds):
+        live.check()
         d = folder.round(r)
         made = sum(applied)
         rate = lr if schedule is None else cosine_lr(made, int(schedule.get("rounds") or rounds), lr,
@@ -1082,6 +1463,8 @@ def _train_rounds(folder: Folder, trainer, settings: Mapping[str, Any], *, round
             update.discard()
             if folder.failed is not None:
                 log(f"round {r:03d}: not trained, {folder.failed.splitlines()[0]}")
+            elif (folder.ended("sampling") or {}).get("ended") == "lost":
+                log(f"round {r:03d}: not trained, the sampling side is lost (no heartbeat)")
             return out
         rollout = parts.rollout
         counts = dict(rollout.get("row_counts") or {})
