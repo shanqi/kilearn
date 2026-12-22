@@ -719,6 +719,7 @@ module kilearn_run.device
     .memory(self) -> 'dict'
     .prepare(self, loaded: 'Loaded', *, params: 'ParamsSpec', precision: 'str', optimizer: 'OptimizerSpec', admit: 'Callable[[Any, str], dict]', seed: 'int' = 0, start_step: 'int' = 0, quarantined: 'Sequence[str]' = (), activation_checkpointing: 'bool' = False, deterministic: 'bool' = False, tf32: 'bool' = False, run_options: 'Mapping | None' = None) -> 'Session'
     .release(self) -> 'None'
+    .restore(self, session: 'Session', state: 'Mapping') -> 'None'
     .save(self, session: 'Session', out_dir: 'str | Path', *, step: 'int', data_sha256: 'str | None', train_state: 'Mapping | None', codec: 'Mapping | None') -> 'dict'
     .share(self, session: 'Session') -> 'None'
     .step(self, session: 'Session', micro_batches: 'Sequence[Batch]', signals: 'Sequence[Signal]', *, max_grad_norm: 'float | None', lr: 'float', gate=None) -> 'StepMetrics'
@@ -750,6 +751,7 @@ module kilearn_run.device.base
     .memory(self) -> 'dict'
     .prepare(self, loaded: 'Loaded', *, params: 'ParamsSpec', precision: 'str', optimizer: 'OptimizerSpec', admit: 'Callable[[Any, str], dict]', seed: 'int' = 0, start_step: 'int' = 0, quarantined: 'Sequence[str]' = (), activation_checkpointing: 'bool' = False, deterministic: 'bool' = False, tf32: 'bool' = False, run_options: 'Mapping | None' = None) -> 'Session'
     .release(self) -> 'None'
+    .restore(self, session: 'Session', state: 'Mapping') -> 'None'
     .save(self, session: 'Session', out_dir: 'str | Path', *, step: 'int', data_sha256: 'str | None', train_state: 'Mapping | None', codec: 'Mapping | None') -> 'dict'
     .share(self, session: 'Session') -> 'None'
     .step(self, session: 'Session', micro_batches: 'Sequence[Batch]', signals: 'Sequence[Signal]', *, max_grad_norm: 'float | None', lr: 'float', gate=None) -> 'StepMetrics'
@@ -801,6 +803,7 @@ module kilearn_run.device.replicated
     .memory(self) -> 'dict'
     .prepare(self, loaded: 'Loaded', **kwargs) -> 'Session'
     .release(self) -> 'None'
+    .restore(self, session: 'Session', state: 'Mapping') -> 'None'
     .save(self, session: 'Session', out_dir, **kwargs) -> 'dict'
     .share(self, session: 'Session') -> 'None'
     .step(self, session: 'Session', micro_batches: 'Sequence[Batch]', signals: 'Sequence[Signal]', *, max_grad_norm: 'float | None', lr: 'float', gate=None) -> 'StepMetrics'
@@ -817,6 +820,7 @@ module kilearn_run.device.torch_backend
     .memory(self) -> 'dict'
     .prepare(self, loaded: 'Loaded', *, params: 'ParamsSpec', precision: 'str', optimizer: 'OptimizerSpec', admit: 'Callable[[Any, str], dict]', seed: 'int' = 0, start_step: 'int' = 0, quarantined: 'Sequence[str]' = (), activation_checkpointing: 'bool' = False, deterministic: 'bool' = False, tf32: 'bool' = False, run_options: 'Mapping | None' = None) -> 'Session'
     .release(self) -> 'None'
+    .restore(self, session: 'Session', state: 'Mapping') -> 'None'
     .save(self, session: 'Session', out_dir: 'str | Path', *, step: 'int', data_sha256: 'str | None', train_state: 'Mapping | None', codec: 'Mapping | None') -> 'dict'
     .share(self, session: 'Session') -> 'None'
     .step(self, session: 'Session', micro_batches: 'Sequence[Batch]', signals: 'Sequence[Signal]', *, max_grad_norm: 'float | None', lr: 'float', gate=None) -> 'StepMetrics'
@@ -825,6 +829,7 @@ module kilearn_run.device.torch_backend
   cool: def kilearn_run.device.torch_backend.cool(artifact_dir: 'str | Path') -> 'bool'
   drop_from_cache: def kilearn_run.device.torch_backend.drop_from_cache(path: 'str | Path') -> 'bool'
   read_through: def kilearn_run.device.torch_backend.read_through(path: 'str | Path', *, chunk: 'int' = 33554432, workers: 'int' = 8) -> 'int'
+  restore_state: def kilearn_run.device.torch_backend.restore_state(session: 'Session', state: 'Mapping') -> 'None'
   seed_adapter: def kilearn_run.device.torch_backend.seed_adapter(model: 'nn.Module', seed: 'int') -> 'int'
   shares_host_memory: def kilearn_run.device.torch_backend.shares_host_memory(device: 'torch.device') -> 'bool'
   warm: def kilearn_run.device.torch_backend.warm(artifact_dir: 'str | Path') -> 'int'
@@ -1011,6 +1016,7 @@ module kilearn_run.rl.curriculum
     .priority(self, task_id: 'str') -> 'float'
     .quarantined_ids: property
     .record(self, task: 'Any', signal: 'Any', grades: 'Sequence[Grade]', *, step: 'int | None' = None, failures: 'Sequence[str]' = ()) -> 'Any'
+    .restore(self, state: 'Mapping[str, Any]', added: 'Sequence[Any]' = ()) -> 'None'
     .retired_ids: property
     .settings(self) -> 'dict[str, Any]'
     .starved_behaviors: property
@@ -1052,9 +1058,11 @@ module kilearn_run.rl.groups
 
 module kilearn_run.rl.rounds
   Folder: class kilearn_run.rl.rounds.Folder(object)(root: 'str | Path', *, poll: 'float' = 1.0, timeout: 'float' = 7200.0)
+    .ended(self, side: 'str') -> 'dict | None'
     .fail(self, side: 'str', error: 'BaseException') -> 'None'
     .failed: property
     .init: property
+    .mark_ended(self, side: 'str', ended: 'str' = 'marked by hand', **record: 'Any') -> 'None'
     .refuse(self, d: 'Path') -> 'None'
     .round(self, r: 'int') -> 'Path'
     .stop(self) -> 'None'
@@ -1286,6 +1294,7 @@ module kilearn_run.stages.rollout
     .gap(self, rr: 'RoundRows', *, rows: 'int' = 64) -> 'dict'
     .hold_reference_here(self) -> 'None'
     .load_peft(self, peft_dir: 'str | Path', *, names=None, targets: 'str | None' = None) -> 'dict'
+    .resume(self, adapter_dir: 'str | Path', state_path: 'str | Path | None' = None) -> 'dict'
     .save(self, out_dir: 'str | Path', *, codec: 'Mapping | None' = None) -> 'dict'
     .save_state(self, path: 'str | Path', *, run: 'str | Path') -> 'dict'
     .settings(self) -> 'dict'

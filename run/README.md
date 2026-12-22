@@ -271,6 +271,16 @@ positions it replayed and where the trainer would have chosen other experts (`ro
 weighted mean of saved adapters' updates, such as the run's own rounds, as one adapter (`kilearn.adapters.soup`), from
 the model it holds, which then trains on as it was.
 
+An RL run that ended before its last round (a side died, or was stopped) resumes in its rounds folder: each side is
+started again with `resume=True` (`rl.rounds.train_rounds`, `Rollouts.run`), built as it was. The training side waits
+for both sides of the earlier run to have ended (each writes `ENDED.<side>` however it ends; one killed without a word
+is marked by hand, `Folder.mark_ended`), takes back its last trained round's adapter and state (`RLTrainer.resume`:
+the optimizer's state, the step counts, the fp32 masters of a base held in bf16, the KL reference and the gate), and
+sets the rest aside under `resumes/NNN/`; the sampling side takes back the curriculum (`Curriculum.restore`; an
+evolver keeps its own state with `state` and `restore`) and serves the last adapter under the name the run gave it.
+The resumed run then makes the steps the run would have made, to the bit, where the server samples the same for the
+same request (`test_rl_rounds.py`).
+
 `kilearn_run.testing` holds the helpers kilearn-run's own tests share (a valid recipe and its variants, the copy task, a
 bf16 base, an admission through gated support records); it is part of the package, as `kilearn.testing` is of kilearn's.
 

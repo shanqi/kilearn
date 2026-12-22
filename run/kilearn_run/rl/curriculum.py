@@ -36,7 +36,7 @@ import hashlib
 import random
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Any, Callable, Protocol, Sequence
+from typing import Any, Callable, Mapping, Protocol, Sequence
 
 from kilearn_run.envs import Grade
 
@@ -106,6 +106,11 @@ class Evolver(Protocol):
         """The record of a task whose groups keep failing; "validation_ok" False retires it as broken."""
 
     def summary(self) -> dict[str, Any]: ...
+
+    # Optional, for a run to be resumed (`Curriculum.restore`): what the evolver keeps beyond the tasks it has seen
+    # (`seen`, which a restore calls again for each task the curriculum holds), as JSON, and taking it back.
+    # def state(self) -> Any: ...
+    # def restore(self, state: Any) -> None: ...
 
 
 def _json(value: Any) -> Any:
@@ -214,7 +219,59 @@ class Curriculum:
                 "behavior_draws": sorted([f, b, n] for (f, b), n in self._behavior_draws.items()),
                 "behavior_last": sorted([f, b, n] for (f, b), n in self._behavior_last.items()),
                 "mastered": sorted(list(m) for m in self.mastered), "counts": dict(self.counts),
-                "evolved_kinds": dict(self.evolved_kinds), "zero_diagnostics": _json(self.zero_diagnostics)}
+                "evolved_kinds": dict(self.evolved_kinds), "zero_diagnostics": _json(self.zero_diagnostics),
+                **({"evolver": _json(self.evolver.state())} if callable(getattr(self.evolver, "state", None)) else {})}
+
+    def restore(self, state: Mapping[str, Any], added: Sequence[Any] = ()) -> None:
+        """Take back a `state()` written by a curriculum built as this one was (the same starting tasks and
+        settings), to resume a run: its next draws are then the ones the curriculum that wrote it would have made.
+        `added` are the tasks it had added (an RL rounds folder's tasks.jsonl, `kilearn_run.rl.rounds.read_tasks`),
+        each joining as it did, its evolver told (`seen`); the evolver's own state is taken back with its
+        `restore`. Called on a curriculum that has drawn nothing yet. Refused (ValueError) when the state's starting
+        tasks are not this curriculum's, a task it added is not in `added`, or the curriculum has an evolver that
+        cannot keep its own state (no `state` and `restore`): its next tasks would not be the run's."""
+        start = self.order[: self.initial_tasks]
+        if (self._step or self._draws or self._cursor or len(self.order) != self.initial_tasks
+                or any(st.groups_seen for st in self.states.values())):
+            raise ValueError("a curriculum is restored before it draws, records or adds anything")
+        order = list(state["order"])
+        if order[: self.initial_tasks] != start:
+            raise ValueError("the state's starting tasks are not this curriculum's: it was written by another one")
+        if self.evolver is not None and not (callable(getattr(self.evolver, "state", None))
+                                             and callable(getattr(self.evolver, "restore", None))):
+            raise ValueError(f"the evolver {type(self.evolver).__qualname__} has no state() and restore(): what it "
+                             "keeps beyond the tasks it has seen cannot be taken back, so its next tasks would not be "
+                             "the run's")
+        if self.evolver is not None and "evolver" not in state:
+            raise ValueError("the state holds no evolver state: it was written by a curriculum whose evolver kept none")
+        by_id = {t.id: t for t in added}
+        missing = [i for i in order[self.initial_tasks:] if i not in by_id]
+        if missing:
+            raise ValueError(f"{len(missing)} tasks the curriculum added are not given, e.g. {missing[:3]}")
+        names = {f.name for f in dataclasses.fields(TaskState)} - {"task"}
+        if set(state["states"]) != set(order) or any(set(v) != names for v in state["states"].values()):
+            raise ValueError("the state's task states are not one of each of its tasks, with TaskState's fields")
+        for i in order[self.initial_tasks:]:
+            st = state["states"][i]
+            self._add(by_id[i], evolved=bool(st["evolved"]), fallback=bool(st["fallback"]))
+        for i, values in state["states"].items():
+            for name, value in values.items():
+                setattr(self.states[i], name, value)
+        self._cursor, self._last = int(state["cursor"]), state["last"]
+        version, internal, gauss = state["rng"]
+        self._rng.setstate((version, tuple(internal), gauss))
+        self._step, self._draws = int(state["step"]), int(state["draws"])
+        self._step_retests = int(state["step_retests"])
+        self._explore_acc, self._graduated_acc = float(state["explore_acc"]), float(state["graduated_acc"])
+        self._modes = dict(state["modes"])
+        self._step_family, self._family_draws = Counter(state["step_family"]), Counter(state["family_draws"])
+        self._behavior_draws = Counter({(f, b): n for f, b, n in state["behavior_draws"]})
+        self._behavior_last = {(f, b): n for f, b, n in state["behavior_last"]}
+        self.mastered = {tuple(m) for m in state["mastered"]}
+        self.counts, self.evolved_kinds = Counter(state["counts"]), Counter(state["evolved_kinds"])
+        self.zero_diagnostics = list(state["zero_diagnostics"])
+        if self.evolver is not None:
+            self.evolver.restore(state["evolver"])
 
     # -- states
 

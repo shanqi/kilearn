@@ -52,7 +52,7 @@ from kilearn_run import site
 from kilearn_run.device import defaults as dd
 from kilearn_run.device.base import Loaded, Session
 from kilearn_run.device.passes import spread
-from kilearn_run.device.torch_backend import TorchBackend, warm
+from kilearn_run.device.torch_backend import TorchBackend, restore_state, warm
 
 __all__ = ["ReplicaError", "ReplicatedBackend"]
 
@@ -263,6 +263,7 @@ def _replica(rank: int, world: int, port: int, device: str, threads: int, conn, 
         "load": load, "prepare": prepare, "release": release, "apply": applied,
         "begin": begin, "add": add, "finish": finished, "discard": discard,
         "adopt": lambda: adopt(held["session"]), "share": lambda names: share(held["session"], names),
+        "restore": lambda state: restore_state(held["session"], state),
         "fingerprint": lambda: fingerprint(held["session"]),
         "accumulate": lambda batches, signals, lr: accumulate(backend, held["session"], batches, signals, lr=lr),
         "evaluate": lambda batches: [backend.evaluate(held["session"], [b]) for b in batches],
@@ -554,6 +555,13 @@ class ReplicatedBackend(TorchBackend):
         names = None if reference is None else sorted(reference)
         self._everywhere("share", self._same((names,)), lambda: share(session, names))
         self.fingerprints(session)
+
+    def restore(self, session: Session, state: Mapping) -> None:
+        """A saved train state (`restore_state`) taken back by every replica: each optimizer holds its own copy of
+        the same state. The adapter's tensors are replica 0's to load first and `share`'s to copy; `share` then checks
+        the replicas, their step counts included."""
+        self._held(session)
+        self._everywhere("restore", self._same((dict(state),)), lambda: restore_state(session, state))
 
     @torch.no_grad()
     def evaluate(self, session: Session, batches: Sequence[Batch]) -> list[float]:

@@ -94,6 +94,9 @@ These are tests in the suite:
 
 - a run saved, restored and continued is the uninterrupted run, bit for bit: full parameters with the RNG of
   stochastic layers (`test_loop.py`, `test_artifact_resume.py`), adapters and banks (`test_adapter_resume.py`);
+- an RL run on CPU that died mid-round (either side, on one replica or two) and resumed in its rounds folder gives
+  every round's adapter, records and optimizer state of the run that never stopped, and a trainer on a bf16 base
+  resumed from its saved state makes the steps it would have made, its fp32 masters included (`test_rl_rounds.py`);
 - the data order is a pure function of seed and index, and resuming at an index reproduces the stream (`test_data.py`);
 - a client driving steps from their JSON specifications is bit-identical to `train()` (`test_spec.py`);
 - a fresh adapter is exactly the base (`test_adapters.py`), and a bank slot starts from the same bytes on every device
