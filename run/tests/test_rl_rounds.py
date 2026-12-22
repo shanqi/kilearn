@@ -846,6 +846,93 @@ def test_a_sampling_side_told_to_resume_a_run_that_never_stopped_starts_it(tmp_p
     assert json.loads((folder.root / "done.json").read_text(encoding="utf-8"))["rounds"] == 2
 
 
+def test_a_resume_reads_what_was_trained_once_the_training_side_has_ended(tmp_path):
+    """A resume started while the earlier training side is still ending (stopped, finishing its round) waits for it,
+    then resumes from the last round it trained, not from the one trained when the resume started."""
+    folder, _, _ = both_sides(tmp_path, Resuming(die_at=2), rounds=5)
+    (folder.round(1) / "TRAINED").rename(folder.round(1) / "TRAINED.later")  # round 1 still being trained
+    (folder.root / "ENDED.training").unlink()
+
+    def ends():  # the earlier training side finishes round 1, then ends
+        (folder.round(1) / "TRAINED.later").rename(folder.round(1) / "TRAINED")
+        folder.mark_ended("training", "stopped")
+
+    timer = threading.Timer(0.3, ends)
+    timer.start()
+    trainer = Resuming()
+    again, trained, errors = both_sides(tmp_path, trainer, rounds=5, resume=True)
+    timer.join()
+    assert errors == [] and trainer.resumed == ("001", 2) and [rec["round"] for rec in trained] == [2, 3, 4]
+
+
+def test_a_resume_waits_for_a_sampling_side_that_recorded_its_settings_and_holds_nothing_yet(tmp_path):
+    """A sampling side that saw round 0's adapter records its settings at once, then serves and probes it (minutes,
+    on a real server) before it writes anything of its own: a resume waits for it to end all the same."""
+    folder = rd.Folder(tmp_path / "r", poll=0.01, timeout=0.2)
+    folder.init.mkdir(parents=True)
+    (folder.init / "run.json").write_text(json.dumps({"schema": rd.RUN_SCHEMA, "training": {}, "sampling": {}}),
+                                          encoding="utf-8")
+    folder.mark_ended("training", "failed")
+    with pytest.raises(TimeoutError, match="the sampling side .* has not ended"):
+        rd._wait_ended(folder, log=lambda _: None)
+    folder.mark_ended("sampling")
+    rd._wait_ended(folder, log=lambda _: None)
+
+
+class Unloading(FakeServer):
+    """A FakeServer that also unloads, as a server that kept running from the earlier run is told to."""
+
+    def __init__(self):
+        super().__init__()
+        self.unloads = []
+
+    def unload(self, name, *, missing_ok=True):
+        self.unloads.append(name)
+        return True
+
+
+def test_a_resumed_sampling_side_serves_what_the_run_served_and_unloads_what_a_running_server_kept(tmp_path):
+    """Serving again after round 1 where the run had not recorded it (no 001/next.json), and round 0's adapter where
+    it had not recorded serving it (no init/served.json): under the names the run gave them, the start and the policy
+    served before unloaded, and the record written."""
+    folder, _, _ = both_sides(tmp_path, Resuming(die_at=2), rounds=5)
+    keys = ("name", "version", "digest", "index")
+    for r, recorded in ((1, folder.round(1) / "next.json"), (-1, folder.init / "served.json")):
+        held = json.loads(recorded.read_text(encoding="utf-8"))
+        before = (json.loads((folder.round(r) / "served.json").read_text(encoding="utf-8"))["name"] if r >= 0
+                  else None)
+        recorded.unlink()
+        server = Unloading()
+        ro = rd.Rollouts(folder, scripted_rollouts(tmp_path, folder).sampler, server, name="pol",
+                         served_dir=tmp_path / "s", log=lambda _: None)
+        ro._serve_again(r)
+        again = json.loads(recorded.read_text(encoding="utf-8"))
+        assert {k: again[k] for k in keys} == {k: held[k] for k in keys} and ro.served["name"] == held["name"], r
+        assert server.swaps == [(held["name"], None, ro.reset_cache)]
+        assert server.unloads == sorted({"pol", before} - {None, held["name"]}), r
+
+
+class Unrecordable(Resuming):
+    """A Resuming trainer whose record of what it took back cannot be written (not JSON)."""
+
+    def resume(self, adapter_dir, state_path):
+        super().resume(adapter_dir, state_path)
+        return {"what": object()}
+
+
+def test_a_resume_that_fails_to_record_itself_leaves_a_run_that_resumes_again(tmp_path):
+    folder, _, _ = both_sides(tmp_path, Resuming(), rounds=5, die_drawing=3)
+    with pytest.raises(TypeError):
+        rd.train_rounds(folder, Unrecordable(), rounds=5, lr=0.1, schedule={"warmup": 1}, keep_train_states=True,
+                        resume=True, log=lambda _: None)
+    assert folder.ended("training") is not None and folder.ended("sampling") is not None  # put back
+    assert not (folder.root / "resumes" / "001" / "resume.json").exists()
+    trainer = Resuming()
+    again, trained, errors = both_sides(tmp_path, trainer, rounds=5, resume=True)
+    assert errors == [] and trainer.resumed == ("001", 2) and [rec["round"] for rec in trained] == [2, 3, 4]
+    assert json.loads((again.root / "resumes" / "002" / "resume.json").read_text(encoding="utf-8"))["resume"] == 2
+
+
 @dataclass(frozen=True)
 class Made:
     id: str
@@ -1432,8 +1519,12 @@ def test_a_trainer_resumed_on_a_bf16_base_makes_the_steps_it_would_have_made(pg_
     assert state["next_step"] == 4 and state["step"] == 0 and state["reference_start"] is None
     torch.save({**state, "masters": {}}, tmp_path / "no-masters.pt")
     torch.save({k: v for k, v in state.items() if k not in ("masters", "gate")}, tmp_path / "earlier.pt")
+    refused = trainer()
+    fresh = masters(refused)
     with pytest.raises(ValueError, match=r"saved by an earlier kilearn-run that kept no \['masters', 'gate'\]"):
-        trainer().resume(tmp_path / "adapter", tmp_path / "earlier.pt")  # its masters would be the adapter's rounding
+        refused.resume(tmp_path / "adapter", tmp_path / "earlier.pt")  # its masters would be the adapter's rounding
+    assert all(torch.equal(v, fresh[n]) for n, v in masters(refused).items())  # refused before anything moved
+    assert refused.session.run.next_step == 0 and not refused.session.optimizer.state
     saved.sft(rows, lr=0.05, epochs=1, rows_per_step=4, seed=2)
     want = masters(saved)
     for path, same in ((tmp_path / "state.pt", True), (None, False), (tmp_path / "no-masters.pt", False)):

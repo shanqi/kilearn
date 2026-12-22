@@ -370,11 +370,10 @@ class RLTrainer:
         from kilearn import adapters as ka
 
         model = self.loaded.model
-        record = load_init_adapter(model, adapter_dir, self.loaded.manifest, self.recipe.params)
-        record["state"] = None
-        if state_path is not None:
+        live = ka.adapter_state(model)
+        state = None
+        if state_path is not None:  # checked whole before anything is taken back: a refusal leaves the trainer as is
             state = torch.load(state_path, map_location="cpu", weights_only=True)
-            live = ka.adapter_state(model)
             missing = [k for k in ("masters", "gate") if k not in state]
             narrowed = any(getattr(m, ab).weight.dtype != m.weight.dtype
                            for m in ka.adapted_modules(model).values() for ab in ("lora_A", "lora_B"))
@@ -385,25 +384,30 @@ class RLTrainer:
             unknown = sorted(set(masters) - set(live))
             if unknown:
                 raise ValueError(f"{state_path}: masters {unknown[:3]} are not this trainer's adapter tensors")
-            with torch.no_grad():
-                for n, t in masters.items():
-                    if tuple(t.shape) != tuple(live[n].shape) or t.dtype != live[n].dtype:
-                        raise ValueError(f"{state_path}: master {n} is {t.dtype} {tuple(t.shape)}, the trainer's "
-                                         f"{live[n].dtype} {tuple(live[n].shape)}")
-                    live[n].copy_(t.to(live[n].device))
-            self.backend.restore(self.session, {k: state.get(k) for k in ("optimizer", "quarantined", "next_step")})
-            self.steps = int(state["step"])
+            for n, t in masters.items():
+                if tuple(t.shape) != tuple(live[n].shape) or t.dtype != live[n].dtype:
+                    raise ValueError(f"{state_path}: master {n} is {t.dtype} {tuple(t.shape)}, the trainer's "
+                                     f"{live[n].dtype} {tuple(live[n].shape)}")
             reference = state.get("reference_start")
             against_start = self.kl is not None and self.kl.against == "start"
             if (reference is not None) != against_start:
                 raise ValueError(f"{state_path} holds {'a' if reference is not None else 'no'} KL reference against "
                                  f"the start, and this trainer's KL is {'' if against_start else 'not '}against it")
-            if reference is not None:
-                self.session.run.reference_start = {n: t.to(live[n].device) for n, t in reference.items()}
             gate = state.get("gate")
             if (gate is None) != (self.gate is None):
                 raise ValueError(f"{state_path} was saved by a trainer {'without' if gate is None else 'with'} a gate, "
                                  f"and this one has {'one' if gate is None else 'none'}")
+        record = load_init_adapter(model, adapter_dir, self.loaded.manifest, self.recipe.params)
+        record["state"] = None
+        if state is not None:
+            live = ka.adapter_state(model)  # the tensors the adapter was just copied into
+            with torch.no_grad():
+                for n, t in masters.items():
+                    live[n].copy_(t.to(live[n].device))
+            self.backend.restore(self.session, {k: state.get(k) for k in ("optimizer", "quarantined", "next_step")})
+            self.steps = int(state["step"])
+            if reference is not None:
+                self.session.run.reference_start = {n: t.to(live[n].device) for n, t in reference.items()}
             if gate is not None:
                 self.gate = ks.MismatchGate(**{k: tuple(v) if isinstance(v, list) else v for k, v in gate.items()})
             record["state"] = {"step": self.steps, "next_step": self.session.run.next_step,
