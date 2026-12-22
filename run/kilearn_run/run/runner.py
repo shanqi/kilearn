@@ -10,6 +10,7 @@ cadence, records and refusals.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import time
@@ -35,8 +36,8 @@ from kilearn_run.run import convergence
 from kilearn_run.run.folder import RunFolder, run_id
 from kilearn_run.run.schedule import lr_at
 
-__all__ = ["Runner", "build_signal", "build_signals", "judged", "rejudge", "save_train_state", "stream_class",
-           "train_state"]
+__all__ = ["Runner", "adapter_masters", "build_signal", "build_signals", "judged", "load_train_state", "rejudge",
+           "save_train_state", "stream_class", "take_back_full", "train_state"]
 
 
 SIGNALS = {"ce": lambda spec: ks.CrossEntropy(),
@@ -193,12 +194,9 @@ class Runner:
 
     # --- the run -----------------------------------------------------------------------------------------------------
 
-    def run(self) -> RunFolder:
+    def _session(self) -> tuple[Session, Any, dict]:
+        """The base loaded and the session prepared from the recipe, and what that cost (seconds by phase)."""
         recipe = self.recipe
-        folder_path, dataset = self._ready()
-        # which stream the set is read through, and so a recipe whose signals it cannot train refused, before the
-        # model loads: on a node that load is minutes of a 27B
-        Stream = stream_class(recipe, dataset)  # noqa: N806  for a pair set, rows and positions count pairs
         t0 = time.perf_counter()
         loaded = self.backend.load(recipe.base, base_dtype=recipe.base_dtype)
         t1 = time.perf_counter()
@@ -210,63 +208,43 @@ class Runner:
         # what a run costs before its first step, in its events: on a node the 27B's epoch is shorter than its load
         before = {"load": t1 - t0, "prepare": time.perf_counter() - t1, "load_phases": dict(loaded.seconds),
                   "prepare_phases": dict(session.seconds)}
+        return session, loaded, before
+
+    def _streams(self, kind, loaded, dataset: Mapping, *, start: int = 0) -> tuple[Stream, list]:
+        """The training stream from `start` (a data position: the order is a pure function of seed and position, so a
+        resumed run reads what the run would have read) and the fixed held-out batches."""
+        recipe = self.recipe
         micro = recipe.batch.rows // recipe.batch.micro_batches
         # a length-grouped block is 16 steps of rows: wide enough to sort well, and handed out in a seeded order
-        train = Stream(recipe.data, split="train", batch_size=micro, seed=recipe.seed, seq_len=recipe.batch.seq_len,
-                       model_manifest=loaded.manifest, manifest=dataset, length_grouping=recipe.length_grouping,
-                       grouping_batches=16 * recipe.batch.micro_batches)
-        heldout = Stream(recipe.data, split=recipe.eval.split, batch_size=micro, seed=recipe.seed,
-                         seq_len=recipe.batch.seq_len, model_manifest=loaded.manifest, manifest=dataset)
+        train = kind(recipe.data, split="train", batch_size=micro, seed=recipe.seed, seq_len=recipe.batch.seq_len,
+                     model_manifest=loaded.manifest, manifest=dataset, length_grouping=recipe.length_grouping,
+                     grouping_batches=16 * recipe.batch.micro_batches, start=start)
+        heldout = kind(recipe.data, split=recipe.eval.split, batch_size=micro, seed=recipe.seed,
+                       seq_len=recipe.batch.seq_len, model_manifest=loaded.manifest, manifest=dataset)
         # under a positions budget the evaluation is packed to it too; its losses go back to the items' order
         eval_batches = heldout.fixed(recipe.eval.rows, positions=recipe.batch.positions)
         self._eval_order = heldout.fixed_order(recipe.eval.rows, positions=recipe.batch.positions)
+        return train, eval_batches
+
+    def run(self) -> RunFolder:
+        recipe = self.recipe
+        folder_path, dataset = self._ready()
+        # which stream the set is read through, and so a recipe whose signals it cannot train refused, before the
+        # model loads: on a node that load is minutes of a 27B
+        Stream = stream_class(recipe, dataset)  # noqa: N806  for a pair set, rows and positions count pairs
+        session, loaded, before = self._session()
+        train, eval_batches = self._streams(Stream, loaded, dataset)
         signals = build_signals(recipe)
         codec = {k: dataset["codec"][k] for k in ("tokenizer_sha256", "chat_codec_sha256")}
         plan = self._plan(dataset)
         # the backend facts in the manifest are taken after prepare: they show the settings the run used
         folder = self.folder = RunFolder.create(folder_path, self._manifest(session, dataset, plan))
         folder.event("start", step=0, plan=plan, seconds=before)
-        checkpoints: list[Path] = []
         try:
             self._preflight_save(session, folder, data_sha256=dataset["digest"], codec=codec)
             self._evaluate(session, folder, eval_batches, step=0, split=recipe.eval.split)
-            for step in range(recipe.steps):
-                lr = lr_at(step, recipe.schedule, lr=recipe.optimizer.lr, total_steps=recipe.steps)
-                try:
-                    batches = train.step(recipe.batch.micro_batches, positions=recipe.batch.positions,
-                                         passes=self.backend.replicas)
-                except DataExhausted as error:
-                    folder.event("data_exhausted", step=step, detail=str(error))
-                    break
-                if self.control == "shuffled_labels":
-                    batches = [shuffled_labels(b, seed=recipe.seed, step=step * 1000 + i)
-                               for i, b in enumerate(batches)]
-                self.backend.synchronize()
-                t0 = time.perf_counter()
-                metrics = self.backend.step(session, batches, signals, max_grad_norm=recipe.max_grad_norm, lr=lr)
-                self.backend.synchronize()
-                seconds = time.perf_counter() - t0
-                tokens = sum(int(b.input_ids.numel()) for b in batches)
-                supervised = sum(int(b.loss_mask.sum()) for b in batches)
-                folder.metric(step=step, loss=metrics.loss, weight=metrics.weight, grad_norm=metrics.grad_norm, lr=lr,
-                              tokens=tokens, supervised_tokens=supervised, seconds=seconds,
-                              forward_passes=len(batches), positions=max(int(b.input_ids.numel()) for b in batches),
-                              tokens_per_second=tokens / seconds if seconds > 0 else None, memory=self.backend.memory(),
-                              quarantined=list(metrics.quarantined), data_position=train.position, epoch=train.epoch)
-                for name in metrics.quarantined:
-                    folder.event("quarantine", step=step, partition=name)
-                done = step + 1
-                if recipe.eval.every and done % recipe.eval.every == 0 and done < recipe.steps:
-                    self._evaluate(session, folder, eval_batches, step=done, split=recipe.eval.split)
-                if recipe.checkpoint.every and done % recipe.checkpoint.every == 0 and done < recipe.steps:
-                    checkpoints.append(self._checkpoint(session, folder, train, step=done,
-                                                        data_sha256=dataset["digest"], codec=codec))
-                    self._prune(checkpoints, keep=recipe.checkpoint.keep, folder=folder)
-                folder.heartbeat(done)
-            final_step = session.run.next_step
-            self._evaluate(session, folder, eval_batches, step=final_step, split=recipe.eval.split)
-            final = self._checkpoint(session, folder, train, step=final_step, data_sha256=dataset["digest"],
-                                     codec=codec, final=True)
+            final_step, final = self._train(session, folder, train, eval_batches, signals, start=0, checkpoints=[],
+                                            data_sha256=dataset["digest"], codec=codec)
         except BaseException as error:
             self._fail(folder, session.run.next_step, error)
             raise
@@ -276,6 +254,50 @@ class Runner:
         del session, loaded
         self.backend.release()
         return self._conclude(folder, final_step=final_step, final=final)
+
+    def _train(self, session: Session, folder: RunFolder, train: Stream, eval_batches, signals, *, start: int,
+               checkpoints: list[Path], data_sha256: str, codec: Mapping) -> tuple[int, Path]:
+        """The steps from `start` to the recipe's last, then the final evaluation and checkpoint: the step, and the
+        final checkpoint's folder. `checkpoints` are the run's kept checkpoints, oldest first, which it prunes."""
+        recipe = self.recipe
+        for step in range(start, recipe.steps):
+            lr = lr_at(step, recipe.schedule, lr=recipe.optimizer.lr, total_steps=recipe.steps)
+            try:
+                batches = train.step(recipe.batch.micro_batches, positions=recipe.batch.positions,
+                                     passes=self.backend.replicas)
+            except DataExhausted as error:
+                folder.event("data_exhausted", step=step, detail=str(error))
+                break
+            if self.control == "shuffled_labels":
+                batches = [shuffled_labels(b, seed=recipe.seed, step=step * 1000 + i)
+                           for i, b in enumerate(batches)]
+            self.backend.synchronize()
+            t0 = time.perf_counter()
+            metrics = self.backend.step(session, batches, signals, max_grad_norm=recipe.max_grad_norm, lr=lr)
+            self.backend.synchronize()
+            seconds = time.perf_counter() - t0
+            tokens = sum(int(b.input_ids.numel()) for b in batches)
+            supervised = sum(int(b.loss_mask.sum()) for b in batches)
+            folder.metric(step=step, loss=metrics.loss, weight=metrics.weight, grad_norm=metrics.grad_norm, lr=lr,
+                          tokens=tokens, supervised_tokens=supervised, seconds=seconds,
+                          forward_passes=len(batches), positions=max(int(b.input_ids.numel()) for b in batches),
+                          tokens_per_second=tokens / seconds if seconds > 0 else None, memory=self.backend.memory(),
+                          quarantined=list(metrics.quarantined), data_position=train.position, epoch=train.epoch)
+            for name in metrics.quarantined:
+                folder.event("quarantine", step=step, partition=name)
+            done = step + 1
+            if recipe.eval.every and done % recipe.eval.every == 0 and done < recipe.steps:
+                self._evaluate(session, folder, eval_batches, step=done, split=recipe.eval.split)
+            if recipe.checkpoint.every and done % recipe.checkpoint.every == 0 and done < recipe.steps:
+                checkpoints.append(self._checkpoint(session, folder, train, step=done, data_sha256=data_sha256,
+                                                    codec=codec))
+                self._prune(checkpoints, keep=recipe.checkpoint.keep, folder=folder)
+            folder.heartbeat(done)
+        final_step = session.run.next_step
+        self._evaluate(session, folder, eval_batches, step=final_step, split=recipe.eval.split)
+        final = self._checkpoint(session, folder, train, step=final_step, data_sha256=data_sha256, codec=codec,
+                                 final=True)
+        return final_step, final
 
     def _conclude(self, folder: RunFolder, *, final_step: int, final: Path) -> RunFolder:
         """The controls, the verdict and the summary of a run whose training is complete and whose session is gone."""
@@ -330,6 +352,114 @@ class Runner:
         folder.event("conclude_resumed", step=final_step, after=failures[-1]["error"][:300] if failures else None)
         folder.set_status("running", step=final_step)
         return runner._conclude(folder, final_step=final_step, final=final)
+
+    @classmethod
+    def resume(cls, run_dir: str | Path, *, backend: Backend | None = None, records_dir: Path | None = None,
+               gone: bool = False) -> RunFolder:
+        """Continue a main run whose training stopped before its final checkpoint (it failed, or its process is gone),
+        in its own folder, from its latest checkpoint: the recipe is the one in its manifest, on the same base and
+        compiled set; the weights, the optimizer's state, the step counts, the data position and the global
+        generators are taken back, so on the same backend the steps from there are the ones the run would have made,
+        to the bit. What the stopped attempt wrote after that checkpoint (its metrics, its events, a checkpoint it did
+        not finish) is set aside under resumes/NNN/, a `resumed` event records the resume, and the run goes on to its
+        final checkpoint, controls and verdict as `run` does. Refused, before anything is loaded or written: a control
+        (it is trained again by concluding its main run), a run that has its final checkpoint (`conclude` it), one
+        without a checkpoint, one whose recorded recipe no longer has its digest, and one whose status says it is
+        running unless `gone` says its process is gone."""
+        return cls._resuming(run_dir, backend=backend, records_dir=records_dir, gone=gone)
+
+    @classmethod
+    def _resuming(cls, run_dir: str | Path, *, backend: Backend | None = None, records_dir: Path | None = None,
+                  gone: bool = False, global_rng: dict | None = None) -> RunFolder:
+        """`resume`, with how a command that owns its process seeded the global generators (`global_rng`), which a
+        control it trains records in its manifest."""
+        folder = RunFolder(run_dir)
+        manifest, events, status = folder.manifest, folder.events(), folder.status
+        if manifest.get("control"):
+            raise ValueError(f"{folder.path} is a control run: a control is trained again by concluding its main run")
+        if folder.summary is not None:
+            raise ValueError(f"{folder.path} has a summary; it is already concluded")
+        if any(e["kind"] == "checkpoint" and e.get("final") for e in events):
+            raise ValueError(f"{folder.path} has its final checkpoint: its training completed, so nothing is trained "
+                             "again; conclude it")
+        if status["state"] == "running" and not gone:
+            raise ValueError(f"{folder.path}'s status says it is running (step {status['step']}, heartbeat "
+                             f"{status['heartbeat']}): resume it once its process is gone, and say so (gone)")
+        if sha256_json(manifest["recipe"]) != manifest["recipe_digest"]:
+            raise ValueError(f"the recipe in {folder.path}'s manifest no longer has the digest recorded beside it")
+        made = [e for e in events if e["kind"] == "checkpoint" and _checkpoint_dir(folder, e["step"]).is_dir()]
+        if not made:
+            raise ValueError(f"{folder.path} has no checkpoint to resume from: run the recipe again")
+        recipe = recipe_from_record(manifest["recipe"])
+        runner = cls(recipe, folder.path.parent, backend=backend, records_dir=records_dir, name=folder.path.name)
+        runner.folder, runner._global_rng = folder, global_rng
+        return runner._resume(folder, made[-1])
+
+    def _resume(self, folder: RunFolder, checkpoint: Mapping) -> RunFolder:
+        recipe, manifest = self.recipe, folder.manifest
+        step = int(checkpoint["step"])
+        target = _checkpoint_dir(folder, step)
+        if checkpoint.get("train_state") is not None:  # an adapter's, beside it: the bytes its event recorded
+            found = sha256_file(target / "train_state.pt")
+            if {k: found[k] for k in ("sha256", "bytes")} != {k: checkpoint["train_state"][k] for k in ("sha256",
+                                                                                                       "bytes")}:
+                raise ValueError(f"{target / 'train_state.pt'} is not the state its checkpoint event recorded")
+        state = load_train_state(target)  # a full checkpoint's is verified with its artifact
+        if state.get("step") != step or state.get("data_position") is None:
+            raise ValueError(f"{target}'s train state is not step {step}'s with a data position")
+        dataset = self._dataset = compiled.read(recipe.data)
+        if dataset["digest"] != manifest["data"]["digest"]:
+            raise ValueError(f"{recipe.data} is not the compiled set the run trained on: digest "
+                             f"{dataset['digest'][:12]}, recorded {manifest['data']['digest'][:12]}")
+        kind = stream_class(recipe, dataset)
+        session, loaded, before = self._session()
+        if loaded.manifest["digest"] != manifest["base"]["digest"]:
+            raise ValueError(f"{recipe.base} is not the base the run trained: digest {loaded.manifest['digest'][:12]}, "
+                             f"recorded {manifest['base']['digest'][:12]}")
+        model = loaded.model
+        if isinstance(session.params, ka.LoRA):
+            masters = state.get("masters")
+            if masters is None and adapter_masters(model):
+                raise ValueError(f"{target}'s train state keeps no masters (an earlier kilearn-run saved it): on a "
+                                 "base held in bf16 the run cannot be resumed to the bit")
+            from kilearn_run.stages.rollout import load_init_adapter
+
+            load_init_adapter(model, target / "artifact", loaded.manifest, recipe.params)
+            live = ka.adapter_state(model)
+            if not set(masters or {}) <= set(live):
+                raise ValueError(f"{target}'s masters are not this session's adapter tensors")
+            with torch.no_grad():
+                for name, t in (masters or {}).items():
+                    if t.shape != live[name].shape or t.dtype != live[name].dtype:
+                        raise ValueError(f"{target}: master {name} is {t.dtype} {tuple(t.shape)}, the session's "
+                                         f"{live[name].dtype} {tuple(live[name].shape)}")
+                    live[name].copy_(t.to(live[name].device))
+        else:
+            take_back_full(model, target / "artifact", parent=loaded.manifest["digest"])
+        self.backend.restore(session, {"optimizer": state["optimizer"], "quarantined": state.get("quarantined"),
+                                       "next_step": state.get("next_step", step)})
+        self.backend.share(session)
+        train, eval_batches = self._streams(kind, loaded, dataset, start=int(state["data_position"]))
+        signals = build_signals(recipe)
+        codec = {k: dataset["codec"][k] for k in ("tokenizer_sha256", "chat_codec_sha256")}
+        # everything is taken back: now the stopped attempt's records after the checkpoint are set aside
+        k, aside, failure = _set_aside(folder, step)
+        folder.event("resumed", step=step, resume=k, checkpoint=str(target), set_aside=aside,
+                     after=None if failure is None else failure.get("error", "")[:300], rng="rng" in state,
+                     backend=self.backend.facts(), environment=site.environment(), seconds=before)
+        folder.set_status("running", step=step)
+        checkpoints = sorted(p for p in (folder.path / "checkpoints").iterdir() if _step_of(p) is not None)
+        if "rng" in state:  # last: the next step finds the generators as the run's next step found them
+            ck.restore_rng_state(state["rng"])
+        try:
+            final_step, final = self._train(session, folder, train, eval_batches, signals, start=step,
+                                            checkpoints=checkpoints, data_sha256=dataset["digest"], codec=codec)
+        except BaseException as error:
+            self._fail(folder, session.run.next_step, error)
+            raise
+        del session, loaded, model
+        self.backend.release()
+        return self._conclude(folder, final_step=final_step, final=final)
 
     @staticmethod
     def _fail(folder: RunFolder, step: int, error: BaseException) -> None:
@@ -387,14 +517,18 @@ class Runner:
         name = "final" if final else f"step-{step:07d}"
         target = folder.path / "checkpoints" / name
         target.mkdir(parents=True)
-        state = train_state(session, step=step, run=folder.path, data_position=train.position)
+        state = {**train_state(session, step=step, run=folder.path, data_position=train.position),
+                 "next_step": session.run.next_step}
         is_adapter = isinstance(session.params, ka.LoRA)
         manifest = self.backend.save(session, target / "artifact", step=step, data_sha256=data_sha256,
                                      train_state=None if is_adapter else state, codec=codec)
         record: dict[str, Any] = {"step": step, "path": str(target / "artifact"), "digest": manifest["digest"],
                                   "artifact_kind": manifest["kind"], "final": final}
         if is_adapter:
-            # kilearn's adapters.save takes no train state (review A3): it lives beside the artifact, hashed here.
+            # What resumes the run lives beside the adapter, hashed here (`resume`): the adapter is written as it
+            # serves, so the A and B that train wider than that (fp32 masters on a base held in bf16) go here too, and
+            # the global generators as the next step finds them, after the save (a full checkpoint's save keeps both).
+            state.update(masters=adapter_masters(session.loaded.model), rng=ck.capture_rng_state())
             record["train_state"] = save_train_state(state, target / "train_state.pt")
         folder.event("checkpoint", **record)
         return target
@@ -419,6 +553,113 @@ class Runner:
         main.event("control_done", control=control, run=str(folder.path),
                    verdict=(folder.summary or {}).get("verdict", {}).get("verdict"))
         return folder
+
+
+def _checkpoint_dir(folder: RunFolder, step: int) -> Path:
+    return folder.path / "checkpoints" / f"step-{step:07d}"
+
+
+def _step_of(path: Path) -> int | None:
+    """The step of a mid-run checkpoint's folder (step-NNNNNNN), or None for any other name."""
+    name = path.name
+    return int(name[5:]) if name.startswith("step-") and name[5:].isdigit() else None
+
+
+def _set_aside(folder: RunFolder, step: int) -> tuple[int, list[str], dict | None]:
+    """Move what a stopped attempt wrote after its checkpoint at `step` into resumes/NNN/ (the next number): its
+    metrics lines from `step` on, its events after that checkpoint's event and the removals that followed it, and any
+    checkpoint folder after it (one it did not finish, or its final). The metrics and events files are rewritten
+    whole, so a reader sees one or the other. Returns the number, what was set aside and the last failure event in
+    it."""
+    from kilearn_run.files import write_text
+
+    root = folder.path / "resumes"
+    k = max((int(p.name) for p in root.iterdir() if p.name.isdigit()), default=0) + 1 if root.is_dir() else 1
+    to = root / f"{k:03d}"
+    to.mkdir(parents=True)
+    aside: list[str] = []
+
+    def split(name: str, keeps) -> list[dict]:
+        path = folder.path / name
+        if not path.exists():
+            return []
+        kept, moved, records = [], [], []
+        cut = False
+        for line in path.read_text(encoding="utf-8").splitlines(keepends=True):
+            if not line.strip():
+                continue
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:  # a line the attempt was writing when it stopped
+                moved.append(line if line.endswith("\n") else line + "\n")
+                continue
+            cut = cut or not keeps(record)
+            (moved if cut else kept).append(line)
+            if cut:
+                records.append(record)
+        if moved:
+            write_text(to / name, "".join(moved))
+            write_text(path, "".join(kept))
+            aside.append(f"{name}: {len(moved)} lines")
+        return records
+
+    split("metrics.jsonl", lambda m: m.get("step", 0) < step)
+    seen = {"checkpoint": False}
+
+    def before_cut(e: dict) -> bool:
+        if seen["checkpoint"]:
+            return e.get("kind") == "checkpoint_removed"
+        if e.get("kind") == "checkpoint" and e.get("step") == step and not e.get("final"):
+            seen["checkpoint"] = True
+        return True
+
+    events = split("events.jsonl", before_cut)
+    for path in sorted((folder.path / "checkpoints").iterdir()):
+        at = _step_of(path)
+        if at is None or at > step:  # final, preflight, or one after the checkpoint resumed from
+            (to / "checkpoints").mkdir(exist_ok=True)
+            os.replace(path, to / "checkpoints" / path.name)
+            aside.append(f"checkpoints/{path.name}")
+    failures = [e for e in events if e.get("kind") == "failure"]
+    return k, aside, failures[-1] if failures else None
+
+
+def adapter_masters(model) -> dict:
+    """Each LoRA A and B that trains in a wider dtype than the adapter is written in (on a base held in bf16, its fp32
+    master), by its name in `kilearn.adapters.adapter_state`, on the CPU: what a saved adapter alone does not hold to
+    resume from exactly. Empty on an fp32 base."""
+    return {f"{name}.{ab}.weight": getattr(m, ab).weight.detach().cpu().clone()
+            for name, m in ka.adapted_modules(model).items() for ab in ("lora_A", "lora_B")
+            if getattr(m, ab).weight.dtype != m.weight.dtype}
+
+
+def take_back_full(model, artifact_dir: str | Path, *, parent: str) -> dict:
+    """A full checkpoint's weights copied into `model` in place, so its optimizer keeps its parameters: the artifact
+    verified as kilearn loads one (its header, then every tensor as read), a checkpoint of base `parent`, with
+    exactly the model's tensors, names, shapes and dtypes (nothing is cast). Returns its manifest."""
+    from kilearn import manifest as mf
+    from kilearn import model as km
+    from safetensors.torch import load_file
+
+    artifact_dir = Path(artifact_dir)
+    manifest = ck.verify(artifact_dir, mode="header")
+    if manifest["kind"] != "checkpoint" or manifest["lineage"].get("parent") != parent:
+        raise ValueError(f"{artifact_dir} is not a checkpoint of base {parent[:12]}")
+    tensors = load_file(str(artifact_dir / ck.WEIGHTS_FILE))
+    mismatches = mf.diff_tensors(manifest["tensors"], mf.tensor_entries(tensors))
+    if mismatches:
+        raise km.StrictLoadError(mismatches)
+    live = km.stored_state(model)
+    if set(tensors) != set(live):
+        missing, extra = sorted(set(live) - set(tensors))[:3], sorted(set(tensors) - set(live))[:3]
+        raise ValueError(f"{artifact_dir}'s tensors are not the model's: missing {missing}, unexpected {extra}")
+    with torch.no_grad():
+        for name, t in tensors.items():
+            if t.shape != live[name].shape or t.dtype != live[name].dtype:
+                raise ValueError(f"{artifact_dir}: {name} is {t.dtype} {tuple(t.shape)}, the model's "
+                                 f"{live[name].dtype} {tuple(live[name].shape)}")
+            live[name].copy_(t.to(live[name].device))
+    return manifest
 
 
 def train_state(session: Session, *, step: int, run: str | Path, data_position: Any = None) -> dict:

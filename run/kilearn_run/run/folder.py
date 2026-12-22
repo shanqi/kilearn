@@ -8,6 +8,7 @@
       summary.json    written once at the end; amended only with what it replaces kept inside
       checkpoints/    the runner's checkpoints
       probes/         task probe reports
+      resumes/NNN/    what a stopped attempt wrote after the checkpoint a resume went on from (Runner.resume)
 
 Runs are immutable like artifacts: a folder that exists is refused. Every text file is UTF-8 JSON; a line is written
 whole and flushed, so a reader (the dashboard, on another machine) never sees half a record.

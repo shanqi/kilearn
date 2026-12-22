@@ -55,7 +55,8 @@ def test_the_commands_a_project_adds_its_own_beside(capsys):
     assert parser.parse_args(["own"]).fn(None) == 0 and capsys.readouterr().out == "the project's own\n"
     names = set(sub.choices)
     assert names == {"fetch", "fetch-release", "import-release", "gate", "compile", "answers", "plan", "train",
-                     "conclude", "probe", "score", "parity", "profile", "verdict", "sweep", "status", "dashboard", "own"}
+                     "conclude", "resume", "probe", "score", "parity", "profile", "verdict", "sweep", "status",
+                     "dashboard", "own"}
 
 
 def tiny_release(folder):

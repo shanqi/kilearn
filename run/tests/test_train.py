@@ -9,6 +9,7 @@ import math
 from pathlib import Path
 
 import pytest
+import torch
 from kilearn.codec import Codec
 
 from kilearn_run import recipe as rc
@@ -172,9 +173,141 @@ def test_an_adapter_run_rehearses_its_save_before_step_0_and_then_checkpoints(tm
         sidecar = Path(c["path"]).parent / "train_state.pt"
         assert c["train_state"] == {"file": str(sidecar), **sha256_file(sidecar)}
         state = load_train_state(sidecar.parent)
-        assert list(state) == ["optimizer", "data_position", "step", "quarantined", "run"]
+        assert list(state) == ["optimizer", "data_position", "step", "quarantined", "run", "next_step", "masters",
+                               "rng"]
         assert state["step"] == c["step"] and state["run"] == str(folder.path) and state["optimizer"]["state"]
-        assert state["data_position"] is not None
+        assert state["data_position"] is not None and state["next_step"] == c["step"]
+        assert state["masters"] and {t.dtype for t in state["masters"].values()} == {torch.float32}  # bf16 base
+        assert state["rng"]["schema"] == "kiln.rng/1"
+
+
+def _seeded(seed=0):
+    import random
+
+    import numpy as np
+
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+
+
+def _timeless(metrics):
+    return [{k: v for k, v in m.items() if k not in ("seconds", "tokens_per_second", "memory")} for m in metrics]
+
+
+def _weights(artifact: Path) -> dict:
+    from safetensors.torch import load_file
+
+    return {f.name: load_file(str(f)) for f in sorted(artifact.glob("*.safetensors"))}
+
+
+@pytest.mark.parametrize("params", ["lora on a bf16 base", "full on an fp32 base"])
+def test_a_run_that_stopped_resumes_from_its_latest_checkpoint_and_makes_the_steps_it_would_have_made(
+        tmp_path, word_tokenizer, tiny_base, tiny_records, monkeypatch, params):
+    """Six steps, a checkpoint every two (one kept), and a run that dies at step 5: resumed from step 4's checkpoint
+    in its own folder, its metrics, evaluations, final weights, optimizer state, verdict and each step's draw from the
+    global generators are the run's that never stopped, to the bit; what the stopped attempt wrote after step 4 is set
+    aside, and the resume is on record."""
+    from kilearn_run.run.runner import load_train_state
+
+    every = {"every": 2, "keep": 1}
+    if params.startswith("lora"):
+        recipe = adapter_recipe(tmp_path, word_tokenizer, steps=6, checkpoint=every)
+    else:
+        codec = Codec.load(word_tokenizer)
+        data = tmp_path / "compiled"
+        chat.compile(copy_task(64, "train", 1) + copy_task(8, "test", 2), codec,
+                     chat.ChatSpec(seq_len=32, max_drop_rate=0.0), data, source={"kind": "copy-task"})
+        recipe = rc.from_dict(variant(base=str(tiny_base), data=str(data), steps=6, controls=[], checkpoint=every,
+                                      batch={"rows": 4, "micro_batches": 2, "seq_len": 32, "positions": None},
+                                      schedule={"kind": "cosine", "warmup_steps": 1, "min_lr_ratio": 0.1},
+                                      eval={"every": 2, "split": "test", "rows": 8}))
+    def drawing(draws, dies_at=None):
+        """A backend whose every step draws from the global generator, as a dropout layer would."""
+        backend = backend_for("torch:cpu")
+        step = backend.step
+
+        def drawn(*args, **kwargs):
+            if len(draws) + 1 == dies_at:
+                raise RuntimeError("the device went away")
+            draws.append(torch.rand(()).item())
+            return step(*args, **kwargs)
+
+        monkeypatch.setattr(backend, "step", drawn)
+        return backend
+
+    draws = {"whole": [], "halves": [], "resumed": []}
+    _seeded()
+    whole = Runner(recipe, tmp_path / "runs", backend=drawing(draws["whole"]), name="whole",
+                   records_dir=tiny_records).run()
+    _seeded()
+    with pytest.raises(RuntimeError, match="went away"):
+        Runner(recipe, tmp_path / "runs", backend=drawing(draws["halves"], dies_at=6), name="halves",
+               records_dir=tiny_records).run()
+    assert draws["halves"] == draws["whole"][:5]
+    folder = RunFolder(tmp_path / "runs" / "halves")
+    assert folder.status["state"] == "failed" and len(folder.metrics()) == 5
+    assert sorted(p.name for p in (folder.path / "checkpoints").iterdir()) == ["step-0000004"]
+
+    with pytest.raises(ValueError, match="control run"):  # refused before anything is loaded or written
+        Runner.resume(whole.summary["control_run"] or _control_of(folder, tmp_path), records_dir=tiny_records)
+    with pytest.raises(ValueError, match="already concluded"):
+        Runner.resume(whole.path, records_dir=tiny_records)
+    folder.set_status("running", step=5)  # as a run killed without a word leaves it
+    with pytest.raises(ValueError, match="status says it is running"):
+        Runner.resume(folder.path, records_dir=tiny_records)
+    assert not (folder.path / "resumes").exists() and len(folder.metrics()) == 5
+
+    _seeded(123)  # anything: the resume takes back the generators the checkpoint captured
+    done = Runner.resume(folder.path, backend=drawing(draws["resumed"]), records_dir=tiny_records, gone=True)
+    assert done.status["state"] == "finished" and draws["resumed"] == draws["whole"][4:]
+    assert _timeless(done.metrics()) == _timeless(whole.metrics())
+    evals = [[(e["step"], e["losses"]) for e in f.events() if e["kind"] == "eval"] for f in (done, whole)]
+    assert evals[0] == evals[1] and [s for s, _ in evals[0]] == [0, 2, 4, 6]
+    assert done.summary["verdict"]["verdict"] == whole.summary["verdict"]["verdict"]
+    finals = [f.path / "checkpoints" / "final" for f in (done, whole)]
+    a, b = (_weights(f / "artifact") for f in finals)
+    assert a.keys() == b.keys() and all(torch.equal(a[f][n], b[f][n]) for f in a for n in a[f])
+    sa, sb = (load_train_state(f)["optimizer"]["state"] for f in finals)
+    assert sa.keys() == sb.keys() and all(torch.equal(sa[i][k], sb[i][k]) for i in sa for k in sa[i])
+
+    kinds = [e["kind"] for e in done.events()]
+    assert "failure" not in kinds and kinds.count("resumed") == 1
+    assert [e["step"] for e in done.events() if e["kind"] == "checkpoint"] == [2, 4, 6]
+    resumed = next(e for e in done.events() if e["kind"] == "resumed")
+    assert resumed["step"] == 4 and resumed["resume"] == 1 and resumed["rng"] is True
+    assert "went away" in resumed["after"] and resumed["set_aside"] == ["metrics.jsonl: 1 lines",
+                                                                         "events.jsonl: 1 lines"]
+    aside = done.path / "resumes" / "001"
+    assert [json.loads(line)["step"] for line in (aside / "metrics.jsonl").read_text().splitlines()] == [4]
+    assert [json.loads(line)["kind"] for line in (aside / "events.jsonl").read_text().splitlines()] == ["failure"]
+    with pytest.raises(ValueError, match="already concluded"):
+        Runner.resume(done.path, records_dir=tiny_records)
+
+
+def _control_of(folder, tmp_path):
+    """A control run's folder: a manifest that says it is one."""
+    control = tmp_path / "runs" / "a-control"
+    control.mkdir()
+    (control / "manifest.json").write_text(json.dumps({**folder.manifest, "control": "shuffled_labels"}),
+                                           encoding="utf-8")
+    (control / "status.json").write_text(json.dumps(folder.status), encoding="utf-8")
+    return control
+
+
+def test_a_run_without_a_checkpoint_is_not_resumed(tmp_path, word_tokenizer, tiny_records, monkeypatch):
+    recipe = adapter_recipe(tmp_path, word_tokenizer)
+    backend = backend_for("torch:cpu")
+
+    def dies(*args, **kwargs):
+        raise RuntimeError("the device went away")
+
+    monkeypatch.setattr(backend, "step", dies)
+    with pytest.raises(RuntimeError, match="went away"):
+        Runner(recipe, tmp_path / "runs", backend=backend, name="early", records_dir=tiny_records).run()
+    with pytest.raises(ValueError, match="no checkpoint to resume from: run the recipe again"):
+        Runner.resume(tmp_path / "runs" / "early", records_dir=tiny_records)
+    assert not (tmp_path / "runs" / "early" / "resumes").exists()
 
 
 def test_a_save_that_would_fail_stops_an_adapter_run_before_its_first_step(tmp_path, word_tokenizer, tiny_records,

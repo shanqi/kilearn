@@ -99,6 +99,9 @@ These are tests in the suite:
   resumed from its saved state makes the steps it would have made, its fp32 masters included. A side killed without
   a word, its heartbeat left stale, is found lost, and the run resumes with nothing marked by hand to the records of
   the run that never stopped (`test_rl_rounds.py`);
+- a run on CPU (an adapter on a bf16 base, or full parameters) that died after a checkpoint and resumed in its folder
+  (`Runner.resume`) gives the metrics, evaluations, final weights, optimizer state, verdict and draws from the global
+  generators of the run that never stopped (`test_train.py`);
 - the data order is a pure function of seed and index, and resuming at an index reproduces the stream (`test_data.py`);
 - a client driving steps from their JSON specifications is bit-identical to `train()` (`test_spec.py`);
 - a fresh adapter is exactly the base (`test_adapters.py`), and a bank slot starts from the same bytes on every device

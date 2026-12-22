@@ -354,14 +354,32 @@ MUTATIONS = [
     # The runner, the signals, rollouts.
     ("runner: a recipe whose signals the set cannot train is refused only after the model loads", RUNNER,
      "        Stream = stream_class(recipe, dataset)  # noqa: N806  for a pair set, rows and positions count pairs\n"
-     "        t0 = time.perf_counter()\n        loaded = self.backend.load(recipe.base, base_dtype=recipe.base_dtype)\n",
-     "        t0 = time.perf_counter()\n        loaded = self.backend.load(recipe.base, base_dtype=recipe.base_dtype)\n"
+     "        session, loaded, before = self._session()\n",
+     "        session, loaded, before = self._session()\n"
      "        Stream = stream_class(recipe, dataset)  # noqa: N806\n"),
     ("runner: a registered kind's own words are not said", RUNNER,
      "        said = rc.trains_on(kind) or f\"{rc.signal_kinds().get(kind)}'s own loop\"",
      "        said = f\"{rc.signal_kinds().get(kind)}'s own loop\""),
     ("runner: the control's labels are not shuffled", RUNNER,
-     "                if self.control == \"shuffled_labels\":", "                if False:"),
+     "            if self.control == \"shuffled_labels\":", "            if False:"),
+    ("runner resume: the stream starts again from the set's start, not where the run had got to", RUNNER,
+     "start=int(state[\"data_position\"]))", "start=0)"),
+    ("runner resume: the global generators are not taken back", RUNNER,
+     "            ck.restore_rng_state(state[\"rng\"])", "            pass"),
+    ("runner resume: an adapter's masters are not copied over its rounding", RUNNER,
+     "                    live[name].copy_(t.to(live[name].device))\n        else:",
+     "                    pass\n        else:"),
+    ("runner resume: the optimizer's state is not taken back", RUNNER,
+     "        self.backend.restore(session, {\"optimizer\": state[\"optimizer\"],",
+     "        self.backend.restore(session, {\"optimizer\": session.optimizer.state_dict(),"),
+    ("runner resume: the stopped attempt's metrics stay", RUNNER,
+     "    split(\"metrics.jsonl\", lambda m: m.get(\"step\", 0) < step)",
+     "    split(\"metrics.jsonl\", lambda m: True)"),
+    ("runner resume: a run whose status says it is running is resumed though it was not said to be gone", RUNNER,
+     "        if status[\"state\"] == \"running\" and not gone:", "        if False:"),
+    ("runner checkpoint: an adapter's masters are not kept beside it", RUNNER,
+     "            state.update(masters=adapter_masters(session.loaded.model), rng=ck.capture_rng_state())",
+     "            state.update(masters={}, rng=ck.capture_rng_state())"),
     ("runner: a recorded verdict's event is written before its summary", RUNNER,
      "    folder.amend_summary({**kept, \"verdict\": result, \"text\": convergence.summarize(result)}, reason=reason)\n"
      "    folder.event(\"verdict\", step=previous[\"final_step\"], verdict=result[\"verdict\"], reasons=result[\"reasons\"],\n"

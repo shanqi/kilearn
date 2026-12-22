@@ -9,6 +9,7 @@
     kilearn-run plan RECIPE.yaml
     kilearn-run train RECIPE.yaml --out runs
     kilearn-run conclude RUN_DIR      # controls and verdict for a run that failed after its final checkpoint
+    kilearn-run resume RUN_DIR [--gone]   # continue a run that stopped before its final checkpoint, from its latest
     kilearn-run verdict RUN_DIR [--control RUN_DIR]
     kilearn-run parity ARTIFACT --backend torch:cuda:0 --precision bf16 --base-dtype bf16 [--tf32]
     kilearn-run profile RECIPE.yaml [--backend torch:cuda:0]          # where a step's time goes
@@ -365,6 +366,21 @@ def cmd_conclude(args, settings: Settings) -> int:
     print(summary["text"])
     print(f"final checkpoint: {summary['final_checkpoint']}")
     print(f"control run: {summary['control_run']}")
+    return 0 if summary["verdict"]["verdict"] in ("CONVERGING",) else 2
+
+
+def cmd_resume(args, settings: Settings) -> int:
+    from kilearn_run.recipe import from_record
+    from kilearn_run.run.folder import RunFolder
+    from kilearn_run.run.runner import Runner
+
+    # this command owns its process: its global generators are seeded from the run's recipe, as `train` seeds them,
+    # before the backend is built (the resume then takes back those the checkpoint captured); a control records it
+    seeded = _seed_process(from_record(RunFolder(args.run).manifest["recipe"]).seed, f"{settings.prog} resume")
+    folder = Runner._resuming(args.run, gone=args.gone, global_rng=seeded)
+    summary = folder.summary
+    print(summary["text"])
+    print(f"final checkpoint: {summary['final_checkpoint']}")
     return 0 if summary["verdict"]["verdict"] in ("CONVERGING",) else 2
 
 
@@ -751,6 +767,13 @@ def add_commands(sub, settings: Settings = DEFAULT) -> None:
                        help="finish a run that failed after its final checkpoint: controls, verdict, summary")
     p.add_argument("run")
     _runs(p, cmd_conclude, settings)
+
+    p = sub.add_parser("resume", help="continue a run that stopped before its final checkpoint, from its latest one, "
+                                      "in its own folder")
+    p.add_argument("run")
+    p.add_argument("--gone", action="store_true",
+                   help="the run's process is gone though its status still says running (it was killed)")
+    _runs(p, cmd_resume, settings)
 
     p = sub.add_parser("probe", help="C4 for a finished run: exact match, base vs final, same held-out items")
     p.add_argument("run")
