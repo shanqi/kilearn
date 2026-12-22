@@ -10,6 +10,7 @@ cadence, records and refusals.
 
 from __future__ import annotations
 
+import os
 import shutil
 import time
 import traceback
@@ -431,8 +432,12 @@ def train_state(session: Session, *, step: int, run: str | Path, data_position: 
 
 def save_train_state(state: Mapping, path: str | Path) -> dict:
     """`state` (`train_state`) written to `path` (torch.save, the sidecar `load_train_state` reads); its file, sha256
-    and byte count."""
-    torch.save(state, path)
+    and byte count. Written beside `path` and renamed into place, so a process that dies while writing leaves the
+    state it had there before, not half of the new one."""
+    path = Path(path)
+    tmp = path.with_name(path.name + ".tmp")
+    torch.save(state, tmp)
+    os.replace(tmp, path)
     return {"file": str(path), **sha256_file(path)}
 
 

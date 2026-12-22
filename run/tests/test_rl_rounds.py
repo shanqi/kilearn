@@ -674,13 +674,263 @@ def test_each_side_records_its_settings_and_refuses_a_folder_holding_its_own_ear
                   lambda **kw: sampling(folder).run(1, **kw)):
         with pytest.raises(FileExistsError, match="already holds (training|sampling) records"):
             again()
-        with pytest.raises(NotImplementedError, match="resuming a run in its rounds folder is not implemented"):
-            again(resume=True)
+        with pytest.raises(ValueError, match=r"(training|sampling) settings differ from init/run.json's: \['rounds'"):
+            again(resume=True)  # a resumed run is the run it was
+    with pytest.raises(ValueError, match="nothing to resume .*: all 2 rounds are trained"):
+        rd.train_rounds(folder, FakeTrainer(), rounds=2, lr=0.1, schedule={"warmup": 1}, resume=True,
+                        log=lambda _: None)
     assert folder.failed is None and not (folder.root / "STOP").exists()  # a refused start writes nothing
+    assert not (folder.root / "resumes").exists()
     assert json.loads((folder.init / "run.json").read_text(encoding="utf-8")) == run
+    assert folder.ended("training")["ended"] == "rounds" and folder.ended("sampling")["ended"] == "rounds"
     fresh = rd.Folder(tmp_path / "fresh", poll=0.01, timeout=5)
     rolled(fresh, 0, [row(0)])  # the sampling side's records only: the training side's start
     assert len(rd.train_rounds(fresh, FakeTrainer(), rounds=1, lr=0.1, resume=True, log=lambda _: None)) == 1
+
+
+class Resuming(Keeping):
+    """A Keeping trainer that takes its saved state back (`resume`), and dies at its `die_at`-th step: once the
+    round's rows are all in and rolled, before anything of the round is saved."""
+
+    def __init__(self, die_at=None):
+        super().__init__()
+        self.die_at, self.resumed = die_at, None
+
+    def step(self, rr, *, lr, drop_zero=True):
+        if self.die_at == len(self.steps):
+            raise RuntimeError("the trainer's device went away")
+        return super().step(rr, lr=lr, drop_zero=drop_zero)
+
+    def resume(self, adapter_dir, state_path):
+        steps = json.loads(Path(state_path).read_text(encoding="utf-8"))["steps"]
+        self.steps, self.resumed = [None] * steps, (Path(adapter_dir).parent.name, steps)
+        return {"steps": steps}
+
+
+def scripted_rollouts(root, folder, curriculum=None):
+    """both_sides' sampling side."""
+    def calls(policy, attempt):
+        return [Call(prompt_ids=[1], completion_ids=[2], logprobs=[-0.1], model=policy.model, version=policy.version)]
+
+    curriculum = curriculum or Curriculum([Task(i) for i in range(5)], adaptive=True, seed=7)
+    sampler = GroupSampler(scripted_env(calls), curriculum, group_size=2, groups=2, seed=4)
+    return rd.Rollouts(folder, sampler, FakeServer(), name="pol", served_dir=root / "s", log=lambda _: None)
+
+
+def both_sides(root, trainer, *, rounds, resume=False, die_drawing=None, timeout=20):
+    """One run in root/r on the scripted environment (every group mixed) with an adaptive curriculum, so each step's
+    draws depend on everything before it: the sampling side on a thread, the training side here, as two processes
+    run them. `die_drawing`: the curriculum's draw raises at that step. Returns the folder, what the training side
+    returned or raised, and what the sampling side raised."""
+    curriculum = Curriculum([Task(i) for i in range(5)], adaptive=True, seed=7)
+    if die_drawing is not None:
+        real = curriculum.draw
+
+        def draw(n, *, exclude=frozenset(), step=None):
+            if step == die_drawing:
+                raise KeyError("the task store went away")
+            return real(n, exclude=exclude, step=step)
+
+        curriculum.draw = draw
+    folder = rd.Folder(root / "r", poll=0.01, timeout=timeout)
+    ro = scripted_rollouts(root, folder, curriculum)
+    errors = []
+
+    def run():
+        try:
+            ro.run(rounds, resume=resume)
+        except Exception as exc:  # noqa: BLE001 - the test reads it
+            errors.append(exc)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    try:
+        trained = rd.train_rounds(folder, trainer, rounds=rounds, lr=0.1, schedule={"warmup": 1}, resume=resume,
+                                  keep_train_states=True, log=lambda _: None)
+    except RuntimeError as exc:
+        trained = exc
+    thread.join(timeout=timeout)
+    assert not thread.is_alive()
+    return folder, trained, errors
+
+
+@pytest.mark.parametrize("dies", ["training", "sampling"])
+def test_a_run_that_died_resumes_in_its_folder_and_gives_the_rounds_of_one_that_never_stopped(tmp_path, dies):
+    """Round 2 dies: the trainer at its update, once the round is rolled (its rows are kept and train as they are),
+    or the sampler drawing it (it is set aside and rolled again). Both sides started again with resume=True, a new
+    trainer from round 1's adapter and state, a new sampler from round 1's (or 2's) curriculum: every round's records
+    are those of the run that never stopped (the same draws, the same served names, the same adapters and states)."""
+    rounds = 5
+    whole, _, errors = both_sides(tmp_path / "whole", Resuming(), rounds=rounds)
+    assert errors == []
+    halves, trained, errors = both_sides(tmp_path / "halves", Resuming(die_at=2 if dies == "training" else None),
+                                         rounds=rounds, die_drawing=3 if dies == "sampling" else None)
+    assert halves.failed.startswith(dies) and rd._last_trained(halves) == 1
+    if dies == "training":
+        assert isinstance(trained, RuntimeError) and errors == []
+    else:
+        assert [rec["round"] for rec in trained] == [0, 1] and isinstance(errors[0], KeyError)
+    assert halves.ended("training")["ended"] == ("failed" if dies == "training" else "stopped")
+    assert halves.ended("sampling")["ended"] == ("training failed" if dies == "training" else "failed")
+    rolled = dies == "training"
+    assert (halves.round(2) / "ROLLED").exists() is rolled
+
+    trainer = Resuming()
+    again, trained, errors = both_sides(tmp_path / "halves", trainer, rounds=rounds, resume=True)
+    assert errors == [] and again.failed is None and not again.stopped
+    assert trainer.resumed == ("001", 2) and [rec["round"] for rec in trained] == [2, 3, 4]
+    resumed = json.loads((again.root / "resumes" / "001" / "resume.json").read_text(encoding="utf-8"))
+    assert resumed["round"] == 2 and resumed["from"] == "001" and resumed["rolled"] is rolled
+    ends = ["ENDED.sampling", "ENDED.training", "FAILED", "STOP"] + (["done.json"] if rolled else ["002"])
+    assert sorted(resumed["set_aside"]) == sorted(ends)
+    assert all((again.root / "resumes" / "001" / "set_aside" / p).exists() for p in ends)
+    claimed = json.loads((again.root / "resumes" / "001" / "sampling.json").read_text(encoding="utf-8"))
+    assert claimed["round"] == 2 and claimed["rolled"] is rolled
+    done = json.loads((again.root / "done.json").read_text(encoding="utf-8"))
+    assert done["ended"] == "rounds" and done["rounds"] == rounds and done["resume"] == 1
+    assert again.ended("training")["ended"] == again.ended("sampling")["ended"] == "rounds"
+    assert records(again, rounds, tmp_path / "halves") == records(whole, rounds, tmp_path / "whole")
+    for r in range(rounds):  # each round's state: the steps the trainer had made, the run that never stopped's
+        a, b = (json.loads((f.round(r) / "train_state.pt").read_text(encoding="utf-8"))["steps"]
+                for f in (again, whole))
+        assert a == b == r + 1, r
+    curricula = [json.loads((f.round(rounds - 1) / "curriculum.json").read_text(encoding="utf-8"))
+                 for f in (again, whole)]
+    assert curricula[0] == curricula[1]
+
+
+def test_a_resume_is_refused_before_it_writes_anything_until_each_side_has_ended_and_its_state_is_whole(tmp_path):
+    folder, _, errors = both_sides(tmp_path, Resuming(), rounds=5, die_drawing=3)
+    assert isinstance(errors[0], KeyError)
+    listing = sorted(p.relative_to(folder.root).as_posix() for p in folder.root.rglob("*"))
+
+    def resume(trainer=None, **kw):
+        return rd.train_rounds(folder, trainer or Resuming(), **{"rounds": 5, "lr": 0.1, "schedule": {"warmup": 1},
+                                                                 "keep_train_states": True, "resume": True,
+                                                                 "log": said.append, **kw})
+
+    said = []
+    with pytest.raises(ValueError, match=r"training settings differ from init/run.json's: \['lr'\]"):
+        resume(lr=0.2)
+    with pytest.raises(TypeError, match="cannot take back a saved adapter and state"):
+        resume(Keeping())
+    state = folder.round(1) / "train_state.pt"
+    held = state.read_bytes()
+    state.write_text('{"steps": 99}', encoding="utf-8")
+    with pytest.raises(ValueError, match="is not the state that round recorded"):
+        resume()
+    state.write_bytes(held)
+    (folder.root / "ENDED.sampling").unlink()  # as if the sampling side were still running, or killed without a word
+    quick = rd.Folder(folder.root, poll=0.01, timeout=0.2)
+    with pytest.raises(TimeoutError, match=r"the sampling side .* has not ended .*\(Folder.mark_ended\)"):
+        rd.train_rounds(quick, Resuming(), rounds=5, lr=0.1, schedule={"warmup": 1}, keep_train_states=True,
+                        resume=True, log=said.append)
+    assert any("waiting for the sampling side" in line for line in said)
+    assert sorted(p.relative_to(folder.root).as_posix() for p in folder.root.rglob("*")) == [
+        p for p in listing if p != "ENDED.sampling"]  # nothing written, nothing moved
+    folder.mark_ended("sampling", "killed")
+    assert folder.ended("sampling")["ended"] == "killed"
+    trainer = Resuming()
+    again, trained, errors = both_sides(tmp_path, trainer, rounds=5, resume=True)
+    assert errors == [] and [rec["round"] for rec in trained] == [2, 3, 4] and trainer.resumed == ("001", 2)
+    with pytest.raises(ValueError, match="nothing to resume .*: all 5 rounds are trained"):
+        resume()
+    with pytest.raises(ValueError, match="nothing to resume .*: the sampling side rolled all its rounds"):
+        scripted_rollouts(tmp_path, folder).run(5, resume=True)
+
+
+def test_a_sampling_side_told_to_resume_a_run_that_never_stopped_starts_it(tmp_path):
+    """resume=True on both sides of a new run (a launcher that always passes it): each starts the run as new."""
+    folder, trained, errors = both_sides(tmp_path, Resuming(), rounds=2, resume=True)
+    assert errors == [] and len(trained) == 2 and not (folder.root / "resumes").exists()
+    assert json.loads((folder.root / "done.json").read_text(encoding="utf-8"))["rounds"] == 2
+
+
+def test_a_resume_reads_what_was_trained_once_the_training_side_has_ended(tmp_path):
+    """A resume started while the earlier training side is still ending (stopped, finishing its round) waits for it,
+    then resumes from the last round it trained, not from the one trained when the resume started."""
+    folder, _, _ = both_sides(tmp_path, Resuming(die_at=2), rounds=5)
+    (folder.round(1) / "TRAINED").rename(folder.round(1) / "TRAINED.later")  # round 1 still being trained
+    (folder.root / "ENDED.training").unlink()
+
+    def ends():  # the earlier training side finishes round 1, then ends
+        (folder.round(1) / "TRAINED.later").rename(folder.round(1) / "TRAINED")
+        folder.mark_ended("training", "stopped")
+
+    timer = threading.Timer(0.3, ends)
+    timer.start()
+    trainer = Resuming()
+    again, trained, errors = both_sides(tmp_path, trainer, rounds=5, resume=True)
+    timer.join()
+    assert errors == [] and trainer.resumed == ("001", 2) and [rec["round"] for rec in trained] == [2, 3, 4]
+
+
+def test_a_resume_waits_for_a_sampling_side_that_recorded_its_settings_and_holds_nothing_yet(tmp_path):
+    """A sampling side that saw round 0's adapter records its settings at once, then serves and probes it (minutes,
+    on a real server) before it writes anything of its own: a resume waits for it to end all the same."""
+    folder = rd.Folder(tmp_path / "r", poll=0.01, timeout=0.2)
+    folder.init.mkdir(parents=True)
+    (folder.init / "run.json").write_text(json.dumps({"schema": rd.RUN_SCHEMA, "training": {}, "sampling": {}}),
+                                          encoding="utf-8")
+    folder.mark_ended("training", "failed")
+    with pytest.raises(TimeoutError, match="the sampling side .* has not ended"):
+        rd._wait_ended(folder, log=lambda _: None)
+    folder.mark_ended("sampling")
+    rd._wait_ended(folder, log=lambda _: None)
+
+
+class Unloading(FakeServer):
+    """A FakeServer that also unloads, as a server that kept running from the earlier run is told to."""
+
+    def __init__(self):
+        super().__init__()
+        self.unloads = []
+
+    def unload(self, name, *, missing_ok=True):
+        self.unloads.append(name)
+        return True
+
+
+def test_a_resumed_sampling_side_serves_what_the_run_served_and_unloads_what_a_running_server_kept(tmp_path):
+    """Serving again after round 1 where the run had not recorded it (no 001/next.json), and round 0's adapter where
+    it had not recorded serving it (no init/served.json): under the names the run gave them, the start and the policy
+    served before unloaded, and the record written."""
+    folder, _, _ = both_sides(tmp_path, Resuming(die_at=2), rounds=5)
+    keys = ("name", "version", "digest", "index")
+    for r, recorded in ((1, folder.round(1) / "next.json"), (-1, folder.init / "served.json")):
+        held = json.loads(recorded.read_text(encoding="utf-8"))
+        before = (json.loads((folder.round(r) / "served.json").read_text(encoding="utf-8"))["name"] if r >= 0
+                  else None)
+        recorded.unlink()
+        server = Unloading()
+        ro = rd.Rollouts(folder, scripted_rollouts(tmp_path, folder).sampler, server, name="pol",
+                         served_dir=tmp_path / "s", log=lambda _: None)
+        ro._serve_again(r)
+        again = json.loads(recorded.read_text(encoding="utf-8"))
+        assert {k: again[k] for k in keys} == {k: held[k] for k in keys} and ro.served["name"] == held["name"], r
+        assert server.swaps == [(held["name"], None, ro.reset_cache)]
+        assert server.unloads == sorted({"pol", before} - {None, held["name"]}), r
+
+
+class Unrecordable(Resuming):
+    """A Resuming trainer whose record of what it took back cannot be written (not JSON)."""
+
+    def resume(self, adapter_dir, state_path):
+        super().resume(adapter_dir, state_path)
+        return {"what": object()}
+
+
+def test_a_resume_that_fails_to_record_itself_leaves_a_run_that_resumes_again(tmp_path):
+    folder, _, _ = both_sides(tmp_path, Resuming(), rounds=5, die_drawing=3)
+    with pytest.raises(TypeError):
+        rd.train_rounds(folder, Unrecordable(), rounds=5, lr=0.1, schedule={"warmup": 1}, keep_train_states=True,
+                        resume=True, log=lambda _: None)
+    assert folder.ended("training") is not None and folder.ended("sampling") is not None  # put back
+    assert not (folder.root / "resumes" / "001" / "resume.json").exists()
+    trainer = Resuming()
+    again, trained, errors = both_sides(tmp_path, trainer, rounds=5, resume=True)
+    assert errors == [] and trainer.resumed == ("001", 2) and [rec["round"] for rec in trained] == [2, 3, 4]
+    assert json.loads((again.root / "resumes" / "002" / "resume.json").read_text(encoding="utf-8"))["resume"] == 2
 
 
 @dataclass(frozen=True)
@@ -935,8 +1185,10 @@ def test_a_whole_run_on_cpu_learns(pg_kind, tmp_path, word_tokenizer, tiny_base,
     assert hashes[-1] == {"file": "train_state.pt", **sha256_file(places[-1] / "train_state.pt")}
     state = load_train_state(places[-1])
     record = json.loads((places[-1] / "step.json").read_text(encoding="utf-8"))
-    assert list(state) == ["optimizer", "data_position", "step", "quarantined", "run"]
-    assert state["run"] == str(folder.root) and state["data_position"] is None
+    assert list(state) == ["optimizer", "data_position", "step", "quarantined", "run", "next_step", "masters",
+                           "reference_start", "gate"]  # the runner's sidecar, then what resumes an RL trainer
+    assert state["run"] == str(folder.root) and state["data_position"] is None and state["next_step"] == state["step"]
+    assert state["masters"] == {} and state["reference_start"] is None and state["gate"] is None  # fp32, no KL
     assert state["step"] == record["updates"] and state["optimizer"]["state"]
     served = [json.loads((folder.round(r) / "served.json").read_text(encoding="utf-8"))["name"] for r in range(rounds)]
     assert served[0] == "pol-s0000" and served[-1] == f"pol-s{rounds - 1:04d}"
@@ -1095,3 +1347,190 @@ def test_a_run_on_cpu_with_two_updates_a_round_bounds_the_second_by_its_clip(pg_
     assert [d.name for d in places if (d / "train_state.pt").exists()] == ["007"]  # the latest only
     state = load_train_state(folder.round(7))  # saved after the round's second update: every step made
     assert state["step"] == log[-1]["again"][-1]["step"] + 1 == sum(1 + len(rec["again"]) for rec in log) == 16
+
+
+def cpu_recipe(root, word_tokenizer, tiny_base, *, bf16, replicas):
+    """run_on_cpu's recipe under `root`; with `bf16`, on a base held in bf16 (its A and B train as fp32 masters and
+    are written in bf16)."""
+    from kilearn_run.testing import adapter_recipe
+
+    lora = {"kind": "lora", "targets": ["q_proj", "v_proj", "in_proj_qkv", "o_proj", "out_proj", "gate_proj",
+                                        "up_proj", "down_proj"], "rank": 8, "alpha": 16.0}
+    batch = ({"rows": 8, "micro_batches": 1, "seq_len": 16, "positions": 18} if replicas > 1
+             else {"rows": 8, "micro_batches": 1, "seq_len": 64, "positions": 512})
+    dtype = {} if bf16 else {"base": str(tiny_base), "precision": "fp32", "base_dtype": "fp32"}
+    return adapter_recipe(root, word_tokenizer, signals=[{"kind": "pg"}], activation_checkpointing=False, params=lora,
+                          batch=batch, **dtype)
+
+
+def cpu_sides(root, recipe, word_tokenizer, tiny_records, *, rounds, resume=False, dies=None, at=2, replicas=1,
+              trainer_kw=None):
+    """One run of run_on_cpu's in root/rounds, each side built afresh, as a process started again builds it: a
+    trainer (on `replicas` CPU replicas), a server of its own, an adaptive curriculum. `dies` ("training" or
+    "sampling") makes round `at` die: the trainer at its update, once the round is rolled, or the sampler drawing it."""
+    import torch
+    from kilearn import loop
+    from kilearn_run.device import backend_for
+    from kilearn_run.serve.vllm import Server
+    from kilearn_run.stages.rollout import RLTrainer
+    from kilearn_run.testing.rl import LocalServer, words_env
+
+    if replicas > 1:
+        from kilearn_run.device.replicated import ReplicatedBackend
+
+        backend = ReplicatedBackend(["cpu"] * replicas)
+    else:
+        backend = backend_for("torch:cpu")
+    trainer = RLTrainer(recipe, backend, records_dir=tiny_records, **(trainer_kw or {}))
+    serving = RLTrainer(recipe, backend_for("torch:cpu"), records_dir=tiny_records)
+    w = trainer.loaded.model.get_output_embeddings().weight.detach().float()  # run_on_cpu's reachable target
+    w = w - w.mean(0)
+    side = w @ torch.linalg.svd(w, full_matrices=False).Vh[0]
+    env = words_env(max_tokens=1, passing={i for i in range(w.shape[0]) if side[i] > side.median()})
+    curriculum = Curriculum(env.tasks(), adaptive=True, seed=5)
+    if dies == "sampling":
+        real = curriculum.draw
+
+        def draw(n, *, exclude=frozenset(), step=None):
+            if step == at + 1:
+                raise KeyError("the task store went away")
+            return real(n, exclude=exclude, step=step)
+
+        curriculum.draw = draw
+    if dies == "training":
+        begin, begun = trainer.begin, []
+
+        def dying(**kw):
+            update = begin(**kw)
+            begun.append(kw)
+            if len(begun) == at + 1:
+                def finish(**k):
+                    raise RuntimeError("the trainer's device went away")
+
+                update.finish = finish
+            return update
+
+        trainer.begin = dying
+    local = LocalServer(serving.loaded, recipe.params, word_tokenizer, name="pol")
+    try:
+        folder = rd.Folder(root / "rounds", poll=0.02, timeout=120)
+        sampler = GroupSampler(env, curriculum, group_size=6, groups=4, max_draws=8, workers=4, seed=3,
+                               work_dir=root)
+        ro = rd.Rollouts(folder, sampler, Server(local.base_url), name="pol", served_dir=root / "served",
+                         sampling={"temperature": 1.0}, reset_cache=True, log=lambda _: None)
+        thread = threading.Thread(target=lambda: ro.run(rounds, resume=resume), daemon=True)
+        thread.start()
+        try:
+            trained = rd.train_rounds(folder, trainer, rounds=rounds, lr=0.01, refused=(loop.MismatchRefused,),
+                                      keep_train_states=True, resume=resume, log=lambda _: None)
+        except RuntimeError as exc:
+            trained = exc
+        thread.join(timeout=60)
+        assert not thread.is_alive()
+    finally:
+        local.close()
+        if replicas > 1:
+            backend.close()
+    return folder, trained, local
+
+
+@pytest.mark.parametrize("dies, replicas", [("training", 1), ("sampling", 1), ("training", 2)])
+def test_a_run_on_cpu_that_died_and_resumed_gives_the_bytes_of_one_that_never_stopped(
+        pg_kind, tmp_path, word_tokenizer, tiny_base, tiny_records, dies, replicas):
+    """kilearn's trainer and the vLLM stand-in, a KL against the start and a gate that calibrates: round 2 dies (the
+    trainer at its update, or the sampler drawing it), then both sides are started again with resume=True, on a new
+    trainer (its adapter, optimizer state, step counts, KL reference and gate taken back), a new server (the policy
+    served again under its name) and a new curriculum (taken back). Every round's adapter, records and optimizer state
+    are those of the run that never stopped, to the bit; on two replicas too, each taking the state back. (The
+    masters a base held in bf16 adds: test_a_trainer_resumed_on_a_bf16_base_...)"""
+    bf16 = False
+    from kilearn import signals as ks
+    from kilearn_run.run.runner import load_train_state
+
+    rounds = 5
+    kw = {"kl_beta": 0.05, "kl_against": "start", "gate": ks.MismatchGate(floors=(1e-5, 1e-5, 1e-5))}
+    folders = {}
+    for name in ("whole", "halves"):
+        root = tmp_path / name
+        root.mkdir()
+        recipe = cpu_recipe(root, word_tokenizer, tiny_base, bf16=bf16, replicas=replicas)
+        folder, trained, _ = cpu_sides(root, recipe, word_tokenizer, tiny_records, rounds=rounds, replicas=replicas,
+                                       trainer_kw=kw, dies=None if name == "whole" else dies)
+        if name == "halves":
+            assert folder.failed.startswith(dies) and rd._last_trained(folder) == 1
+            folder, trained, local = cpu_sides(root, recipe, word_tokenizer, tiny_records, rounds=rounds,
+                                               replicas=replicas, trainer_kw=kw, resume=True)
+            assert folder.failed is None and [rec["round"] for rec in trained] == [2, 3, 4]
+            resumed = json.loads((folder.root / "resumes" / "001" / "resume.json").read_text(encoding="utf-8"))
+            assert resumed["rolled"] is (dies == "training") and resumed["trainer"]["state"]["step"] == 2
+            assert resumed["trainer"]["state"]["masters"] == (32 if bf16 else 0)  # A and B of 16 modules
+            served = json.loads((folder.round(1) / "next.json").read_text(encoding="utf-8"))["name"]
+            assert {q["model"] for q in local.requests} == {served, "pol-s0002", "pol-s0003", "pol-s0004"} - (
+                {served} if dies == "training" else set())  # round 2 kept: sampled before the resume
+        folders[name] = folder
+    whole, again = folders["whole"], folders["halves"]
+    log = [json.loads((whole.round(r) / "step.json").read_text(encoding="utf-8")) for r in range(rounds)]
+    assert "gate_calibrated" in log[0] and all(rec["gate"] == log[0]["gate_calibrated"] for rec in log[1:])
+    assert all(rec.get("kl") is not None for rec in log)
+    assert records(again, rounds, tmp_path / "halves") == records(whole, rounds, tmp_path / "whole")
+
+    def same(a, b):
+        if isinstance(a, dict):
+            return a.keys() == b.keys() and all(same(a[k], b[k]) for k in a)
+        if isinstance(a, (list, tuple)):
+            return len(a) == len(b) and all(same(x, y) for x, y in zip(a, b))
+        return bool((a == b).all()) if hasattr(a, "dtype") else a == b
+
+    for r in range(rounds):  # what resumes each round, the same to the bit but for the folder it names
+        a, b = (load_train_state(f.round(r)) for f in (again, whole))
+        assert a.pop("run") != b.pop("run") and same(a, b), r
+        assert a["optimizer"]["state"] and a["step"] == r + 1 and (len(a["masters"]) == 32) is bf16
+
+
+def test_a_trainer_resumed_on_a_bf16_base_makes_the_steps_it_would_have_made(pg_kind, tmp_path, word_tokenizer,
+                                                                              tiny_base, tiny_records):
+    """On a base held in bf16 the adapter is written in bf16 and its A and B train as fp32 masters: a trainer that
+    takes back a saved adapter and state (`RLTrainer.resume`) makes the next steps the trainer that saved them makes,
+    to the bit. Taking back the adapter alone (a fresh optimizer), or the state without its masters (training on from
+    the adapter's rounding), does not."""
+    import torch
+    from kilearn import adapters as ka
+    from kilearn_run.device import backend_for
+    from kilearn_run.stages.rollout import RLTrainer
+
+    recipe = cpu_recipe(tmp_path, word_tokenizer, tiny_base, bf16=True, replicas=1)
+    rng = random.Random(0)
+    rows = RoundRows(rows=[Row(ids=[rng.randrange(1, 200) for _ in range(12)], sampled=[False] * 4 + [True] * 8,
+                               sampler_logprobs=[-1.0] * 8, group=f"g{i}", reward=1.0, episode=i, advantage=1.0)
+                           for i in range(8)], counts={})
+
+    def trainer():
+        return RLTrainer(recipe, backend_for("torch:cpu"), records_dir=tiny_records)
+
+    def masters(t):
+        return {n: v.detach().clone() for n, v in ka.adapter_state(t.loaded.model).items()}
+
+    saved = trainer()
+    saved.sft(rows, lr=0.05, epochs=2, rows_per_step=4, seed=1)
+    saved.save(tmp_path / "adapter")
+    saved.save_state(tmp_path / "state.pt", run=tmp_path)
+    state = torch.load(tmp_path / "state.pt", weights_only=True)
+    assert state["masters"] and {t.dtype for t in state["masters"].values()} == {torch.float32}
+    assert state["next_step"] == 4 and state["step"] == 0 and state["reference_start"] is None
+    torch.save({**state, "masters": {}}, tmp_path / "no-masters.pt")
+    torch.save({k: v for k, v in state.items() if k not in ("masters", "gate")}, tmp_path / "earlier.pt")
+    refused = trainer()
+    fresh = masters(refused)
+    with pytest.raises(ValueError, match=r"saved by an earlier kilearn-run that kept no \['masters', 'gate'\]"):
+        refused.resume(tmp_path / "adapter", tmp_path / "earlier.pt")  # its masters would be the adapter's rounding
+    assert all(torch.equal(v, fresh[n]) for n, v in masters(refused).items())  # refused before anything moved
+    assert refused.session.run.next_step == 0 and not refused.session.optimizer.state
+    saved.sft(rows, lr=0.05, epochs=1, rows_per_step=4, seed=2)
+    want = masters(saved)
+    for path, same in ((tmp_path / "state.pt", True), (None, False), (tmp_path / "no-masters.pt", False)):
+        again = trainer()
+        record = again.resume(tmp_path / "adapter", path)
+        assert record["state"] is None if path is None else record["state"]["next_step"] == 4
+        again.sft(rows, lr=0.05, epochs=1, rows_per_step=4, seed=2)
+        got = masters(again)
+        assert all(torch.equal(got[n], want[n]) for n in want) is same, path

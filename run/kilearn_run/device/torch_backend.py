@@ -13,6 +13,7 @@ rotary angles and pool) is `RunOptions`, built from the recipe over the project'
 from __future__ import annotations
 
 import contextlib
+import copy
 import dataclasses
 import gc
 import math
@@ -43,7 +44,7 @@ from kilearn_run.device.options import ALLOC_ENV, RunOptions, rotary_angles_in_f
 from kilearn_run.device.precision import assert_base_dtype
 from kilearn_run.recipe import OptimizerSpec, ParamsSpec
 
-__all__ = ["TorchBackend", "build_params", "cool", "drop_from_cache", "read_through", "seed_adapter",
+__all__ = ["TorchBackend", "build_params", "cool", "drop_from_cache", "read_through", "restore_state", "seed_adapter",
            "shares_host_memory", "warm"]
 
 
@@ -295,6 +296,11 @@ class TorchBackend:
     def share(self, session: Session) -> None:
         """One process holds the only copy of what a caller set: nothing to share."""
 
+    def restore(self, session: Session, state: Mapping) -> None:
+        """A saved train state taken back into `session`, to resume its run (`restore_state`). The adapter's tensors
+        are the caller's to load first."""
+        restore_state(session, state)
+
     def step(self, session: Session, micro_batches: Sequence[Batch], signals: Sequence[Signal], *,
              max_grad_norm: float | None, lr: float, gate=None) -> StepMetrics:
         loop.check_gate(gate, signals)  # before the rate is set: a refused argument changes nothing
@@ -463,6 +469,30 @@ def assert_config_identity(model: nn.Module, manifest: Mapping) -> None:
     actual = km.config_sha256(model.config)
     if expected != actual:
         raise km.StrictLoadError([mf.Mismatch("field", "model.runtime_config_sha256", expected, actual)])
+
+
+def restore_state(session: Session, state: Mapping) -> None:
+    """What a session's training carries from step to step, as `kilearn_run.run.runner.train_state` saved it, put
+    back: the optimizer's state, the partitions quarantined (frozen again, as kilearn froze them when their gradient
+    went non-finite), and kilearn's step count ("next_step", where the state has it). The optimizer must hold the same
+    parameters in the same order as the one that was saved, as a session prepared from the same recipe does."""
+    run = session.run
+    partitions = session.params.partitions(session.loaded.model)
+    quarantined = set(state.get("quarantined") or ())
+    unknown = sorted(quarantined - partitions.keys())
+    if unknown:
+        raise ValueError(f"the saved state quarantined partitions {unknown[:3]} these params do not have")
+    # A copy of its own: the optimizer updates its state in place, and the state given may be shared (a replica's
+    # arrives in memory the sending process shares, which its own optimizer would then update too).
+    session.optimizer.load_state_dict(copy.deepcopy(state["optimizer"]))
+    for name in quarantined:
+        for p in partitions[name]:
+            p.grad = None
+            p.requires_grad_(False)
+    run.quarantined.clear()
+    run.quarantined.update(quarantined)
+    if state.get("next_step") is not None:
+        run.next_step = int(state["next_step"])
 
 
 def seed_adapter(model: nn.Module, seed: int) -> int:

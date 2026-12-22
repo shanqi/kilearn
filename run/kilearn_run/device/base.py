@@ -93,6 +93,12 @@ class Backend(Protocol):
         0's to the other replicas."""
         ...
 
+    def restore(self, session: Session, state: Mapping) -> None:
+        """A saved train state (kilearn_run.run.runner.train_state: the optimizer's state, the partitions quarantined,
+        the step count) taken back into the session, to resume its run; on every copy, for a replicated backend. The
+        adapter's tensors are the caller's to load first, and `share`'s to copy."""
+        ...
+
     def evaluate(self, session: Session, batches: Sequence[Batch]) -> list[float]:
         """Per-example mean loss over target tokens, no gradient, same order as the batches' rows."""
         ...

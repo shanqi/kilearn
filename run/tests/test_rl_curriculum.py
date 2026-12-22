@@ -275,6 +275,66 @@ def test_the_state_is_json_with_each_tasks_state_the_cursor_and_the_generator():
     assert state["draws"] == 8 and sum(state["family_draws"].values()) == 8 and state["step"] == 2
 
 
+class KeepingEvolver(Evolver):
+    """An Evolver that keeps its own state (what it has made, and the tasks it has seen) for a resume."""
+
+    def state(self):
+        return {"made": self.made}
+
+    def restore(self, state):
+        self.made = state["made"]
+
+
+def test_a_restored_curriculum_draws_what_the_one_that_wrote_its_state_draws():
+    """An adaptive curriculum with an evolver, mid-run (tasks graduated, set aside, retired, replaced and added): its
+    state as JSON and the tasks it added, taken back by a curriculum built as it was, which then makes the same draws
+    from the same outcomes and comes to the same state, the evolver's included."""
+    import json
+
+    def built():
+        return Curriculum(tasks(12, families=("a", "b", "c")), adaptive=True, explore=0.3, seed=5, graduate_after=1,
+                          evolver=KeepingEvolver(broken={"t4"}), quarantine_after=1, retest_every=2)
+
+    def steps(cur, first, last):
+        seen = []
+        for step in range(first, last + 1):
+            drawn = cur.draw(4, step=step)
+            seen.append([t.id for t in drawn])
+            for i, t in enumerate(drawn):
+                outcome(cur, t, ("all_pass", "mixed", "all_fail")[(step + i) % 3], step, failures=[f"f{i}"])
+        return seen
+
+    cur = built()
+    steps(cur, 1, 8)
+    state = json.loads(json.dumps(cur.state()))
+    added = [cur.states[i].task for i in cur.order[12:]]
+    assert added and state["evolver"] == {"made": cur.evolver.made} and cur.counts["zero_retired"]
+    again = built()
+    again.restore(state, added)
+    assert json.loads(json.dumps(again.state())) == state
+    assert again.evolver.seen_ids == cur.evolver.seen_ids  # every task it holds, seen in the order it joined
+    assert steps(again, 9, 16) == steps(cur, 9, 16)
+    assert json.loads(json.dumps(again.state())) == json.loads(json.dumps(cur.state()))
+
+
+def test_a_curriculum_refuses_a_state_it_cannot_take_back():
+    import json
+
+    cur = Curriculum(tasks(4), evolver=KeepingEvolver(), graduate_after=1)
+    outcome(cur, cur.draw(1, step=1)[0], "all_pass", 1)  # t0 graduates: t0+h joins
+    state = json.loads(json.dumps(cur.state()))
+    with pytest.raises(ValueError, match="1 tasks the curriculum added are not given, e.g. \\['t0\\+h'\\]"):
+        Curriculum(tasks(4), evolver=KeepingEvolver(), graduate_after=1).restore(state, [])
+    with pytest.raises(ValueError, match="starting tasks are not this curriculum's"):
+        Curriculum(tasks(5), evolver=KeepingEvolver(), graduate_after=1).restore(state, [T("t0+h")])
+    with pytest.raises(ValueError, match="the evolver Evolver has no state\\(\\) and restore\\(\\)"):
+        Curriculum(tasks(4), evolver=Evolver(), graduate_after=1).restore(state, [T("t0+h")])
+    drawn = Curriculum(tasks(4), evolver=KeepingEvolver(), graduate_after=1)
+    drawn.draw(1, step=1)
+    with pytest.raises(ValueError, match="restored before it draws"):
+        drawn.restore(state, [T("t0+h")])
+
+
 def test_curriculum_imports_no_torch():
     code = "import sys, kilearn_run.rl.curriculum; print('torch' in sys.modules)"
     assert subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,

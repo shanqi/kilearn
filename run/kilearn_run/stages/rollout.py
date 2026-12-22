@@ -334,13 +334,86 @@ class RLTrainer:
                                  codec=codec)
 
     def save_state(self, path: str | Path, *, run: str | Path) -> dict:
-        """The optimizer's state beside a saved adapter, the sidecar the runner writes beside an adapter checkpoint
-        (kilearn_run.run.runner.train_state, save_train_state): the optimizer's state, "data_position" None (rows come
-        from rounds, not a stream), "step" the optimizer steps made (`steps`: every update, a round's later ones too),
-        the quarantined partitions, and `run`. Its file, sha256 and byte count."""
+        """What resumes this trainer beside a saved adapter (`resume`), in the sidecar the runner writes beside an
+        adapter checkpoint (kilearn_run.run.runner.train_state, save_train_state): the optimizer's state,
+        "data_position" None (rows come from rounds, not a stream), "step" the optimizer steps made (`steps`: every
+        update, a round's later ones too), the quarantined partitions, and `run`; then what the adapter alone does not
+        hold: "next_step" (kilearn's count of steps, a warm start's `sft` steps too), "masters" (each A and B that
+        trains in a wider dtype than the adapter is written in: on a base held in bf16, the fp32 masters, exactly;
+        none on an fp32 base), "reference_start" (the KL reference against "start", or None) and "gate" (the gate as
+        it is now, calibrated or not; None without one). Its file, sha256 and byte count."""
+        from kilearn import adapters as ka
+
         from kilearn_run.run.runner import save_train_state, train_state
 
-        return save_train_state(train_state(self.session, step=self.steps, run=run), path)
+        model = self.loaded.model
+        masters = {f"{name}.{ab}.weight": getattr(m, ab).weight.detach().cpu().clone()
+                   for name, m in ka.adapted_modules(model).items() for ab in ("lora_A", "lora_B")
+                   if getattr(m, ab).weight.dtype != m.weight.dtype}
+        reference = self.session.run.reference_start
+        state = {**train_state(self.session, step=self.steps, run=run), "next_step": self.session.run.next_step,
+                 "masters": masters,
+                 "reference_start": None if reference is None else {n: t.detach().cpu().clone()
+                                                                   for n, t in reference.items()},
+                 "gate": None if self.gate is None else dataclasses.asdict(self.gate)}
+        return save_train_state(state, path)
+
+    def resume(self, adapter_dir: str | Path, state_path: str | Path | None = None) -> dict:
+        """Continue a run where it saved `adapter_dir` and, beside it, the state `save_state` wrote at `state_path`
+        (kilearn_run.rl.rounds.train_rounds(resume=True)): the adapter's tensors copied into this trainer's adapter in
+        place (`load_init_adapter`: verified, and refused unless it is this trainer's specification on this base), its
+        masters over them where the state keeps them, then the optimizer's state, the partitions quarantined and the
+        step counts (the backend's `restore`), the KL reference against "start" and the gate. Made every replica's on
+        a backend that holds several (`share`). A trainer built as the run's was (the same recipe and arguments)
+        then makes the steps the run would have made, to the bit. Without `state_path`, the adapter only, with a
+        fresh optimizer. Returns a short record of what was taken back."""
+        from kilearn import adapters as ka
+
+        model = self.loaded.model
+        live = ka.adapter_state(model)
+        state = None
+        if state_path is not None:  # checked whole before anything is taken back: a refusal leaves the trainer as is
+            state = torch.load(state_path, map_location="cpu", weights_only=True)
+            missing = [k for k in ("masters", "gate") if k not in state]
+            narrowed = any(getattr(m, ab).weight.dtype != m.weight.dtype
+                           for m in ka.adapted_modules(model).values() for ab in ("lora_A", "lora_B"))
+            if ("masters" in missing and narrowed) or ("gate" in missing and self.gate is not None):
+                raise ValueError(f"{state_path} was saved by an earlier kilearn-run that kept no {missing}: on this "
+                                 "trainer it cannot resume the run to the bit")
+            masters = state.get("masters") or {}
+            unknown = sorted(set(masters) - set(live))
+            if unknown:
+                raise ValueError(f"{state_path}: masters {unknown[:3]} are not this trainer's adapter tensors")
+            for n, t in masters.items():
+                if tuple(t.shape) != tuple(live[n].shape) or t.dtype != live[n].dtype:
+                    raise ValueError(f"{state_path}: master {n} is {t.dtype} {tuple(t.shape)}, the trainer's "
+                                     f"{live[n].dtype} {tuple(live[n].shape)}")
+            reference = state.get("reference_start")
+            against_start = self.kl is not None and self.kl.against == "start"
+            if (reference is not None) != against_start:
+                raise ValueError(f"{state_path} holds {'a' if reference is not None else 'no'} KL reference against "
+                                 f"the start, and this trainer's KL is {'' if against_start else 'not '}against it")
+            gate = state.get("gate")
+            if (gate is None) != (self.gate is None):
+                raise ValueError(f"{state_path} was saved by a trainer {'without' if gate is None else 'with'} a gate, "
+                                 f"and this one has {'one' if gate is None else 'none'}")
+        record = load_init_adapter(model, adapter_dir, self.loaded.manifest, self.recipe.params)
+        record["state"] = None
+        if state is not None:
+            live = ka.adapter_state(model)  # the tensors the adapter was just copied into
+            with torch.no_grad():
+                for n, t in masters.items():
+                    live[n].copy_(t.to(live[n].device))
+            self.backend.restore(self.session, {k: state.get(k) for k in ("optimizer", "quarantined", "next_step")})
+            self.steps = int(state["step"])
+            if reference is not None:
+                self.session.run.reference_start = {n: t.to(live[n].device) for n, t in reference.items()}
+            if gate is not None:
+                self.gate = ks.MismatchGate(**{k: tuple(v) if isinstance(v, list) else v for k, v in gate.items()})
+            record["state"] = {"step": self.steps, "next_step": self.session.run.next_step,
+                               "masters": len(masters), "quarantined": sorted(self.session.run.quarantined)}
+        self._shared()
+        return record
 
     def soup(self, sources: Sequence[str | Path], weights: Sequence[float], out_dir: str | Path, *,
              codec: Mapping | None = None, form: str = "exact") -> dict:
