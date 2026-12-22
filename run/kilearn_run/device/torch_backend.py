@@ -337,6 +337,9 @@ class TorchBackend:
              train_state: Mapping | None, codec: Mapping | None) -> dict:
         model, base = session.loaded.model, session.loaded.manifest
         if isinstance(session.params, ka.LoRA):
+            if train_state is not None:  # dropped, a resume would find nothing; refused, its caller writes it beside
+                raise ValueError("an adapter is saved without its train state: write that beside it "
+                                 "(kilearn_run.run.state.save_train_state, as the runner and the RL trainer do)")
             # on a base held in bf16, kilearn writes A and B in the adapted layer's dtype, the adapter that serves
             return ka.save(model, out_dir, base_manifest=base, precision=session.precision, step=step,
                            data_sha256=data_sha256, codec=codec)
@@ -472,7 +475,7 @@ def assert_config_identity(model: nn.Module, manifest: Mapping) -> None:
 
 
 def restore_state(session: Session, state: Mapping) -> None:
-    """What a session's training carries from step to step, as `kilearn_run.run.runner.train_state` saved it, put
+    """What a session's training carries from step to step, as `kilearn_run.run.state.train_state` saved it, put
     back: the optimizer's state, the partitions quarantined (frozen again, as kilearn froze them when their gradient
     went non-finite), and kilearn's step count ("next_step", where the state has it). The optimizer must hold the same
     parameters in the same order as the one that was saved, as a session prepared from the same recipe does."""

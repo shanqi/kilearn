@@ -242,7 +242,10 @@ registered for its own loop is refused with what the project said it trains on. 
 `closed_set` (kilearn's ClosedSet: a cross-entropy over each loss position's candidate tokens, listed in the batch's
 teacher), which the runner does not train: a compiled set has no candidates, so a project's loop builds its batches. A recipe whose signals the set
 cannot train is refused before the model loads, and a run's `name` is one folder under `out_root` (nonempty, no
-`/`, not `.` or `..`). Admission and the environment record come from the site. `Runner.conclude` finishes a run
+`/`, not `.` or `..`); `Runner.check()` takes those refusals, and the folder already there or a compiled set missing,
+edited or corrupted, for a caller that says where a run is written before it starts (`kilearn-run train`).
+`plan(recipe, dataset)` is what a run makes of a compiled set, as its manifest records it and `kilearn-run plan` prints
+it. Admission and the environment record come from the site. `Runner.conclude` finishes a run
 whose training completed and whose conclusion did not; `judged` computes a run's verdict again as the run judges it
 (its recorded control, its recipe's schedule for C3), and `rejudge` records it. `kilearn-run verdict` prints it (and
 records it with `--record`), with exit status 2 unless it is CONVERGING, as `train` exits.
@@ -251,7 +254,9 @@ A main run whose training stopped before its final checkpoint (it failed, or its
 folder from its latest checkpoint: `Runner.resume(run_dir)`, or `kilearn-run resume RUN_DIR`, which exits as `train`
 does. The recipe is the one in its manifest, on the same base and compiled set; the weights, the optimizer's state, the
 step counts, the data position and the global generators are taken back (an adapter's checkpoint keeps the fp32
-masters of a base held in bf16, and the generators, beside it), so on the same backend the steps from there are the
+masters of a base held in bf16, and the generators, beside it, in the train state `kilearn_run.run.state` writes and
+reads for the runner and the RL trainer alike; a backend's `save` refuses a train state for an adapter rather than
+drop it), so on the same backend the steps from there are the
 ones the run would have made, to the bit. What the stopped attempt wrote after that checkpoint (its metrics, its
 events, a checkpoint it did not finish) is set aside under `resumes/NNN/`, a `resumed` event records the resume, and
 the run goes on to its final checkpoint, controls and verdict as a run does. Refused before anything is loaded or
@@ -264,8 +269,9 @@ Every draw a run makes is from a generator of its own, seeded from the recipe, s
 on them; a checkpoint captures them for a resume. Library calls (a `Runner` used in someone else's process, loading,
 attaching) leave the caller's globals alone; only the command-line entries, `kilearn-run train`, `conclude` and
 `resume` (or a project's program running them), which own their process, seed them from the recipe's `seed` before
-the backend is built. The manifest of a run they train (a control, for `conclude`) records that, and from what
-(`global_rng`); two runs of one recipe then save the same RNG state.
+the backend is built, and say so to the runner (`Runner(global_rng=)`, `Runner.conclude(global_rng=)`,
+`Runner.resume(global_rng=)`). The manifest of a run they train (a control, for `conclude`) records that, and from
+what (`global_rng`); two runs of one recipe then save the same RNG state.
 
 `stages.rollout` is one policy step on rollouts: `Row` (ids, the sampled positions, the sampler's log-probabilities,
 a reward and an advantage), `collate` and `pack` into kilearn batches, and `RLTrainer`, which keeps the base loaded and one

@@ -1147,23 +1147,31 @@ module kilearn_run.run.folder
   run_id: def kilearn_run.run.folder.run_id(name: 'str', when: 'dt.datetime | None' = None) -> 'str'
 
 module kilearn_run.run.runner
-  Runner: class kilearn_run.run.runner.Runner(object)(recipe: 'Recipe', out_root: 'str | Path', *, backend: 'Backend | None' = None, records_dir: 'Path | None' = None, name: 'str | None' = None, control_of: 'str | None' = None, control: 'str | None' = None)
-    .conclude(cls, run_dir: 'str | Path', *, backend: 'Backend | None' = None, records_dir: 'Path | None' = None) -> 'RunFolder': classmethod
-    .resume(cls, run_dir: 'str | Path', *, backend: 'Backend | None' = None, records_dir: 'Path | None' = None, gone: 'bool' = False) -> 'RunFolder': classmethod
+  Runner: class kilearn_run.run.runner.Runner(object)(recipe: 'Recipe', out_root: 'str | Path', *, backend: 'Backend | None' = None, records_dir: 'Path | None' = None, name: 'str | None' = None, control_of: 'str | None' = None, control: 'str | None' = None, global_rng: 'Mapping | None' = None)
+    .check(self) -> 'None'
+    .conclude(cls, run_dir: 'str | Path', *, backend: 'Backend | None' = None, records_dir: 'Path | None' = None, global_rng: 'Mapping | None' = None) -> 'RunFolder': classmethod
+    .resume(cls, run_dir: 'str | Path', *, backend: 'Backend | None' = None, records_dir: 'Path | None' = None, gone: 'bool' = False, global_rng: 'Mapping | None' = None) -> 'RunFolder': classmethod
     .run(self) -> 'RunFolder'
-  adapter_masters: def kilearn_run.run.runner.adapter_masters(model) -> 'dict'
+  adapter_masters: def kilearn_run.run.state.adapter_masters(model) -> 'dict'
   build_signal: def kilearn_run.run.runner.build_signal(spec) -> 'object'
   build_signals: def kilearn_run.run.runner.build_signals(recipe: 'Recipe') -> 'list'
   judged: def kilearn_run.run.runner.judged(folder: 'RunFolder', *, control: 'RunFolder | None' = None) -> 'dict'
-  load_train_state: def kilearn_run.run.runner.load_train_state(checkpoint_dir: 'str | Path') -> 'dict'
+  load_train_state: def kilearn_run.run.state.load_train_state(checkpoint_dir: 'str | Path') -> 'dict'
+  plan: def kilearn_run.run.runner.plan(recipe: 'Recipe', dataset: 'Mapping') -> 'dict'
   rejudge: def kilearn_run.run.runner.rejudge(run_dir: 'str | Path', *, reason: 'str', control: 'str | Path | None' = None) -> 'RunFolder'
-  save_train_state: def kilearn_run.run.runner.save_train_state(state: 'Mapping', path: 'str | Path') -> 'dict'
+  save_train_state: def kilearn_run.run.state.save_train_state(state: 'Mapping', path: 'str | Path') -> 'dict'
   stream_class: def kilearn_run.run.runner.stream_class(recipe: 'Recipe', dataset: 'Mapping')
   take_back_full: def kilearn_run.run.runner.take_back_full(model, artifact_dir: 'str | Path', *, parent: 'str') -> 'dict'
-  train_state: def kilearn_run.run.runner.train_state(session: 'Session', *, step: 'int', run: 'str | Path', data_position: 'Any' = None) -> 'dict'
+  train_state: def kilearn_run.run.state.train_state(session: 'Session', *, step: 'int', run: 'str | Path', data_position: 'Any' = None) -> 'dict'
 
 module kilearn_run.run.schedule
   lr_at: def kilearn_run.run.schedule.lr_at(step: 'int', spec: 'ScheduleSpec', *, lr: 'float', total_steps: 'int') -> 'float'
+
+module kilearn_run.run.state
+  adapter_masters: def kilearn_run.run.state.adapter_masters(model) -> 'dict'
+  load_train_state: def kilearn_run.run.state.load_train_state(checkpoint_dir: 'str | Path') -> 'dict'
+  save_train_state: def kilearn_run.run.state.save_train_state(state: 'Mapping', path: 'str | Path') -> 'dict'
+  train_state: def kilearn_run.run.state.train_state(session: 'Session', *, step: 'int', run: 'str | Path', data_position: 'Any' = None) -> 'dict'
 
 module kilearn_run.serve
   Call: class kilearn_run.serve.Call(object)(prompt_ids: 'list[int] | None', completion_ids: 'list[int] | None', logprobs: 'list[float] | None', role: 'str' = 'policy', trains: 'bool' = True, completion_mask: 'list[int] | None' = None, model: 'str' = '', served_model: 'str' = '', version: 'str' = '', finish: 'str | None' = None, sampling: 'dict[str, Any]' = <factory>, routed_experts: 'Any' = None, usage: 'dict[str, int]' = <factory>, seconds: 'float' = 0.0) -> None

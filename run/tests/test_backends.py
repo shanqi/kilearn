@@ -167,6 +167,9 @@ def test_a_bf16_base_trains_an_adapter_saves_it_and_attaches_it_exactly(tmp_path
         backend.step(session, [batch], [ks.CrossEntropy()], max_grad_norm=1.0, lr=1e-2)
     after = backend.evaluate(session, [batch])
     assert after[0] < before[0]
+    with pytest.raises(ValueError, match="without its train state"):  # refused, not dropped: it is written beside
+        backend.save(session, tmp_path / "refused", step=3, data_sha256=None, train_state={"step": 3}, codec=None)
+    assert not (tmp_path / "refused").exists()
     manifest = backend.save(session, tmp_path / "adapter", step=3, data_sha256=None, train_state=None, codec=None)
     assert manifest["kind"] == "adapter" and manifest["adapter"]["rank"] == 4
     fresh = backend.load(artifact, base_dtype="bf16")

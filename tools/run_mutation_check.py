@@ -50,6 +50,7 @@ COMPILED, CHECKS, STREAM = "kilearn_run/data/compiled.py", "kilearn_run/data/che
 SOURCES, SITE = "kilearn_run/sources/__init__.py", "kilearn_run/site.py"
 REPLICATED_INIT = "kilearn_run/device/replicated.py"
 RUNNER, SIGNALS, ROLLOUT = "kilearn_run/run/runner.py", "kilearn_run/signals.py", "kilearn_run/stages/rollout.py"
+STATE = "kilearn_run/run/state.py"
 DASHBOARD = "kilearn_run/run/dashboard.py"
 FETCH, RELEASE = "kilearn_run/hub/fetch.py", "kilearn_run/hub/release.py"
 TEMPLATES, ADMISSION = "kilearn_run/hub/templates.py", "kilearn_run/hub/admission.py"
@@ -212,6 +213,8 @@ MUTATIONS = [
      "        _make_current(self.device)  # before anything reaches the card\n", ""),
     ("torch backend: an adapter's masters stay bf16 on a bf16 base", TORCH,
      "                    p.data = p.data.float()", "                    pass"),
+    ("torch backend: a train state given with an adapter is dropped", TORCH,
+     "            if train_state is not None:  # dropped,", "            if False:  # dropped,"),
     # A project's options for a device.
     ("device defaults: the recipe's record does not override the project's options", DEFAULTS,
      "    values.update({name: getattr(given, name) for name in (record or {})})", "    pass"),
@@ -588,10 +591,9 @@ MUTATIONS = [
     ("cli: train leaves the global generators unseeded, so two runs of one seed save other RNG states", CLI,
      "    seeded = _seed_process(recipe.seed, f\"{settings.prog} train\")\n", "    seeded = None\n"),
     ("cli: conclude leaves the global generators unseeded for the control it trains", CLI,
-     "    seeded = _seed_process(from_record(RunFolder(args.run).manifest[\"recipe\"]).seed, f\"{settings.prog} conclude\")\n",
-     "    seeded = None\n"),
+     "    seeded = _seed_process_for(args.run, f\"{settings.prog} conclude\")\n", "    seeded = None\n"),
     ("cli: train announces a run before its first refusals", CLI,
-     "    stream_class(recipe, runner._ready()[1])\n", "\n"),
+     "    runner.check()\n", "\n"),
     ("cli: a verdict is given for a folder with no run in it", CLI,
      "        if run is not None and not (Path(run) / MANIFEST).is_file():", "        if False:"),
     ("cli: a profile of zero steps is accepted", CLI,
@@ -838,7 +840,7 @@ MUTATIONS = [
      '            last_state = d\n', '            last_state = last_state\n'),
     ("rounds: init/run.json leaves out whether every optimizer state is kept", 'kilearn_run/rl/rounds.py',
      '"keep_train_states": keep_train_states, "trainer"', '"trainer"'),
-    ("runner: the train state beside an adapter leaves out where the data had got to", RUNNER,
+    ("train state: the state beside an adapter leaves out where the data had got to", STATE,
      '"data_position": data_position, "step": step,',
      '"data_position": None, "step": step,'),
     ("runner: the train state beside an adapter is not written", RUNNER,
