@@ -14,8 +14,9 @@ kilearn artifacts, and a command line over all of them, `kilearn-run`.
 ## The command line (`kilearn_run.cli`, `kilearn-run`)
 
 `kilearn-run fetch`, `fetch-release`, `import-release`, `gate`, `compile`, `plan`, `train`, `verdict`, `conclude`,
-`parity`, `profile`, `probe`, `answers`, `score`, `sweep`, `status` and `dashboard`: each prints what it did or why
-it refused, and nothing downloads, trains or writes without being asked to (`kilearn-run --help`, and each command's).
+`resume`, `parity`, `profile`, `probe`, `answers`, `score`, `sweep`, `status` and `dashboard`: each prints what it did
+or why it refused, and nothing downloads, trains or writes without being asked to (`kilearn-run --help`, and each
+command's).
 A refusal (a file or folder that is missing, unreadable or in the way; a recipe, record, release or flag that is
 wrong) is one line on stderr, `kilearn-run: error: ...`, with exit status 1, as argparse prints a wrong flag with status
 2. Anything else is a bug and keeps its traceback; `KILEARN_RUN_TRACEBACK=1` prints a refusal's traceback too.
@@ -55,9 +56,9 @@ if __name__ == "__main__":
 - `Settings` checks its fields when it is made: `prog` a nonempty name, `declarations` a callable or None,
   `environment` a sequence of key names (one string is refused, since it would read as its letters), `port` a whole
   number from 0 to 65535 or None, `notes` a path or None.
-- Admission for `train`, `conclude` and `profile`, the tasks `fetch`, `compile`, `answers`, `probe` and `score` know,
-  and the schema names `plan` reads are what the project registered with kilearn-run (its site, its tasks, its aliases),
-  in place once the project is imported.
+- Admission for `train`, `conclude`, `resume` and `profile`, the tasks `fetch`, `compile`, `answers`, `probe` and
+  `score` know, and the schema names `plan` reads are what the project registered with kilearn-run (its site, its
+  tasks, its aliases), in place once the project is imported.
 - `profile` and `probe` build their backend with the recipe's run options (a probe, the run's), as the runner does,
   so a recipe's CUDA allocator is applied as the backend is built, before CUDA starts.
 - `cli.program(main, prog)` is what the `kilearn-run` console script runs (`cli.entry`): a project's console script runs
@@ -121,6 +122,7 @@ runs/<run-id>/
   status.json     running | finished | failed | stopped, with a heartbeat
   summary.json    written once at the end; amended only with what it replaces kept inside
   checkpoints/    the runner's checkpoints (preflight, every N steps, final)
+  resumes/NNN/    what a stopped attempt wrote after the checkpoint a resume went on from (`Runner.resume`)
   probes/         task probe reports (`kilearn-run probe`; the verdict reads its events), shown by the dashboard
 ```
 
@@ -245,11 +247,23 @@ whose training completed and whose conclusion did not; `judged` computes a run's
 (its recorded control, its recipe's schedule for C3), and `rejudge` records it. `kilearn-run verdict` prints it (and
 records it with `--record`), with exit status 2 unless it is CONVERGING, as `train` exits.
 
+A main run whose training stopped before its final checkpoint (it failed, or its process is gone) resumes in its own
+folder from its latest checkpoint: `Runner.resume(run_dir)`, or `kilearn-run resume RUN_DIR`, which exits as `train`
+does. The recipe is the one in its manifest, on the same base and compiled set; the weights, the optimizer's state, the
+step counts, the data position and the global generators are taken back (an adapter's checkpoint keeps the fp32
+masters of a base held in bf16, and the generators, beside it), so on the same backend the steps from there are the
+ones the run would have made, to the bit. What the stopped attempt wrote after that checkpoint (its metrics, its
+events, a checkpoint it did not finish) is set aside under `resumes/NNN/`, a `resumed` event records the resume, and
+the run goes on to its final checkpoint, controls and verdict as a run does. Refused before anything is loaded or
+written: a control (it is trained again by concluding its main run), a run that has its final checkpoint (`conclude`
+it), one without a checkpoint (run the recipe again), and one whose status says it is running, unless `gone`
+(`--gone`) says its process is gone.
+
 The global random generators (Python's `random`, NumPy's, torch's on every device) belong to the process's owner.
 Every draw a run makes is from a generator of its own, seeded from the recipe, so its losses and weights do not depend
 on them; a checkpoint captures them for a resume. Library calls (a `Runner` used in someone else's process, loading,
-attaching) leave the caller's globals alone; only the command-line entries, `kilearn-run train` and `kilearn-run
-conclude` (or a project's program running them), which own their process, seed them from the recipe's `seed` before
+attaching) leave the caller's globals alone; only the command-line entries, `kilearn-run train`, `conclude` and
+`resume` (or a project's program running them), which own their process, seed them from the recipe's `seed` before
 the backend is built. The manifest of a run they train (a control, for `conclude`) records that, and from what
 (`global_rng`); two runs of one recipe then save the same RNG state.
 
