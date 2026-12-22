@@ -3,6 +3,7 @@ model served by a vLLM stand-in, the toy words environment, kilearn's trainer) t
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import random
@@ -807,6 +808,46 @@ def both_sides(root, trainer, *, rounds, resume=False, die_drawing=None, timeout
     thread.join(timeout=timeout)
     assert not thread.is_alive()
     return folder, trained, errors
+
+
+# The parameters each side leaves out of the settings it records in init/run.json, on purpose, and why.
+NOT_RECORDED = {
+    "train_rounds": {
+        "folder": "the rounds folder itself: the record is in it",
+        "resume": "how this process starts, not what the run is: a resumed run is the run it was",
+        "log": "where messages go: nothing the run makes depends on it",
+    },
+    "Rollouts.__init__": {
+        "folder": "the rounds folder itself: the record is in it",
+        "server": "the process serving the policy, which a resume may start again; what it serves is recorded",
+        "served_dir": "a path, where the served copies go: the record holds no path",
+        "api_key": "a secret: never written down",
+        "log": "where messages go: nothing the run makes depends on it",
+    },
+    "Rollouts.run": {
+        "resume": "how this process starts, not what the run is: a resumed run is the run it was",
+    },
+}
+
+
+def test_every_parameter_of_either_side_is_recorded_in_its_settings_or_left_out_on_purpose(tmp_path):
+    """A resume compares each side's settings with init/run.json's and refuses one that differs, so a parameter the
+    record leaves out could change across a resume unseen. Every parameter of the training side (train_rounds) and of
+    the sampling side (Rollouts, Rollouts.run) is recorded under its own name, or named in NOT_RECORDED with why; the
+    record holds nothing else."""
+    folder, trained, errors = both_sides(tmp_path, FakeTrainer(), rounds=1)
+    assert errors == [] and len(trained) == 1
+    run = json.loads((folder.init / "run.json").read_text(encoding="utf-8"))
+    for side, functions in (("training", [rd.train_rounds]), ("sampling", [rd.Rollouts.__init__, rd.Rollouts.run])):
+        expected = set()
+        for fn in functions:
+            names = [n for n in inspect.signature(fn).parameters if n != "self"]
+            left_out = NOT_RECORDED[fn.__qualname__]
+            assert set(left_out) <= set(names), f"NOT_RECORDED names what {fn.__qualname__} does not take"
+            expected |= {n for n in names if n not in left_out}
+        recorded = set(run[side])
+        assert not expected - recorded, f"{side}: neither recorded nor in NOT_RECORDED: {sorted(expected - recorded)}"
+        assert not recorded - expected, f"{side}: recorded, and not a parameter: {sorted(recorded - expected)}"
 
 
 @pytest.mark.parametrize("dies", ["training", "sampling"])
