@@ -1057,7 +1057,8 @@ module kilearn_run.rl.groups
   task_seed: def kilearn_run.rl.groups.task_seed(seed: 'int', step: 'int', task_id: 'str') -> 'int'
 
 module kilearn_run.rl.rounds
-  Folder: class kilearn_run.rl.rounds.Folder(object)(root: 'str | Path', *, poll: 'float' = 1.0, timeout: 'float' = 7200.0)
+  Folder: class kilearn_run.rl.rounds.Folder(object)(root: 'str | Path', *, poll: 'float' = 1.0, timeout: 'float' = 7200.0, beat: 'float | None' = None, stale: 'float | None' = None)
+    .alive(self, side: 'str') -> 'dict | None'
     .ended(self, side: 'str') -> 'dict | None'
     .fail(self, side: 'str', error: 'BaseException') -> 'None'
     .failed: property
