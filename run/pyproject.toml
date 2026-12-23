@@ -22,6 +22,7 @@ kilearn-run = "kilearn_run.cli:entry"  # the general commands (kilearn_run.cli);
 
 [project.optional-dependencies]
 dev = ["kilearn[dev]==0.0.1", "pytest"]  # kilearn.testing's tiny model, for the tests
+selfcheck = ["pytest"]  # the device tier, python -m kilearn_run.selfcheck: its cases run under pytest
 
 [tool.setuptools]
 # The same editable import layout as the other packages: kilearn_run from this directory, from anywhere.
@@ -34,6 +35,7 @@ namespaces = false
 [tool.setuptools.package-data]
 "kilearn_run.run" = ["dashboard.html"]  # the dashboard's page, served by kilearn_run.run.dashboard
 "kilearn_run" = ["_build.json", "py.typed"]  # the build stamp (kilearn_run.run.environment); the typing marker (PEP 561)
+"kilearn_run.selfcheck" = ["t1/*.py", "t1/pytest.ini"]  # the device tier's cases, run by python -m kilearn_run.selfcheck
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

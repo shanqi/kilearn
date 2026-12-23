@@ -106,7 +106,8 @@ def bf16_base(tmp_path, word_tokenizer) -> Path:
 
 def adapter_recipe(tmp_path, word_tokenizer, **changes):
     """A LoRA recipe on `bf16_base` over a copy task compiled under tmp/compiled: four steps with activation
-    checkpointing, an evaluation and a checkpoint every two; `changes` as `variant` takes them."""
+    checkpointing, an evaluation and a checkpoint every two; `changes` as `variant` takes them. A `base` among them is
+    the recipe's, and no `bf16_base` is made (it is saved from the CPU, which a device check may not run)."""
     from kilearn.codec import Codec
 
     from kilearn_run import recipe as rc
@@ -116,8 +117,9 @@ def adapter_recipe(tmp_path, word_tokenizer, **changes):
     data = tmp_path / "compiled"
     chat.compile(copy_task(64, "train", 1) + copy_task(8, "test", 2), codec,
                  chat.ChatSpec(seq_len=32, max_drop_rate=0.0), data, source={"kind": "copy-task"})
-    settings = dict(base=str(bf16_base(tmp_path, word_tokenizer)), data=str(data), precision="bf16",
-                    base_dtype="bf16", steps=4, controls=[], activation_checkpointing=True,
+    base = changes["base"] if "base" in changes else str(bf16_base(tmp_path, word_tokenizer))
+    settings = dict(base=base, data=str(data), precision="bf16", base_dtype="bf16", steps=4, controls=[],
+                    activation_checkpointing=True,
                     params={"kind": "lora", "targets": ["q_proj", "v_proj", "in_proj_qkv"], "rank": 4, "alpha": 8.0},
                     batch={"rows": 4, "micro_batches": 2, "seq_len": 32, "positions": None},
                     schedule={"kind": "cosine", "warmup_steps": 1, "min_lr_ratio": 0.1},

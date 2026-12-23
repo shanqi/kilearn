@@ -1,6 +1,7 @@
 """kilearn-run's mutation registry, checked by kilearn's own runner (tools/mutation_check.py).
 
     .venv/bin/python tools/run_mutation_check.py [--log-dir DIR] [-- pytest options]
+    .venv/bin/python tools/run_mutation_check.py --t1 mps         # the device tier's registry, on a device
 
 A tool of the source checkout, not part of the kilearn-run package.
 
@@ -9,6 +10,12 @@ caught only when a test call fails. It knows one package, kilearn. So the projec
 installed, kilearn_run from this checkout, and kilearn-run's tests, side by side in a temporary folder. A staged conftest
 refuses a run that would import kilearn_run from anywhere else. Every entry is (label, path under run/, old text,
 new text), and the old text occurs exactly once (tools/tests/test_mutation_registry.py).
+
+`--t1 DEVICE` checks the device tier's registry instead (`T1`; on a CUDA card `T1_CUDA` too): defects the tier
+(kilearn_run/selfcheck/t1) catches on an accelerator and the suite on the CPU cannot, since there a tensor made on the
+CPU is already where it is used. Its paths are under the staged project: `kilearn/...` is kilearn's package,
+`kilearn_run/...` kilearn-run's (`source`). Each mutant runs the whole tier on DEVICE, so a run takes the tier's time
+once per entry.
 """
 
 from __future__ import annotations
@@ -1109,6 +1116,44 @@ MUTATIONS = [
      '                except ZeroDivisionError as e:'),
 ]
 
+# The device tier's registry (`--t1`): caught by kilearn_run/selfcheck/t1 on MPS or a CUDA card (checked on MPS).
+VQ, ROLLOUT_K, LOOP_K, ADAPTERS_K = "kilearn/w2/vq.py", "kilearn/rollout.py", "kilearn/loop.py", "kilearn/adapters.py"
+T1 = [
+    ("t1 vq: a bf16 decode with a table per block of rows adds offsets made on the CPU", VQ,
+     "idx = idx + torch.arange(idx.shape[-1], device=idx.device) // inp * grid.dim // grid.rows_per_table * grid.entries",
+     "idx = idx + torch.arange(idx.shape[-1]) // inp * grid.dim // grid.rows_per_table * grid.entries"),
+    ("t1 vq: the bf16 decode's backward adds table offsets made on the CPU", VQ,
+     "                    idx = idx + torch.arange(idx.shape[-1], device=idx.device) // inp * grid.dim \\\n",
+     "                    idx = idx + torch.arange(idx.shape[-1]) // inp * grid.dim \\\n"),
+    ("t1 rollout: the reference sampler draws from a generator on the CPU", ROLLOUT_K,
+     "        g = torch.Generator(device=prompts.device).manual_seed(seed)\n",
+     "        g = torch.Generator().manual_seed(seed)\n"),
+    ("t1 loop: a signal's group denominators stay on the CPU", LOOP_K,
+     "denominator = totals[s.name][g].to(device=weighted.device, dtype=weighted.dtype)",
+     "denominator = totals[s.name][g].to(dtype=weighted.dtype)"),
+    ("t1 loop: the chunked head scores every weighed position in one chunk", LOOP_K,
+     "    return [slice(start, start + head_chunk) for start in range(0, max(total, 1), head_chunk)]\n",
+     "    return [slice(0, max(total, 1))]\n"),
+    ("t1 adapters: a LoRA layer's matrices are made on the CPU, whatever the base's device", ADAPTERS_K,
+     "        kwargs = {\"device\": base.weight.device, \"dtype\": base.weight.dtype}\n"
+     "        self.lora_A = nn.Linear(self.in_features, rank, bias=False, **kwargs)\n",
+     "        kwargs = {\"dtype\": base.weight.dtype}\n"
+     "        self.lora_A = nn.Linear(self.in_features, rank, bias=False, **kwargs)\n"),
+]
+# Caught only on CUDA cards (`--t1 cuda:0,1`); not yet run: this registry was written on a machine without one.
+T1_CUDA = [
+    ("t1 cuda: replicas on CUDA cards sum their gradients over gloo", REPLICATED,
+     '    return "nccl" if device.startswith("cuda") else "gloo"', '    return "gloo"'),
+    ("t1 cuda: the process's current card is not reported", TORCH,
+     '            facts["current_device"] = torch.cuda.current_device()', '            facts["current_device"] = 0'),
+]
+
+
+def source(rel: str) -> Path:
+    """The checkout's file a registry path names: `kilearn/...` under kilearn's package, anything else under run/."""
+    return (RUN.parent / "kilearn" if rel.startswith("kilearn/") else RUN) / rel
+
+
 _CONFTEST = '''import pathlib
 import kilearn_run
 
@@ -1136,13 +1181,24 @@ def run(mutations=MUTATIONS, *, pytest_args: tuple[str, ...] = (), log_dir: Path
         return mc.run(stage(Path(directory)), mutations, pytest_args=pytest_args, log_dir=log_dir, timeout=timeout)
 
 
+def t1_pytest_args(device: str) -> tuple[str, ...]:
+    """The device tier on `device`, in the staged project: its own pytest.ini, and the staged conftest still loaded."""
+    cases = "kilearn_run/selfcheck/t1"
+    return (cases, "-c", f"{cases}/pytest.ini", "--rootdir=.", "--confcutdir=.", "--device", device, "-m", "t1")
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     parser.add_argument("--log-dir", type=Path, help="parent directory for retained per-run evidence")
     parser.add_argument("--timeout", type=float, default=300, help="seconds allowed for each pytest process")
+    parser.add_argument("--t1", metavar="DEVICE", help="the device tier's registry on DEVICE (mps, cuda:0, cuda:0,1)")
     args, pytest_args = parser.parse_known_args(argv)
     if pytest_args[:1] == ["--"]:
         pytest_args = pytest_args[1:]
+    if args.t1:
+        mutations = T1 + (T1_CUDA if args.t1.startswith("cuda") else [])
+        return run(mutations, pytest_args=t1_pytest_args(args.t1) + tuple(pytest_args), log_dir=args.log_dir,
+                   timeout=args.timeout)
     return run(pytest_args=tuple(pytest_args), log_dir=args.log_dir, timeout=args.timeout)
 
 

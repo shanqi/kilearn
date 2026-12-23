@@ -55,12 +55,13 @@ __all__ = ["FakeServer", "FakeTrainer", "FakeUpdate", "LocalServer", "Refused", 
 class LocalServer:
     """A vLLM stand-in (module docstring) for `model` (a module with its adapter's parameters in place) on
     `tokenizer_dir`.
-    It serves the model as it is under `name`, and each loaded adapter under its own name."""
+    It serves the model as it is under `name`, and each loaded adapter under its own name, computing under the
+    `precision` contract the model was loaded for ("bf16" on a base held in bf16), as the trainer does."""
 
-    def __init__(self, loaded, params, tokenizer_dir: Path, *, name: str):
+    def __init__(self, loaded, params, tokenizer_dir: Path, *, name: str, precision: str = "fp32"):
         from tokenizers import Tokenizer
 
-        self.loaded, self.params, self.name = loaded, params, name
+        self.loaded, self.params, self.name, self.precision = loaded, params, name, precision
         self.tok = Tokenizer.from_file(str(Path(tokenizer_dir) / "tokenizer.json"))
         self.vocab = self.tok.get_vocab_size()
         config = (Path(tokenizer_dir) / "tokenizer_config.json").read_text(encoding="utf-8")
@@ -114,6 +115,11 @@ class LocalServer:
         self.thread.start()
 
     @property
+    def device(self) -> torch.device:
+        """Where the served model is, and so where it samples."""
+        return next(self.loaded.model.parameters()).device
+
+    @property
     def base_url(self) -> str:
         return f"http://127.0.0.1:{self.http.server_address[1]}/v1"
 
@@ -140,6 +146,18 @@ class LocalServer:
             raise KeyError(name)
         self.current = name
 
+    def last_logits(self, ids: list[int]) -> torch.Tensor:
+        """The served model's logits at the last position of `ids`, in fp32 on the CPU, under its precision."""
+        from kilearn import model as km
+        from kilearn import onboard
+        from kilearn import params as kp
+
+        model = self.loaded.model
+        with torch.no_grad(), km.in_mode(model, training=False), kp.compute(
+                self.precision, model, onboard.fp32_modules(model, self.precision),
+                onboard.lowered(model, self.precision)):
+            return model(input_ids=torch.tensor([ids], device=self.device)).logits[0, -1].float().cpu()
+
     def render(self, messages) -> list[int]:
         import jinja2
 
@@ -152,8 +170,9 @@ class LocalServer:
             self._use(body["model"])
             prompt = self.render(body["messages"])
             n = int(body.get("max_tokens") or 4)
-            batch = kr.sample(self.loaded.model, torch.tensor([prompt]), n, seed=int(body.get("seed") or 0),
-                              temperature=float(body.get("temperature", 1.0)))
+            batch = kr.sample(self.loaded.model, torch.tensor([prompt], device=self.device), n,
+                              seed=int(body.get("seed") or 0), temperature=float(body.get("temperature", 1.0)),
+                              precision=self.precision)
         seq = batch.input_ids[0].tolist() + [int(batch.labels[0, -1])]
         completion = seq[len(prompt):]
         lps = batch.fields["sampler_logprobs"][0, len(prompt) - 1:].tolist()
@@ -206,20 +225,20 @@ def words_env(max_tokens: int = 1, passing=range(20)) -> types.ModuleType:
 
 # ------------------------------------------------------------------------------------------------ a whole run
 
-def words_recipe(root, word_tokenizer, *, base=None, replicas: int = 1):
+def words_recipe(root, word_tokenizer, *, base=None, replicas: int = 1, precision: str = "fp32"):
     """The recipe a `WordsRun` trains: `adapter_recipe`'s under `root`, with the `pg` signal (a kind the caller has
     registered: `recipe.register_signal_kind`), a LoRA of rank 8 on every projection, and no activation checkpointing.
     A batch of 8 rows: on one device each pass holds a whole part (64 positions a row, 512 a pass); on `replicas` > 1,
     two of a group's six rows a pass (16 and 18), so a part's three passes are shared out among the replicas. With
-    `base` (an fp32 artifact, such as the tests' `tiny_base`), in fp32 on it; without, on `bf16_base`'s, whose A and B
-    train as fp32 masters and are written in bf16."""
+    `base` (an fp32 artifact, such as the tests' `tiny_base`), in fp32 on it, or in `precision` "bf16" on a bf16
+    artifact; without, on `bf16_base`'s. On a bf16 base A and B train as fp32 masters and are written in bf16."""
     from kilearn_run.testing import adapter_recipe
 
     lora = {"kind": "lora", "targets": ["q_proj", "v_proj", "in_proj_qkv", "o_proj", "out_proj", "gate_proj",
                                         "up_proj", "down_proj"], "rank": 8, "alpha": 16.0}
     batch = ({"rows": 8, "micro_batches": 1, "seq_len": 16, "positions": 18} if replicas > 1
              else {"rows": 8, "micro_batches": 1, "seq_len": 64, "positions": 512})
-    dtype = {} if base is None else {"base": str(base), "precision": "fp32", "base_dtype": "fp32"}
+    dtype = {} if base is None else {"base": str(base), "precision": precision, "base_dtype": precision}
     return adapter_recipe(root, word_tokenizer, signals=[{"kind": "pg"}], activation_checkpointing=False, params=lora,
                           batch=batch, **dtype)
 
@@ -242,10 +261,10 @@ class WordsRun:
       records in `records_dir`, with `trainer_kw`; on `devices`, one device (`cpu`, `mps`, `cuda:0`) or a replica on
       each of several (`ReplicatedBackend`: `["cpu"] * 2`, or two cards);
     - the sampling side: `Rollouts` through the real client (`serve.vllm.Server`) to a `LocalServer` on a copy of the
-      model of its own, on the CPU, under the name "pol", at temperature 1, its prefix cache reset at each swap, each
-      served copy made by `publish` (Rollouts' own by default) under `root`/served; its `GroupSampler` (6 tries a
-      group, 4 groups, at most 8 drawn, 4 workers, seed 3; `sampler_kw` changes these) over a `Curriculum` of the
-      environment's tasks (`curriculum_kw`);
+      model of its own, on `server_device` (the CPU by default), under the name "pol", at temperature 1, its prefix
+      cache reset at each swap, each served copy made by `publish` (Rollouts' own by default) under `root`/served; its
+      `GroupSampler` (6 tries a group, 4 groups, at most 8 drawn, 4 workers, seed 3; `sampler_kw` changes these) over a
+      `Curriculum` of the environment's tasks (`curriculum_kw`);
     - the environment: `words_env`, one token a try, passing on `reachable_words` of the trainer's model (`passing`);
       with `slow`, each try first waits a random time of up to that many seconds (its timing only, not what it
       samples);
@@ -258,7 +277,7 @@ class WordsRun:
 
     def __init__(self, root, recipe, tokenizer_dir, records_dir, *, devices=("cpu",), trainer_kw=None,
                  curriculum_kw=None, sampler_kw=None, slow: float = 0.0, publish=None, dies: str | None = None,
-                 at: int = 2):
+                 at: int = 2, server_device: str = "cpu"):
         self.root, self.recipe, self.devices = Path(root), recipe, tuple(devices)
         if len(self.devices) > 1:
             from kilearn_run.device.replicated import ReplicatedBackend
@@ -267,7 +286,7 @@ class WordsRun:
         else:
             self.backend = backend_for(f"torch:{self.devices[0]}")
         self.trainer = RLTrainer(recipe, self.backend, records_dir=records_dir, **(trainer_kw or {}))
-        serving = RLTrainer(recipe, backend_for("torch:cpu"), records_dir=records_dir)  # the server's own copy
+        serving = RLTrainer(recipe, backend_for(f"torch:{server_device}"), records_dir=records_dir)  # its own copy
         self.passing = reachable_words(self.trainer.loaded.model)
         self.env = words_env(max_tokens=1, passing=set(self.passing))
         if slow:
@@ -302,7 +321,7 @@ class WordsRun:
                 return update
 
             self.trainer.begin = dying
-        self.server = LocalServer(serving.loaded, recipe.params, tokenizer_dir, name="pol")
+        self.server = LocalServer(serving.loaded, recipe.params, tokenizer_dir, name="pol", precision=recipe.precision)
         try:
             self.folder = rd.Folder(self.root / "rounds", poll=0.02, timeout=120)
             sampler = {"group_size": 6, "groups": 4, "max_draws": 8, "workers": 4, "seed": 3, **(sampler_kw or {})}
@@ -337,10 +356,8 @@ class WordsRun:
             server._use(name)
             total = 0.0
             for t in self.env.tasks():
-                ids = torch.tensor([server.render([{"role": "user", "content": t.prompt}])])
-                with torch.no_grad():
-                    logits = server.loaded.model(input_ids=ids).logits[0, -1].float()
-                    total += float(torch.softmax(logits, -1)[self.passing].sum())
+                logits = server.last_logits(server.render([{"role": "user", "content": t.prompt}]))
+                total += float(torch.softmax(logits, -1)[self.passing].sum())
             return total / len(self.env.tasks())
 
     def close(self) -> None:
