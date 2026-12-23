@@ -337,6 +337,13 @@ the run's records, `refusals`, and the `signal` and `recipe` a run's arguments a
   - A resume compares the settings only. What each side runs on may change across a resume, and each resume records
     its own: `resumes/NNN/resume.json` for the training side, `resumes/NNN/sampling.json` for the sampling side.
 
+- **A round's adapter before its record.** The training side marks a round's adapter `SAVED` as soon as it is
+  saved. It then saves the trainer's state and the round's record (`step.json`) and marks the round `TRAINED`.
+  - The sampling side serves the adapter at `SAVED`, so its next round starts while the rest is saved. `TRAINED`
+    still means all a resume needs of the round is on disk.
+  - A run whose training side writes no `SAVED` (one recorded before it) is served at `TRAINED`.
+  - A run that ends between the two resumes after the round before. The resume sets aside the adapter served early,
+    the record of serving it (`next.json`) and any round sampled from it. A server that kept running unloads it.
 - **Heartbeats.** Each side holds a heartbeat there while it runs: `ALIVE.<side>`, with its process (a token, pid,
   host and start time) and its last beat.
   - A thread of the side's own refreshes it every `Folder(beat=)` seconds (5 polls by default). A side blocked in a

@@ -12,7 +12,8 @@ and the training side runs the forward and backward passes of each part as it la
 while the sampler is still drawing, then makes the update once the round is rolled. A round so takes about the longer
 of its sampling and its training instead of their sum; the next round still samples the adapter its predecessor made,
 so the run is as on-policy as it was. `train_rounds(overlap=False)` waits for the whole round first: the same bytes,
-later.
+later. Nor does the sampling side wait for the rest of a round to be saved: it serves the round's adapter once it is
+SAVED, while the trainer's state and the round's record are written (TRAINED, which a resume reads).
 
     init/run.json                                 both: the run's settings, plain data ("training", then "sampling"),
                                                   and what each side ran on: its software ("environment", by side),
@@ -31,7 +32,12 @@ later.
                                                   task's, the round-robin cursor, its generator's), where it has one
     NNN/episodes.jsonl                            sampling: every kept try's calls (the last `keep_episodes` rounds)
     NNN/rollout.json, NNN/ROLLED                  sampling: the round's counts and parts; its rows are complete
-    NNN/adapter, NNN/step.json, NNN/TRAINED       training: the round's update(s) and the adapter after them
+    NNN/adapter, NNN/SAVED                        training: the adapter after the round's update(s), marked as soon
+                                                  as it is saved: the sampling side serves it then, while the rest of
+                                                  the round is saved
+    NNN/step.json, NNN/TRAINED                    training: the round's record; once TRAINED is there, all a resume
+                                                  needs of the round is on disk (its train_state.pt too)
+    NNN/next.json                                 sampling: what it served after round NNN, from NNN/adapter
     init/train_state.pt, NNN/train_state.pt       training: what resumes the trainer beside the adapter (its
                                                   optimizer's state, its step counts, its masters, KL reference and
                                                   gate: RLTrainer.save_state), saved with it after the round's last
@@ -86,7 +92,7 @@ killed without a word: it is marked lost then, with no marking by hand; only a r
 Folder.mark_ended). A side of the earlier run that still beats in a run not stopped is running: the resume is
 refused. The training side then takes back its last trained round's adapter and state (`RLTrainer.resume`: the run's
 optimizer state, step counts, masters, KL reference and gate, checked against the round's record), sets aside what
-the run left after that round (resumes/NNN/set_aside: how it ended, what of the next round the trainer wrote, and that
+the run left after that round (resumes/NNN/set_aside: how it ended, what of the next round was saved or served, and that
 round itself unless it was rolled whole), and records the resume, which the sampling side waits for. The sampling side
 takes back the curriculum after the last round rolled (its curriculum.json and the tasks it had added, tasks.jsonl,
 `Curriculum.restore`), serves the last trained adapter under the name the run served it, and goes on: a round rolled
