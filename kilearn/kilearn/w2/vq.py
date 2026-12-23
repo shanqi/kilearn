@@ -573,7 +573,7 @@ class FrozenCodes(nn.Module):
         book = self._part("codebook")
         tables = grid.tables(out)
         if tables is not None:  # vector p·inp + i belongs to rows dim·p …, so to table dim·p // rows_per_table
-            table = torch.arange(idx.shape[-1]) // inp * grid.dim // grid.rows_per_table
+            table = torch.arange(idx.shape[-1], device=idx.device) // inp * grid.dim // grid.rows_per_table
             idx = idx + table * grid.entries
             book = book.flatten(-3, -2)
         if idx.dim() == 1:

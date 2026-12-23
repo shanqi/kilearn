@@ -99,6 +99,28 @@ def test_a_table_per_block_of_rows_decodes_each_block_from_its_own_table(stacked
         vq.FrozenCodes.fit(_w(12, 32), vq.Site(grid))
 
 
+@pytest.mark.parametrize("stacked", [False, True])
+@pytest.mark.parametrize("device", ["mps", "cuda"])
+def test_a_table_per_block_of_rows_decodes_on_a_device_as_on_the_cpu(device, stacked):
+    """A grid with a table per block of rows, moved to a device, decodes there: each vector's table is found beside
+    the codes, not on the CPU. In fp32 and in a narrow dtype the decode is the CPU's to the bit, and the gradients of
+    the table and the row scales are the CPU's to fp32 tolerance (a device may sum them in another order)."""
+    if not (torch.backends.mps.is_available() if device == "mps" else torch.cuda.is_available()):
+        pytest.skip(f"no {device} here")
+    shape = (3, 16, 32) if stacked else (16, 32)
+    site = vq.Site(vq.Codebook(dim=2, bits=4, rows_per_table=8))
+    here = vq.FrozenCodes.fit(_w(*shape), site)
+    there = vq.FrozenCodes.fit(_w(*shape), site).to(device)
+    pull = _w(*shape, seed=1)
+    for dtype in (torch.float32, torch.bfloat16):
+        assert torch.equal(there(dtype).cpu(), here(dtype))
+        (here(dtype).float() * pull).sum().backward()
+        (there(dtype).float() * pull.to(device)).sum().backward()
+        for name in ("codebook", "row_scales"):
+            torch.testing.assert_close(getattr(there, name).grad.cpu(), getattr(here, name).grad)
+            getattr(here, name).grad = getattr(there, name).grad = None
+
+
 def test_from_codes_refuses_a_missing_extra_or_misshapen_tensor():
     q = vq.FrozenCodes.fit(_w(4, 32), vq.Site(VEC))
     state = q.state_dict()
