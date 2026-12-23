@@ -15,6 +15,7 @@ from kilearn_run import recipe as rc
 from kilearn_run.data import checks, compiled
 from kilearn_run.data.compiled import DatasetError, Example
 from kilearn_run.hashing import sha256_json
+from kilearn_run.testing import isolated_signal_kinds
 
 pytestmark = pytest.mark.t0
 
@@ -55,12 +56,13 @@ def test_a_site_gives_its_environment_and_admission_and_without_one_kilearn_runs
 
 
 @pytest.fixture
-def bundled_hold_none(monkeypatch, tmp_path):
+def bundled_hold_none(tmp_path):
     """kilearn's package with no support record for the tiny architecture, as for an architecture it does not ship."""
-    from kilearn import onboard
+    from kilearn.testing import kilearn_records
 
     (tmp_path / "bundled").mkdir()
-    monkeypatch.setattr(onboard, "RECORDS", tmp_path / "bundled")
+    with kilearn_records(tmp_path / "bundled"):
+        yield
 
 
 def _tiny_recipe(tmp_path, word_tokenizer, tiny_base, admission: str):
@@ -379,8 +381,7 @@ def test_a_project_registers_a_task_and_a_connector(tasks):
 def test_the_runner_refuses_a_kind_a_project_trains_itself_with_what_it_said(tmp_path):
     from kilearn_run.run.runner import stream_class
 
-    held, held_on = rc.signal_kinds(), dict(rc._TRAINS_ON)
-    try:
+    with isolated_signal_kinds():
         rc.register_signal_kind("rollout_pg", by="a-project", trains_on="its rounds through its own command")
         rc.register_signal_kind("other_pg", by="a-project")
         data = {"source": {"kind": "copy"}}
@@ -391,12 +392,6 @@ def test_the_runner_refuses_a_kind_a_project_trains_itself_with_what_it_said(tmp
             with pytest.raises(ValueError, match=says):
                 stream_class(recipe, data)
         assert stream_class(rc.from_dict({**_valid(), "controls": []}), data).__name__ == "Stream"  # ce trains here
-    finally:
-        rc._SIGNAL_KINDS.clear()
-        rc._SIGNAL_KINDS.update(held)
-        rc.SIGNAL_KINDS = tuple(held)
-        rc._TRAINS_ON.clear()
-        rc._TRAINS_ON.update(held_on)
 
 
 def _valid() -> dict:

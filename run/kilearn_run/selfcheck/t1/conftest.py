@@ -141,12 +141,8 @@ def pg_kind():
     """The `pg` signal kind, registered as a project that trains RL rounds registers it; the registry as it was
     afterwards (run/tests' fixture of the same name)."""
     from kilearn_run import recipe as rc
+    from kilearn_run.testing import isolated_signal_kinds
 
-    held, held_on = rc.signal_kinds(), dict(rc._TRAINS_ON)
-    rc.register_signal_kind("pg", by="kilearn-run-selfcheck")
-    yield
-    rc._SIGNAL_KINDS.clear()
-    rc._SIGNAL_KINDS.update(held)
-    rc.SIGNAL_KINDS = tuple(held)
-    rc._TRAINS_ON.clear()
-    rc._TRAINS_ON.update(held_on)
+    with isolated_signal_kinds():
+        rc.register_signal_kind("pg", by="kilearn-run-selfcheck")
+        yield

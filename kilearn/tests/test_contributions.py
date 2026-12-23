@@ -26,7 +26,7 @@ from kilearn import model as km
 from kilearn import onboard
 from kilearn import params as kp
 from kilearn.contributions import Contribution, ContributionError
-from kilearn.testing import tiny_config
+from kilearn.testing import isolated_contracts, isolated_onboarding, kilearn_records, tiny_config
 
 pytestmark = pytest.mark.t0
 
@@ -56,11 +56,11 @@ class _EntryPoint:
 @pytest.fixture(autouse=True)
 def fresh(monkeypatch):
     """Each test starts from kilearn's own tables and nothing loaded, and leaves no definition behind."""
-    monkeypatch.setattr(kp, "CONTRACTS", dict(kp.CONTRACTS))
-    monkeypatch.setattr(kp, "REGISTERED_CONTRACTS", {})
     monkeypatch.setattr(contributions, "_LOADED", None)
     monkeypatch.setattr(contributions, "_RECORDS", [])
     monkeypatch.setattr(contributions, "_entry_points", lambda: [])
+    with isolated_contracts():
+        yield
 
 
 def _installed(monkeypatch, *entry_points):
@@ -184,8 +184,8 @@ def test_a_record_under_a_contributed_contract_is_refused_under_another_definiti
     model = km.build(tiny_config(), seed=0)
     _installed(monkeypatch, _EntryPoint(Contribution({NAME: EXAMPLE}, records=records)))
     assert onboard.require(model, NAME)["passed"]
-    monkeypatch.setattr(kp, "CONTRACTS", {n: c for n, c in kp.CONTRACTS.items() if n != NAME})
-    monkeypatch.setattr(kp, "REGISTERED_CONTRACTS", {})
+    del kp.CONTRACTS[NAME]  # as in a process that has loaded nothing yet; `fresh` puts the tables back
+    kp.REGISTERED_CONTRACTS.clear()
     monkeypatch.setattr(contributions, "_LOADED", None)
     _installed(monkeypatch, _EntryPoint(Contribution({NAME: kp.Contract(torch.float32, torch.bfloat16, narrow=True)},
                                                      records=records)))
@@ -200,17 +200,17 @@ def test_kilearns_gate_command_writes_a_contributed_contracts_record_only_where_
     from kilearn.cli import onboard as command
 
     kilearns = tmp_path / "kilearns-folder"
-    monkeypatch.setattr(onboard, "RECORDS", kilearns)
-    _installed(monkeypatch, _EntryPoint(Contribution({NAME: EXAMPLE})))
-    monkeypatch.setattr(sys, "argv", ["onboard", "--tiny", "--precision", NAME])
-    with pytest.raises(SystemExit) as refused:
-        command.main()
-    assert refused.value.code == 2 and "give --records" in capsys.readouterr().err and not kilearns.exists()
-    monkeypatch.setattr(sys, "argv", ["onboard", "--tiny", "--precision", NAME, "--records", str(tmp_path / "its")])
-    assert command.main() == 0
-    assert (tmp_path / "its" / f"{QWEN}.{NAME}.json").exists() and not kilearns.exists()
-    monkeypatch.setattr(sys, "argv", ["onboard", "--tiny", "--precision", "fp32"])  # control: kilearn's own contract
-    assert command.main() == 0 and (kilearns / f"{QWEN}.fp32.json").exists()
+    with kilearn_records(kilearns):
+        _installed(monkeypatch, _EntryPoint(Contribution({NAME: EXAMPLE})))
+        monkeypatch.setattr(sys, "argv", ["onboard", "--tiny", "--precision", NAME])
+        with pytest.raises(SystemExit) as refused:
+            command.main()
+        assert refused.value.code == 2 and "give --records" in capsys.readouterr().err and not kilearns.exists()
+        monkeypatch.setattr(sys, "argv", ["onboard", "--tiny", "--precision", NAME, "--records", str(tmp_path / "its")])
+        assert command.main() == 0
+        assert (tmp_path / "its" / f"{QWEN}.{NAME}.json").exists() and not kilearns.exists()
+        monkeypatch.setattr(sys, "argv", ["onboard", "--tiny", "--precision", "fp32"])  # control: kilearn's own contract
+        assert command.main() == 0 and (kilearns / f"{QWEN}.fp32.json").exists()
 
 
 def test_a_distribution_installed_in_an_environment_contributes_through_its_entry_point(tmp_path):
@@ -283,45 +283,40 @@ def test_a_gate_sees_from_its_start_what_a_contributing_packages_import_declares
     package no longer declares the key, `require()` refuses the record. (Until 2026-12-06 the gate read the wrapper
     before its first lookup of the contract loaded the package: G0 passed under the extension, the evidence kept no
     entry, and the record kept admitting without it.)"""
-    monkeypatch.setattr(onboard, "DECLARATIONS", dict(onboard.DECLARATIONS))
-    monkeypatch.setattr(onboard, "RELEASES", dict(onboard.RELEASES))
-    monkeypatch.setattr(onboard, "REGISTERED", {"declarations": {}, "releases": {}, "extensions": {}})
-
     def contribution():  # the package's import declares, then gives its contract
         onboard.extend(WRAPPER, ignored={"depth_config": "a modality text training does not load"},
                        by="example.declarations/1")
         return Contribution({NAME: EXAMPLE})
 
-    _installed(monkeypatch, _EntryPoint(contribution))
-    record = onboard.gate(_wrapped(tmp_path / "checkpoint", depth_config={}), NAME, source="wrapped",
-                          records=tmp_path / "support")
-    evidence = record["evidence"]["wrapped"]
-    assert record["passed"] and evidence["gates"]["G0"]["undeclared"] == []
-    assert evidence["release"]["name"] == WRAPPER and "depth_config" in evidence["release"]["ignored"]
-    model = km.build(tiny_config(), seed=0)
-    assert onboard.require(model, NAME, records=tmp_path / "support")["passed"]  # control: as gated, admitted
-    entry = onboard.RELEASES[WRAPPER]  # the package's next version no longer declares the key
-    onboard.RELEASES[WRAPPER] = dataclasses.replace(
-        entry, ignored={k: v for k, v in entry.ignored.items() if k != "depth_config"})
-    onboard.REGISTERED["extensions"].pop(WRAPPER)
-    with pytest.raises(onboard.NotOnboarded, match="release wrapper a caller declared"):
-        onboard.require(model, NAME, records=tmp_path / "support")
+    with isolated_onboarding():
+        _installed(monkeypatch, _EntryPoint(contribution))
+        record = onboard.gate(_wrapped(tmp_path / "checkpoint", depth_config={}), NAME, source="wrapped",
+                              records=tmp_path / "support")
+        evidence = record["evidence"]["wrapped"]
+        assert record["passed"] and evidence["gates"]["G0"]["undeclared"] == []
+        assert evidence["release"]["name"] == WRAPPER and "depth_config" in evidence["release"]["ignored"]
+        model = km.build(tiny_config(), seed=0)
+        assert onboard.require(model, NAME, records=tmp_path / "support")["passed"]  # control: as gated, admitted
+        entry = onboard.RELEASES[WRAPPER]  # the package's next version no longer declares the key
+        onboard.RELEASES[WRAPPER] = dataclasses.replace(
+            entry, ignored={k: v for k, v in entry.ignored.items() if k != "depth_config"})
+        onboard.REGISTERED["extensions"].pop(WRAPPER)
+        with pytest.raises(onboard.NotOnboarded, match="release wrapper a caller declared"):
+            onboard.require(model, NAME, records=tmp_path / "support")
 
 
 def test_resolving_a_checkpoint_loads_the_contributions_first(tmp_path, monkeypatch):
     """`resolve()` (and so `g0()`) reads the wrapper as a contributing package's import leaves it, whether or not
     anything loaded the contributions before: the same release gets the same G0 in any order."""
-    monkeypatch.setattr(onboard, "RELEASES", dict(onboard.RELEASES))
-    monkeypatch.setattr(onboard, "REGISTERED", {"declarations": {}, "releases": {}, "extensions": {}})
-
     def contribution():
         onboard.extend(WRAPPER, ignored={"depth_config": "a modality text training does not load"},
                        by="example.declarations/1")
         return Contribution({})
 
-    _installed(monkeypatch, _EntryPoint(contribution))
-    path = _wrapped(tmp_path / "checkpoint", depth_config={})
-    assert onboard.resolve(path)[3] == [] and contributions.loaded()[0]["source"] == SOURCE
+    with isolated_onboarding():
+        _installed(monkeypatch, _EntryPoint(contribution))
+        path = _wrapped(tmp_path / "checkpoint", depth_config={})
+        assert onboard.resolve(path)[3] == [] and contributions.loaded()[0]["source"] == SOURCE
 
 
 def test_a_load_that_fails_leaves_no_contract_it_defined(monkeypatch):

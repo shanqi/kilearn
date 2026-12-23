@@ -26,7 +26,7 @@ from kilearn import manifest as mf
 from kilearn import model as km
 from kilearn import onboard
 from kilearn import params as kp
-from kilearn.testing import tiny_config
+from kilearn.testing import isolated_onboarding, tiny_config
 
 pytestmark = pytest.mark.t0
 
@@ -144,12 +144,13 @@ def test_a_held_base_is_checked_by_the_held_rule():
         kp.assert_realized(model, PRECISION, trainable_only=True)
 
 
-def test_a_held_base_of_an_undeclared_architecture_is_refused_where_its_islands_matter(monkeypatch):
+def test_a_held_base_of_an_undeclared_architecture_is_refused_where_its_islands_matter():
     model = _bf16_base()
     kp.hold_base(model, torch.bfloat16)
-    monkeypatch.setattr(onboard, "DECLARATIONS", {})
-    with pytest.raises(onboard.NotOnboarded, match="fp32 islands"):
-        kp.assert_realized(model, PRECISION)
+    with isolated_onboarding():
+        onboard.DECLARATIONS.clear()  # no architecture is declared
+        with pytest.raises(onboard.NotOnboarded, match="fp32 islands"):
+            kp.assert_realized(model, PRECISION)
 
 
 def test_hold_base_declares_one_floating_dtype_for_one_model():

@@ -11,6 +11,8 @@ tests may use them too; nothing at run time does.
 - `admit` and `admitter`: admission through kilearn's `onboard.require` and a folder of support records, under a
   recipe's policy; what a site's `admission` gives a backend (a partial of a module-level function, which pickles
   for replicas).
+- `isolated_signal_kinds`: the signal kinds a recipe may name as they are, back after the block (the seams beside
+  `kilearn.testing.patched`).
 
 `kilearn_run.testing.rl` holds the RL tests' harness. `WordsRun` runs both sides of a whole run on the tiny model
 (kilearn's trainer on the CPU, a device or replicas; a vLLM stand-in; the toy `words_env`). Fakes of a run's parts
@@ -19,13 +21,15 @@ tests may use them too; nothing at run time does.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import functools
 from pathlib import Path
 
 import torch
 
-__all__ = ["VALID", "adapter_recipe", "admit", "admitter", "bf16_base", "copy_task", "recorded_ranks", "variant"]
+__all__ = ["VALID", "adapter_recipe", "admit", "admitter", "bf16_base", "copy_task", "isolated_signal_kinds",
+           "recorded_ranks", "variant"]
 
 
 VALID = {
@@ -159,3 +163,16 @@ def admitter(policy: str, records: Path) -> functools.partial:
     if policy not in ("strict", "experimental"):
         raise ValueError(f"admission policy must be strict or experimental, got {policy!r}")
     return functools.partial(admit, policy=policy, records=Path(records))
+
+
+@contextlib.contextmanager
+def isolated_signal_kinds():
+    """The signal kinds a recipe may name (`recipe.register_signal_kind`), and what each trains on, as they are now,
+    back after the block: a kind the block registers lasts for the block, not for the process."""
+    from kilearn.testing import patched, restored
+
+    from kilearn_run import recipe as rc
+
+    # register_signal_kind rebinds SIGNAL_KINDS: patched to itself, every binding of it is put back after the block
+    with restored(rc._SIGNAL_KINDS, rc._TRAINS_ON), patched(rc, SIGNAL_KINDS=rc.SIGNAL_KINDS):
+        yield
