@@ -763,6 +763,101 @@ def test_a_run_that_died_resumes_in_its_folder_and_gives_the_rounds_of_one_that_
     assert curricula[0] == curricula[1]
 
 
+class Interrupting(Resuming):
+    """A Resuming trainer that, as round `at`'s first part comes, stops the run (`how` "stop": a STOP by hand) or dies
+    of it ("training")."""
+
+    def __init__(self, folder, how, at):
+        super().__init__()
+        self.folder, self.how, self.at, self.began = folder, how, at, 0
+
+    def begin(self, *, drop_zero=True, **given):
+        update, self.began = super().begin(drop_zero=drop_zero, **given), self.began + 1
+        if self.began == self.at + 1:
+            add = update.add
+
+            def interrupted(rows):
+                add(rows)
+                if self.how == "stop":
+                    self.folder.stop()
+                else:
+                    raise RuntimeError("the trainer's device went away")
+
+            update.add = interrupted
+        return update
+
+
+@pytest.mark.parametrize("how", ["stop", "training"])
+def test_a_round_stopped_midway_is_not_rolled_and_a_resume_rolls_it_again(tmp_path, how):
+    """The run is stopped (a STOP by hand), or the training side dies, as round 2's first part comes, while the
+    sampling side waits for the tries of its second group: those end at the stop, and the round ends where it is. Its
+    second group never settles, nothing more of it is written (no records, no ROLLED), and done.json counts the rounds
+    before it. Both sides started again with resume=True set the round aside and roll it again: every round's records
+    are those of the run that never stopped."""
+    rounds = 4
+    whole, _, errors = both_sides(tmp_path / "whole", Resuming(), rounds=rounds)
+    assert errors == []
+    root = tmp_path / "halves"
+    folder = rd.Folder(root / "r", poll=0.01, timeout=20)
+    ro, said, held = scripted_rollouts(root, folder), [], set()
+    ro.log = said.append
+    draw, run = ro.sampler.curriculum.draw, ro.sampler.env.run
+
+    def drawn(n, *, exclude=frozenset(), step=None):
+        tasks = draw(n, exclude=exclude, step=step)
+        if step == 3:  # round 2: the tries of every group but its first wait for the stop
+            held.update(t.id for t in tasks[1:])
+        return tasks
+
+    def waiting(task, policy, *, attempt, seed, work_dir):
+        if task.id in held:
+            t0 = time.monotonic()
+            while not folder.stopped and time.monotonic() - t0 < 10:
+                time.sleep(0.01)
+            time.sleep(0.2)  # the sampling side sees the stop meanwhile
+        return run(task, policy, attempt=attempt, seed=seed, work_dir=work_dir)
+
+    ro.sampler.curriculum.draw, ro.sampler.env.run = drawn, waiting
+    rolls, errors = {}, []
+
+    def sampling():
+        try:
+            rolls["out"] = ro.run(rounds)
+        except Exception as exc:  # noqa: BLE001 - the test reads it
+            errors.append(exc)
+
+    thread = threading.Thread(target=sampling, daemon=True)
+    t0 = time.monotonic()
+    thread.start()
+    try:
+        trained = rd.train_rounds(folder, Interrupting(folder, how, at=2), rounds=rounds, lr=0.1,
+                                  schedule={"warmup": 1}, keep_train_states=True, log=lambda _: None)
+    except RuntimeError as exc:
+        trained = exc
+    thread.join(timeout=20)
+    assert not thread.is_alive() and time.monotonic() - t0 < 8 and errors == []  # never the tries' 10 s wait
+    if how == "stop":
+        assert [rec["round"] for rec in trained] == [0, 1] and folder.failed is None
+    else:
+        assert isinstance(trained, RuntimeError) and folder.failed.startswith("training: RuntimeError")
+    d = folder.round(2)
+    assert held and not (d / "ROLLED").exists() and not (d / "rollout.json").exists()
+    assert not (d / "groups.jsonl").exists() and {p.name.split(".")[0] for p in (d / "parts").iterdir()} == {"000"}
+    assert [rec["round"] for rec in rolls["out"]] == [0, 1]
+    ended = "stop" if how == "stop" else "training failed"
+    done = json.loads((folder.root / "done.json").read_text(encoding="utf-8"))
+    assert done["ended"] == ended and done["rounds"] == 2 and folder.ended("sampling")["ended"] == ended
+    assert "round 002: stopped midway (groups settled: 1, parts written: 1); not rolled" in said
+
+    trainer = Resuming()
+    again, trained, errors = both_sides(root, trainer, rounds=rounds, resume=True)
+    assert errors == [] and ended_after_their_rounds(again) and [rec["round"] for rec in trained] == [2, 3]
+    resumed = json.loads((again.root / "resumes" / "001" / "resume.json").read_text(encoding="utf-8"))
+    assert resumed["round"] == 2 and resumed["rolled"] is False and "002" in resumed["set_aside"]
+    assert (again.root / "resumes" / "001" / "set_aside" / "002" / "parts").is_dir()
+    assert records(again, rounds, root) == records(whole, rounds, tmp_path / "whole")
+
+
 def test_a_resume_is_refused_before_it_writes_anything_until_each_side_has_ended_and_its_state_is_whole(tmp_path):
     folder, _, errors = both_sides(tmp_path, Resuming(), rounds=5, die_drawing=3)
     assert isinstance(errors[0], KeyError)
@@ -1214,6 +1309,45 @@ def test_a_side_whose_heartbeat_another_process_took_stops_at_its_next_round_and
     assert (folder.round(0) / "TRAINED").exists() and not (folder.round(1) / "TRAINED").exists()
     assert folder.failed is None and not folder.stopped and folder.ended("training") is None
     assert folder.alive("training")["token"] == "o" * 32  # the other process's, left as it was
+
+
+def test_a_sampling_side_whose_heartbeat_another_process_took_stops_in_the_middle_of_a_round_and_writes_nothing_more(
+        tmp_path):
+    """Another process takes ALIVE.sampling while the second group of round 0 is tried, and no STOP is written: the
+    round ends where it is once this side sees its heartbeat gone, and nothing more is written (no records, no ROLLED,
+    no done.json, no ENDED.sampling, no FAILED or STOP)."""
+    folder = rd.Folder(tmp_path / "r", poll=0.01, timeout=3, beat=0.05, stale=30)
+    fake_adapter(folder.init / "adapter", b"w0")
+    (folder.init / "TRAINED").touch()
+    ro, held, gone = scripted_rollouts(tmp_path, folder), set(), threading.Event()
+
+    def said(line):
+        if line.startswith("ALIVE.sampling is no longer this process's"):
+            gone.set()
+
+    ro.log = said
+    draw, run = ro.sampler.curriculum.draw, ro.sampler.env.run
+
+    def drawn(n, *, exclude=frozenset(), step=None):
+        tasks = draw(n, exclude=exclude, step=step)
+        held.update(t.id for t in tasks[1:])
+        return tasks
+
+    def taken(task, policy, *, attempt, seed, work_dir):
+        if task.id in held:
+            stale_heartbeat(folder, "sampling", token="o" * 32)
+            assert gone.wait(timeout=10)
+            time.sleep(0.2)  # the round's stop is seen meanwhile
+        return run(task, policy, attempt=attempt, seed=seed, work_dir=work_dir)
+
+    ro.sampler.curriculum.draw, ro.sampler.env.run = drawn, taken
+    with pytest.raises(RuntimeError, match="ALIVE.sampling in .* is no longer this process's"):
+        ro.run(2)
+    d = folder.round(0)
+    assert not (d / "ROLLED").exists() and not (d / "groups.jsonl").exists()
+    assert {p.name.split(".")[0] for p in (d / "parts").iterdir()} == {"000"}
+    assert not (folder.root / "done.json").exists() and folder.ended("sampling") is None and not folder.stopped
+    assert folder.alive("sampling")["token"] == "o" * 32  # the other process's, left as it was
 
 
 @dataclass(frozen=True)

@@ -30,7 +30,8 @@ STALE = 120.0  # seconds: the least a heartbeat goes unchanged before its side c
 
 class Folder:
     """A rounds folder's paths and markers. `poll` is how often a side looks for what the other writes; `timeout` how
-    long it waits for something new before it gives up (TimeoutError). A side that sees STOP or FAILED stops at once.
+    long it waits for something new before it gives up (TimeoutError). A side that sees STOP or FAILED stops at once,
+    the sampling side in the middle of a round too (`Rollouts.run`).
     A side writes STOP as it ends after all its rounds too, so the other, asked for more, stops at once.
 
     While a side runs, its process holds the side's heartbeat, ALIVE.<side> (`alive`: a token, pid, host and start
@@ -255,7 +256,8 @@ class _Live:
     (`close`). From the same thread, once `watch` is called, it looks at the other side's heartbeat: the process the
     other side ran with is gone when its heartbeat went stale (it is marked ended, "lost"), when another look marked
     it lost, or when another process holds that side now. The run then STOPs. A side whose own heartbeat another
-    process has taken (it was found lost and is not) stops at its next round (`check`) and writes nothing more."""
+    process has taken (it was found lost and is not) stops at its next round (`check`), the sampling side in the
+    middle of one, and writes nothing more."""
 
     def __init__(self, folder: Folder, side: str, log: Callable[[str], None]):
         self.folder, self.side, self.log = folder, side, log

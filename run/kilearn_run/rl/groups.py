@@ -32,6 +32,10 @@ signal (a mixed group: some tries passed, some failed, under the default rule) o
   any).
 - The curriculum is told every complete group's outcome (`record`, with a sample of its failure reasons), and may
   return a harder task made from it.
+- A `stop` Event, once set, ends the step where it is: no task is drawn and no try starts after it (the tries not yet
+  started are cancelled), and no further group settles. The tries already running are waited for, their results
+  dropped, and `StepTries.stopped` says the step was cut short (it never trains). A step whose groups have all
+  settled by then is whole.
 """
 
 from __future__ import annotations
@@ -40,7 +44,7 @@ import functools
 import hashlib
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Protocol, Sequence
@@ -54,6 +58,7 @@ __all__ = ["Curriculum", "Group", "GroupSampler", "Signal", "StepTries", "Try", 
 
 KINDS = ("ok", "policy_failure", "infra")  # what an environment's `outcome` may say; "grade_error" is the sampler's
 SKIPPED = ("skipped_infra", "skipped_grade_error", "corrupt")  # group statuses that never train
+TICK = 0.05  # seconds: how often a step waiting for its tries looks at its `stop`
 
 
 def task_seed(seed: int, step: int, task_id: str) -> int:
@@ -209,7 +214,8 @@ class Group:
 
 @dataclass
 class StepTries:
-    """What a step's rollouts gave: its groups in draw order, the rows of those that train, and counts."""
+    """What a step's rollouts gave: its groups in draw order, the rows of those that train, and counts. `stopped`:
+    the step's `stop` cut it short (groups were left to draw or settle), so it never trains."""
 
     step: int
     groups: list[Group] = field(default_factory=list)
@@ -217,6 +223,7 @@ class StepTries:
     rows_counts: dict[str, int] = field(default_factory=dict)
     corrupt: list[str] = field(default_factory=list)
     seconds: float = 0.0
+    stopped: bool = False
 
     @property
     def rows(self) -> list[Row]:
@@ -277,16 +284,20 @@ class GroupSampler:
 
     def collect(self, step: int, policy: Policy, *, stop: threading.Event | None = None,
                 on_group: Callable[[Group], None] | None = None) -> StepTries:
-        """The step's groups (module docstring). `stop` ends drawing between waves; `on_group` is called with each
-        group that trains, in draw order, as soon as it and every group drawn before it have settled (a group
-        called so may still be followed by a corrupt one: the step is the trainer's only once it has ended)."""
+        """The step's groups (module docstring). `stop`, once set, ends the step where it is (`StepTries.stopped`):
+        no try starts and no group settles after it, and the step returns once the tries already running end.
+        `on_group` is called with each group that trains, in draw order, as soon as it and every group drawn before
+        it have settled (a group called so may still be followed by a corrupt one, or the step be stopped: the step
+        is the trainer's only once it has ended whole)."""
         out = StepTries(step=step)
         t0 = time.monotonic()
         drawn: set[str] = set()
         mixed = 0
         with ThreadPoolExecutor(max_workers=self.workers) as pool:
-            while not out.corrupt and not (stop is not None and stop.is_set()) and mixed < self.groups \
-                    and len(drawn) < self.max_draws:
+            while not out.corrupt and not out.stopped and mixed < self.groups and len(drawn) < self.max_draws:
+                if stop is not None and stop.is_set():
+                    out.stopped = True
+                    break
                 tasks = self.curriculum.draw(min(self.groups - mixed, self.max_draws - len(drawn)), exclude=drawn,
                                              step=step)
                 if not tasks:
@@ -296,13 +307,21 @@ class GroupSampler:
                 seeds = {t.id: task_seed(self.seed, step, t.id) for t in tasks}
                 futures = {(t.id, k): pool.submit(self._try, t, k, seeds[t.id], policy) for t in tasks
                            for k in range(self.k)}
+                submitted = list(futures.values())  # and every retry: what a stop cancels
                 for task in tasks:  # each group in draw order, as soon as its own tries are in
+                    if not _settled([futures[(task.id, k)] for k in range(self.k)], stop):
+                        out.stopped = True
+                        break
                     tries = [futures[(task.id, k)].result() for k in range(self.k)]
                     for _ in range(self.infra_retries):
                         again = [k for k, t in enumerate(tries) if t.kind == "infra"]
                         if not again:
                             break
                         retry = {k: pool.submit(self._try, task, k, seeds[task.id], policy) for k in again}
+                        submitted.extend(retry.values())
+                        if not _settled(list(retry.values()), stop):
+                            out.stopped = True
+                            break
                         for k, f in retry.items():
                             before = tries[k]
                             out.bump("infra_retries")
@@ -310,6 +329,8 @@ class GroupSampler:
                             tries[k].retried = [*before.retried, before.episode.error or "infra"]
                             if tries[k].kind != "infra":
                                 out.bump("infra_recovered")
+                    if out.stopped:
+                        break
                     group = self._group(task, tries, graduated[task.id], step, policy, out)
                     out.groups.append(group)
                     if group.status == "corrupt":
@@ -321,9 +342,12 @@ class GroupSampler:
                         mixed += 1
                     if group.rows and on_group is not None:
                         on_group(group)
+                if out.stopped:
+                    for f in submitted:  # the step ends here: tries not yet started never start
+                        f.cancel()
         out.seconds = round(time.monotonic() - t0, 3)
         out.counts.update(groups=len(out.groups), draws=len(drawn))
-        if self.routing and not out.corrupt:
+        if self.routing and not out.corrupt and not out.stopped:
             left = out.rows_counts.get("routing_missing", 0) + out.rows_counts.get("routing_mismatch", 0)
             policy_calls = out.rows_counts.get("policy", 0)
             if policy_calls and left / policy_calls > self.routing_left_out:
@@ -373,6 +397,17 @@ class GroupSampler:
             group.evolved, group.evolved_task = evolved.id, evolved
             out.bump("evolved")
         return group
+
+
+def _settled(futures: list[Future], stop: threading.Event | None) -> bool:
+    """Wait for every one of `futures`: True once they are all in, False as soon as `stop` is set (they may be in
+    by then, or not: either way the step stops there)."""
+    pending = set(futures)
+    while pending:
+        if stop is not None and stop.is_set():
+            return False
+        _, pending = wait(pending, timeout=None if stop is None else TICK)
+    return stop is None or not stop.is_set()
 
 
 def failure_sample(grades: Sequence[Grade], *, limit: int = 3, width: int = 160) -> list[str]:

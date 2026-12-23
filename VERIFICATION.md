@@ -98,7 +98,8 @@ These are tests in the suite:
   every round's adapter, records and optimizer state of the run that never stopped, and a trainer on a bf16 base
   resumed from its saved state makes the steps it would have made, its fp32 masters included. A side killed without
   a word, its heartbeat left stale, is found lost, and the run resumes with nothing marked by hand to the records of
-  the run that never stopped (`test_rl_rounds.py`);
+  the run that never stopped. A round stopped midway is left unrolled, and a resume rolls it again to the same
+  records (`test_rl_rounds.py`);
 - a run on CPU (an adapter on a bf16 base, or full parameters) that died after a checkpoint and resumed in its folder
   (`Runner.resume`) gives the metrics, evaluations, final weights, optimizer state, verdict and draws from the global
   generators of the run that never stopped (`test_train.py`);
