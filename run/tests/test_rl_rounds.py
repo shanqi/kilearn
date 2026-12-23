@@ -379,13 +379,34 @@ def test_a_null_run_on_a_recipe_with_weight_decay_is_refused_before_anything_is_
     from kilearn_run.testing import variant
 
     tr = FakeTrainer()
-    tr.recipe = rc.from_dict(variant(optimizer__weight_decay=0.01))
+    tr.recipe = rc.from_dict(variant(optimizer__weight_decay=0.01, batch__positions=64))
     folder = rd.Folder(tmp_path / "null", poll=0.01, timeout=5)
     rolled(folder, 0, [row(0)])
     with pytest.raises(ValueError, match=r"weight decay \(0.01\).*optimizer.weight_decay 0"):
         rd.train_rounds(folder, tr, rounds=1, lr=0.1, null=True, log=lambda _: None)
     assert not folder.init.exists() and not tr.steps and not folder.stopped
     folder = rd.Folder(tmp_path / "trained", poll=0.01, timeout=5)
+    rolled(folder, 0, [row(0)])
+    rd.train_rounds(folder, tr, rounds=1, lr=0.1, log=lambda _: None)
+    assert len(tr.steps) == 1
+
+
+def test_a_trainer_whose_recipe_has_no_positions_budget_is_refused_before_anything_is_written(tmp_path):
+    """A round's rows are packed by the recipe's batch.positions, which a recipe may leave null: refused before the
+    run starts, not as a TypeError at round 0's second row, after the sampler has served it. The same trainer with a
+    budget trains."""
+    from kilearn_run import recipe as rc
+    from kilearn_run.testing import variant
+
+    tr = FakeTrainer()
+    tr.recipe = rc.from_dict(variant(batch__positions=None))
+    folder = rd.Folder(tmp_path / "none", poll=0.01, timeout=5)
+    rolled(folder, 0, [row(0)])
+    with pytest.raises(ValueError, match=r"recipe's batch.positions .* has it null: give batch.positions a number"):
+        rd.train_rounds(folder, tr, rounds=1, lr=0.1, log=lambda _: None)
+    assert not folder.init.exists() and not tr.steps and not folder.stopped
+    tr.recipe = rc.from_dict(variant(batch__positions=64))
+    folder = rd.Folder(tmp_path / "budget", poll=0.01, timeout=5)
     rolled(folder, 0, [row(0)])
     rd.train_rounds(folder, tr, rounds=1, lr=0.1, log=lambda _: None)
     assert len(tr.steps) == 1
@@ -553,6 +574,49 @@ def test_a_part_rolled_but_not_yet_visible_is_waited_for_with_the_folders_poll_a
     reader.join(timeout=10)
     assert raised == ["round 0: rolled with 2 parts, and part 1 not there after 0 s"]
     assert parts.waited >= 0.25  # it slept between looks, and gave up
+
+
+def test_a_part_whose_routing_is_not_visible_yet_is_waited_for_and_never_read_without_it(tmp_path):
+    """A part's routing is renamed into place before its rows, but a file system shared between hosts may show the
+    rows first. Its rows name their tables, so the training side waits for the npz with the folder's poll and
+    timeout, and a direct read refuses, instead of training the part without the sampler's routing. A part written
+    before rows named their tables reads as it did."""
+    folder = rd.Folder(tmp_path, poll=0.02, timeout=0.3)
+    d = folder.round(0)
+    rd.write_part(d, 0, [row(0, True), row(1)])
+    npz, held = d / "parts" / "000.npz", tmp_path / "held.npz"
+    os.replace(npz, held)  # the rows visible, their routing not yet
+    with pytest.raises(FileNotFoundError, match=r"rows \[0\] carry routing, and .*000.npz is not there"):
+        rd.read_part(d, 0)
+    rd._write_json(d / "rollout.json", {"policy": "pol-s0000", "parts": 1, "row_counts": {}})
+    (d / "ROLLED").touch()
+    late = threading.Timer(0.1, lambda: os.replace(held, npz))
+    late.start()
+    parts = rd.RoundParts(folder, 0)
+    got = list(parts)
+    late.join()
+    assert [r.routing is None for r in got[0]] == [False, True] and parts.waited >= 0.05
+    assert got[0][0].routing.tolist() == [[[0, 1]], [[2, 3]]]
+    os.replace(npz, held)
+    parts, raised = rd.RoundParts(folder, 0), []
+
+    def read():
+        try:
+            list(parts)
+        except TimeoutError as exc:
+            raised.append(str(exc))
+
+    reader = threading.Thread(target=read, daemon=True)  # bounded: a reader that never gives up fails, not hangs
+    reader.start()
+    reader.join(timeout=10)
+    assert raised == ["round 0: part 0's rows carry routing, and its npz not there after 0 s"]
+    jsonl = d / "parts" / "000.jsonl"  # as written before rows named their tables: row i's "r{i}", when it is there
+    lines = [json.loads(line) for line in jsonl.read_text(encoding="utf-8").splitlines()]
+    jsonl.write_text("".join(json.dumps({k: v for k, v in line.items() if k != "routing"}) + "\n" for line in lines),
+                     encoding="utf-8")
+    assert [r.routing for r in rd.read_part(d, 0)] == [None, None]
+    os.replace(held, npz)
+    assert rd.read_part(d, 0)[0].routing.tolist() == [[[0, 1]], [[2, 3]]]
 
 
 def test_each_side_records_its_settings_and_refuses_a_folder_holding_its_own_earlier_rounds(tmp_path):

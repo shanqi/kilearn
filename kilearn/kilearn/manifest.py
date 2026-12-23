@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 # torch is imported where tensors are hashed, not here: the codec and the records, which import this module, then do
 # not start torch for a command line that only parses its arguments.
 
-__all__ = ["Mismatch", "build", "canonical_json", "diff", "digest", "read", "sha256_bytes"]
+__all__ = ["Mismatch", "build", "canonical_json", "diff", "digest", "file_entry", "read", "sha256_bytes"]
 
 
 SCHEMA = "kiln.manifest/2"

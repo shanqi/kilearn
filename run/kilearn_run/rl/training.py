@@ -221,6 +221,9 @@ def train_rounds(folder: Folder, trainer: RoundTrainer, *, rounds: int, lr: floa
                          "ppo form (its clip) or the masked form (its band)")
     if soup_every is not None:
         checkpoint_rounds([], soup_every)  # a bad interval is refused before anything runs
+    if getattr(getattr(getattr(trainer, "recipe", None), "batch", None), "positions", 0) is None:
+        raise ValueError("a round's rows are packed into forward passes of at most the recipe's batch.positions "
+                         "padded positions, and this trainer's recipe has it null: give batch.positions a number")
     decay = getattr(getattr(getattr(trainer, "recipe", None), "optimizer", None), "weight_decay", 0.0)
     if null and decay:
         raise ValueError(f"a null run must not move the adapter, and AdamW's decoupled weight decay ({decay}) moves "

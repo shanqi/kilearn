@@ -2,7 +2,10 @@
 names and back."""
 
 import json
+import os
 import struct
+import sys
+from pathlib import Path
 
 import pytest
 import torch
@@ -94,6 +97,25 @@ def test_save_swaps_the_folder_whole_or_leaves_the_old_one(tmp_path):
     assert sorted(p.name for p in tmp_path.iterdir()) == ["peft"]  # nothing left beside it
     second = peft.save(tensors(1), {"r": 4}, out)
     assert second["tensor_sha256"] != first["tensor_sha256"] and sorted(p.name for p in tmp_path.iterdir()) == ["peft"]
+
+
+def test_save_over_a_folder_exchanges_it_in_one_step_where_it_can_and_else_by_two_renames(tmp_path, monkeypatch):
+    """Over a folder already there, the new one goes in by one exchange on Linux and macOS, so a reader of `out_dir`
+    always finds a whole folder: the old one is never renamed away on its own. Where no exchange is possible, two
+    renames leave the same result, and nothing beside it either way."""
+    if not sys.platform.startswith(("linux", "darwin")):
+        pytest.skip("an exchange of two paths in one step is a Linux or macOS call")
+    out = tmp_path / "peft"
+    peft.save(tensors(0), {"r": 4}, out)
+    moved, replace = [], os.replace
+    monkeypatch.setattr(os, "replace", lambda a, b: (moved.append(Path(a)), replace(a, b))[1])
+    second = peft.save(tensors(1), {"r": 4}, out)
+    assert out not in moved and peft.digest(out / peft.WEIGHTS_FILE) == second["tensor_sha256"]
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["peft"]
+    monkeypatch.setattr(peft, "_exchange", lambda a, b: False)  # a file system without the call
+    third = peft.save(tensors(2), {"r": 4}, out)
+    assert out in moved and peft.digest(out / peft.WEIGHTS_FILE) == third["tensor_sha256"] != second["tensor_sha256"]
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["peft"]
 
 
 def test_names_swap_a_prefix_and_refuse_a_name_outside_it():

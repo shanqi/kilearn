@@ -2528,6 +2528,8 @@ MUTATIONS = [
     ('data: packing refuses two examples that fill a row exactly', 'kilearn/data.py',
      'sum(len(e[0]) for e in rows[-1]) + len(ids) <= self.seq_len:',
      'sum(len(e[0]) for e in rows[-1]) + len(ids) < self.seq_len:'),
+    ("peft: a folder already there is renamed away before the new one goes in", "kilearn/peft.py",
+     "        if out_dir.exists() and _exchange(tmp, out_dir):", "        if False:"),
 ]
 
 

@@ -852,9 +852,10 @@ MUTATIONS = [
      '                    if False:\n'
      '                        raise TimeoutError(f"round {self.r}: rolled with'),
     ('rounds: a part rolled but not yet visible is looked for again at once, with no pause', 'kilearn_run/rl/parts.py',
+     '                                           f"there after {self.folder.timeout:.0f} s")\n'
      '                    t0 = time.monotonic()\n                    time.sleep(self.folder.poll)\n'
      '                    self.waited += time.monotonic() - t0\n                    continue',
-     '                    continue'),
+     '                                           f"there after {self.folder.timeout:.0f} s")\n                    continue'),
     ('rounds: a rounds folder holding an earlier run is taken', 'kilearn_run/rl/folder.py',
      '    if not held:\n        return\n    what = ',
      '    if True:\n        return\n    what = '),
@@ -1057,6 +1058,21 @@ MUTATIONS = [
     ('serving: every repeat shares one prefix', 'kilearn_run/evals/serving.py',
      'prompt = f"[depth {depth} repeat {rep} {i}] "',
      'prompt = f"[depth {depth} {i}] "'),
+    ('rounds: a trainer whose recipe has no positions budget starts', 'kilearn_run/rl/training.py',
+     '    if getattr(getattr(getattr(trainer, "recipe", None), "batch", None), "positions", 0) is None:',
+     '    if False:'),
+    ('rollout: pack takes a positions budget that is not a whole number', ROLLOUT,
+     '    if isinstance(positions, bool) or not isinstance(positions, int):',
+     '    if False:'),
+    ('rounds: rows do not name their routing table', 'kilearn_run/rl/parts.py',
+     '                line["routing"] = f"r{i}"',
+     '                pass'),
+    ('rounds: a part is read without the routing its rows name', 'kilearn_run/rl/parts.py',
+     '        if any(named):',
+     '        if False:'),
+    ("rounds: the training side does not wait for a part's routing", 'kilearn_run/rl/parts.py',
+     '                except _RoutingNotThere as e:',
+     '                except ZeroDivisionError as e:'),
 ]
 
 _CONFTEST = '''import pathlib
