@@ -577,7 +577,10 @@ def test_each_side_records_its_settings_and_refuses_a_folder_holding_its_own_ear
     thread.join(timeout=20)
     text = (folder.init / "run.json").read_text(encoding="utf-8")
     run = json.loads(text)
-    assert run["schema"] == "kilearn.rl.run/1" and set(run) == {"schema", "training", "sampling"}
+    assert run["schema"] == "kilearn.rl.run/1"
+    assert set(run) == {"schema", "training", "sampling", "environment", "backend", "server"}
+    assert set(run["environment"]) == {"training", "sampling"} and run["environment"]["training"]["python"]
+    assert run["backend"] is None and run["server"] == {"info": None, "startup": None}  # neither says what it is
     assert run["training"] == {"rounds": 2, "lr": 0.1, "schedule": {"warmup": 1}, "null": False, "soup_every": None,
                                "soup_form": "exact", "overlap": True, "updates": 1, "publish": None, "refused": [],
                                "keep_train_states": False, "trainer": None}
@@ -690,6 +693,8 @@ NOT_RECORDED = {
         "server": "the process serving the policy, which a resume may start again; what it serves is recorded",
         "served_dir": "a path, where the served copies go: the record holds no path",
         "api_key": "a secret: never written down",
+        "startup": "what the server was started with: recorded beside the settings (init/run.json's \"server\"), "
+                   "never compared, as a resume may start the server again",
         "log": "where messages go: nothing the run makes depends on it",
     },
     "Rollouts.run": {
@@ -761,6 +766,52 @@ def test_a_run_that_died_resumes_in_its_folder_and_gives_the_rounds_of_one_that_
     curricula = [json.loads((f.round(rounds - 1) / "curriculum.json").read_text(encoding="utf-8"))
                  for f in (again, whole)]
     assert curricula[0] == curricula[1]
+
+
+@pytest.mark.parametrize("recorded", [True, False])
+def test_each_side_records_what_it_ran_on_and_a_resume_on_other_software_records_its_own(tmp_path, monkeypatch,
+                                                                                        recorded):
+    """Beside each side's settings, init/run.json holds what each side ran on: its software (site.environment(), by
+    side), the trainer's facts ("backend") and the server's ("server": what it says it is, `info()`, and the startup
+    check it was given). None of it is compared: the run resumes on other code, another card and a new server, and
+    the resume records what each side runs on now (resumes/001/resume.json, sampling.json), while run.json keeps what
+    the run started on. A run recorded before run.json held any of it (`recorded` False) resumes the same."""
+    from kilearn_run import site
+
+    now = {"commit": "aaa", "card": "card 0", "vllm": "0.11.0"}
+    monkeypatch.setattr(site, "environment", lambda: {"kilearn_commit": now["commit"]})
+    monkeypatch.setattr(FakeServer, "info", lambda self: {"version": now["vllm"]}, raising=False)
+
+    class OnACard(Resuming):
+        def facts(self):
+            return {"device_type": "cpu", "device_name": now["card"]}
+
+    startup = {"routing": False, "prefix_caching": None, "generation_config": "vllm",
+               "logprobs_mode": "processed_logprobs"}
+    folder, trained, errors = both_sides(tmp_path, OnACard(die_at=2), rounds=4, rollouts_kw={"startup": startup})
+    assert isinstance(trained, RuntimeError) and errors == [] and rd._last_trained(folder) == 1
+    run = json.loads((folder.init / "run.json").read_text(encoding="utf-8"))
+    assert run["environment"] == {"training": {"kilearn_commit": "aaa"}, "sampling": {"kilearn_commit": "aaa"}}
+    assert run["backend"] == {"device_type": "cpu", "device_name": "card 0"}
+    assert run["server"] == {"info": {"version": "0.11.0"}, "startup": startup}
+    if not recorded:  # a run from before the record: its settings only
+        run = {key: run[key] for key in ("schema", "training", "sampling")}
+        (folder.init / "run.json").write_text(json.dumps(run), encoding="utf-8")
+
+    now.update(commit="bbb", card="card 1", vllm="0.11.1")  # the resume: other code, another card, a new server
+    again, trained, errors = both_sides(tmp_path, OnACard(), rounds=4, resume=True, rollouts_kw={"startup": None})
+    assert errors == [] and [rec["round"] for rec in trained] == [2, 3] and ended_after_their_rounds(again)
+    assert json.loads((again.init / "run.json").read_text(encoding="utf-8")) == run  # what the run started on
+    resumed, claimed = (json.loads((again.root / "resumes" / "001" / name).read_text(encoding="utf-8"))
+                        for name in ("resume.json", "sampling.json"))
+    assert resumed["environment"] == claimed["environment"] == {"kilearn_commit": "bbb"}
+    assert resumed["backend"] == {"device_type": "cpu", "device_name": "card 1"} and "server" not in resumed
+    assert claimed["server"] == {"info": {"version": "0.11.1"}, "startup": None} and "backend" not in claimed
+
+
+def test_a_sampling_side_given_a_startup_record_that_is_not_plain_data_is_refused_as_it_is_built(tmp_path):
+    with pytest.raises(ValueError, match="startup is check_startup's record, plain data"):
+        scripted_rollouts(tmp_path, rd.Folder(tmp_path / "r"), rollouts_kw={"startup": {"log": tmp_path / "log"}})
 
 
 class Interrupting(Resuming):
@@ -1622,8 +1673,9 @@ def test_a_resume_imports_a_name_only_where_one_is_named_and_the_two_differ_as_t
 
 
 def test_serving_an_adapter_loads_no_torch(tmp_path):
-    """The sampling side's own work on an adapter, in a fresh process: its copy and digest (the default publish) and
-    the swap to serve it. None of it may load torch, which a sampling node need not have."""
+    """The sampling side's own work on an adapter, in a fresh process: its copy and digest (the default publish), the
+    swap to serve it, and its record of what it runs on (init/run.json's "environment" and "server"). None of it may
+    load torch, which a sampling node need not have."""
     fake_adapter(tmp_path / "a", b"weights")
     code = (
         "import sys, json\n"
@@ -1637,10 +1689,12 @@ def test_serving_an_adapter_loads_no_torch(tmp_path):
         "copied = rd._copy_published(root / 'a', root / 'copy')\n"
         "ro = rd.Rollouts(rd.Folder(root / 'r'), sampler=None, server=Server(), name='pol', served_dir=root / 's')\n"
         "served = ro.serve(root / 'a', 0)\n"
-        "print(json.dumps([copied['digest'], served['digest'], 'torch' in sys.modules]))\n")
+        "ran = ro._ran()\n"
+        "print(json.dumps([copied['digest'], served['digest'], ran, 'torch' in sys.modules]))\n")
     out = subprocess.run([sys.executable, "-c", code, str(tmp_path)], capture_output=True, text=True, check=True)
-    copied, served, torch_loaded = json.loads(out.stdout)
+    copied, served, ran, torch_loaded = json.loads(out.stdout)
     assert copied == served == rd.tensor_digest(tmp_path / "a") and torch_loaded is False
+    assert ran["environment"]["packages"]["kilearn"] and ran["server"] == {"info": None, "startup": None}
 
 
 # ----------------------------------------------------------------------------------------------------- the trainers
@@ -1710,6 +1764,7 @@ def test_every_trainer_the_tests_run_has_what_train_rounds_calls(pg_kind, tmp_pa
             assert lacks(t, rd.RoundTrainer) == []
             assert [lacks(u, rd.TrainerUpdate) for u in updates] == [[] for _ in updates]
         assert lacks(trainer, rd.StatefulTrainer) == lacks(trainer, rd.TrainerDetails) == []
+        assert trainer.facts()["backend"] == "torch:cpu" and trainer.facts()["device_type"] == "cpu"
         optional = [*vars(rd.StatefulTrainer), *vars(rd.TrainerDetails), *inspect.get_annotations(rd.TrainerDetails)]
         assert [name for name in optional if not name.startswith("_") and hasattr(fake, name)] == []
     finally:
@@ -2010,6 +2065,11 @@ def test_a_run_on_cpu_that_died_and_resumed_gives_the_bytes_of_one_that_never_st
             resumed = json.loads((folder.root / "resumes" / "001" / "resume.json").read_text(encoding="utf-8"))
             assert resumed["rolled"] is (dies == "training") and resumed["trainer"]["state"]["step"] == 2
             assert resumed["trainer"]["state"]["masters"] == (32 if bf16 else 0)  # A and B of 16 modules
+            run = json.loads((folder.init / "run.json").read_text(encoding="utf-8"))
+            for facts in (run["backend"], resumed["backend"]):  # RLTrainer.facts: its backend's, at either start
+                assert facts["device_type"] == "cpu" and facts.get("replicas", 1) == replicas
+            claimed = json.loads((folder.root / "resumes" / "001" / "sampling.json").read_text(encoding="utf-8"))
+            assert run["server"] == claimed["server"] == {"info": {}, "startup": None}  # the stand-in says nothing
             served = json.loads((folder.round(1) / "next.json").read_text(encoding="utf-8"))["name"]
             assert {q["model"] for q in local.requests} == {served, "pol-s0002", "pol-s0003", "pol-s0004"} - (
                 {served} if dies == "training" else set())  # round 2 kept: sampled before the resume

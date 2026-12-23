@@ -21,7 +21,7 @@ from typing import Any, Callable, Iterator, Mapping
 from kilearn_run.rl.folder import Folder, _held, _Live, _now, _read_json, _starts_empty, _write_json
 from kilearn_run.rl.groups import GroupSampler, StepTries, described
 from kilearn_run.rl.parts import read_tasks, write_part
-from kilearn_run.rl.resume import (_differ, _plain, _record_run, _resume_dir, _settings, _unclaimed,
+from kilearn_run.rl.resume import (_differ, _environment, _plain, _record_run, _resume_dir, _settings, _unclaimed,
                                    _wait_trained)
 from kilearn_run.rl.rounds import _copy_published
 from kilearn_run.serve import Policy
@@ -36,17 +36,23 @@ class Rollouts:
     trainer's adapter into what the server loads (its tensor names, dtype, format) and returns at least {"dir",
     "digest"}; the default copies it. `sampling` is the policy's sampling settings (what a training call sends and its
     rows are checked against). `probe(server, name)`, when given, runs once on round 0's policy and its result is
-    written to init/probe.json (kilearn_run.serve.vllm.probe_logprobs, for one). Served copies go to `served_dir`; the
-    last `keep` stay. `reset_cache` empties the server's prefix cache at every swap (needed when routing is replayed:
+    written to init/probe.json (kilearn_run.serve.vllm.probe_logprobs, for one). `startup`, when given, is what the
+    server was started with as `kilearn_run.serve.vllm.check_startup` read it (whoever started the server checks it):
+    init/run.json records it, as plain data, beside what the server says it is (its `info()`). Served copies go to
+    `served_dir`; the last `keep` stay. `reset_cache` empties the server's prefix cache at every swap (needed when routing is replayed:
     a cached prefix's routing is the old adapter's)."""
 
     def __init__(self, folder: Folder, sampler: GroupSampler, server: Server, *, name: str, served_dir: str | Path,
                  sampling: Mapping[str, Any] | None = None, publish: Callable[[Path, Path], Mapping] | None = None,
-                 probe: Callable[[Server, str], Any] | None = None, reset_cache: bool = False, keep: int = 2,
-                 keep_episodes: int | None = None, api_key: str | None = None, timeout: float = 600.0,
-                 log: Callable[[str], None] = print):
+                 probe: Callable[[Server, str], Any] | None = None, startup: Mapping[str, Any] | None = None,
+                 reset_cache: bool = False, keep: int = 2, keep_episodes: int | None = None, api_key: str | None = None,
+                 timeout: float = 600.0, log: Callable[[str], None] = print):
         if keep_episodes is not None and keep_episodes < 1:
             raise ValueError(f"keep_episodes is None or at least 1, got {keep_episodes!r}")
+        try:
+            self.startup = None if startup is None else _plain(startup)
+        except (TypeError, ValueError):
+            raise ValueError(f"startup is check_startup's record, plain data; got {startup!r}") from None
         self.folder, self.sampler, self.server, self.name = folder, sampler, server, name
         self.served_dir, self.sampling = Path(served_dir), dict(sampling or {})
         self.publish = publish or _copy_published
@@ -62,6 +68,14 @@ class Rollouts:
         return {"name": self.name, "sampling": dict(self.sampling), "reset_cache": self.reset_cache, "keep": self.keep,
                 "keep_episodes": self.keep_episodes, "timeout": self.timeout, "publish": described(self.publish),
                 "probe": None if self.probe is None else described(self.probe), "sampler": _settings(self.sampler)}
+
+    def _ran(self) -> dict[str, Any]:
+        """What this side runs on, as plain data (init/run.json, and a resume's resumes/NNN/sampling.json): its software
+        (`kilearn_run.site.environment()`) and the server: what it says it is (`info()`, where it has one: what it says
+        and nothing of its address or key; never a reason to stop) and what it was started with (`startup`)."""
+        info = getattr(self.server, "info", None)
+        return {"environment": _environment(),
+                "server": {"info": info() if callable(info) else None, "startup": self.startup}}
 
     def policy(self) -> Policy:
         assert self.served is not None
@@ -173,7 +187,9 @@ class Rollouts:
         side asked for more stops at once. One asked for fewer ends first: this side then stops, as at STOP, and
         done.json says "training ended". A folder that holds sampling records already is refused,
         unless `resume` (`rl.rounds`): then this side waits for the training side's resume and goes on from it.
-        The sampling settings go into init/run.json once round 0's adapter is there.
+        The sampling settings go into init/run.json once round 0's adapter is there, with what this side runs on, never
+        compared: its software (under "environment", "sampling") and the server ("server": `info()` and `startup`).
+        A resume records its own, which may differ, in resumes/NNN/sampling.json.
         Before it writes anything this side holds its heartbeat, ALIVE.sampling, beaten from a thread (Folder): a
         second process for the sampling side of one folder is refused (RuntimeError) while the first beats. The same
         thread looks at the training side's heartbeat. When the trainer this side runs with is lost (killed without
@@ -231,6 +247,7 @@ class Rollouts:
         if done is not None and done.get("ended") == "rounds" and _unclaimed(self.folder) is None:
             raise ValueError(f"nothing to resume in {self.folder.root}: the sampling side rolled all its rounds "
                              f"(done.json)")
+        ran = self._ran()  # before the heartbeat: an error here writes nothing
         live.claim(resuming=True)
         t0, said = time.monotonic(), False
         while True:
@@ -244,7 +261,7 @@ class Rollouts:
                 if fd is not None:
                     record = _read_json(d / "resume.json")
                     with os.fdopen(fd, "w", encoding="utf-8") as f:
-                        json.dump({"round": record["round"], "rolled": record["rolled"], "time": _now()}, f,
+                        json.dump({"round": record["round"], "rolled": record["rolled"], "time": _now(), **ran}, f,
                                   sort_keys=True)
                     live.resumed()
                     return record
@@ -345,7 +362,7 @@ class Rollouts:
         else:
             if self.folder.wait(init / "TRAINED") is None:
                 return out, "stopped"
-            _record_run(self.folder, "sampling", {**self.settings(), "rounds": rounds})
+            _record_run(self.folder, "sampling", {**self.settings(), "rounds": rounds}, self._ran())
             self.serve(init / "adapter", 0)
             if self.probe is not None:
                 _write_json(init / "probe.json", self.probe(self.server, self.served["name"]))

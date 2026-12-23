@@ -297,8 +297,18 @@ the folder's protocol in `rl.folder`, `rl.resume` and `rl.parts`; every name sta
 What the training side calls on its trainer is `rl.rounds.RoundTrainer`: `begin` (a round's update, a
 `TrainerUpdate`: `add` each part, then `finish` or `discard`), `gap`, `save` and `soup`. `RLTrainer` is one, and so is
 `testing.rl.FakeTrainer`. What it reads only where a trainer has it is `StatefulTrainer` (`save_state` and `resume`:
-a train state beside each adapter, and a resume) and `TrainerDetails` (`settings`, `seconds` and `init` for the run's
-records, `refusals`, and the `signal` and `recipe` a run's arguments are checked against).
+a train state beside each adapter, and a resume) and `TrainerDetails` (`settings`, `facts`, `seconds` and `init` for
+the run's records, `refusals`, and the `signal` and `recipe` a run's arguments are checked against).
+
+- **What each side ran on.** `init/run.json` holds each side's settings and, beside them, what each side ran on:
+  - "environment", by side: its software (`site.environment()`: Python, the platform, the pinned packages, and the
+    code by commit and digest). The two sides may run on different machines.
+  - "backend": the trainer's `facts()`: its device, memory and library versions. A trainer without `facts` records
+    None.
+  - "server": what the server says it is (`Server.info()`) and what it was started with (`Rollouts(startup=)`, the
+    record `serve.vllm.check_startup` returned to whoever started the server and checked it).
+  - A resume compares the settings only. What each side runs on may change across a resume, and each resume records
+    its own: `resumes/NNN/resume.json` for the training side, `resumes/NNN/sampling.json` for the sampling side.
 
 - **Heartbeats.** Each side holds a heartbeat there while it runs: `ALIVE.<side>`, with its process (a token, pid,
   host and start time) and its last beat.

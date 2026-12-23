@@ -218,6 +218,11 @@ class RLTrainer:
         return {**self._settings, "backend": getattr(self.backend, "name", None),
                 "recipe": {"digest": self.recipe.digest, **recipe}}
 
+    def facts(self) -> dict:
+        """What this trainer runs on, as plain data (a rounds folder's init/run.json "backend", and each resume's): its
+        backend's facts (device, memory, dtype support, library versions; each replica's device, on several)."""
+        return dict(self.backend.facts())
+
     def _shared(self) -> None:
         """What this trainer set in its session outside a step (its start adapter, its KL reference) made every
         replica's, on a backend that holds several (`share`)."""
