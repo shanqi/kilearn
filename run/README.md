@@ -286,6 +286,16 @@ to draw from how their groups went. Each of these modules' docstrings says how. 
 that imports torch, so the sampling side runs without a training stack. The trainer and the rows were
 `kilearn_run.stages.rollout` and `kilearn_run.stages.rows`, which still export the names they did.
 
+A step draws its tasks in waves by default: each wave's tries all end before the next wave is drawn.
+`GroupSampler(window=True)` draws them in a sliding window instead, so the workers do not wait on a wave's slowest
+try.
+- It holds a task for each mixed group the step still lacks and, past them, at most `ahead` tries (2 x `workers` by
+  default) of tasks the step may not need. It draws more as each group settles.
+- What it draws and keeps depends on the groups' outcomes in draw order, never on timing.
+- Each round's record counts what it drew and dropped: `dropped_groups`, `dropped_tries` and `dropped_ms`.
+- The sampler's settings record "window" only when it is on. So a run recorded before the window existed resumes with
+  waves, and is refused a window.
+
 `rl.trainer` is one policy step on rollouts: `Row` (ids, the sampled positions, the sampler's log-probabilities,
 a reward and an advantage), `collate` and `pack` into kilearn batches, and `RLTrainer`, which keeps the base loaded and one
 LoRA adapter with its optimizer across rounds. Turning a rollout system's own records into rows is the caller's. Its
@@ -442,6 +452,11 @@ A backend owns where and how kilearn's step runs, never what it computes (`base.
 - `profiling` reads a step two ways, per operator and per module class; `passes.spread` shares a step's passes out
   over devices that run at once; `torch_backend.read_through` reads a weights file through once before it is mapped.
 - `import kilearn_run.device` loads no torch: its names are imported on first use.
+
+**Checking a device before it trains** (`kilearn_run.selfcheck`): `python -m kilearn_run.selfcheck --backend
+torch:cuda:0,1 --out selfcheck.json` runs the device tier, cases shipped in the wheel, on the devices a recipe's
+backend names (`make t1 DEVICE=mps` from a checkout) and writes a record of each case; see
+[VERIFICATION.md](../VERIFICATION.md#the-device-tier-t1).
 
 ## The dashboard (`kilearn_run.run.dashboard`)
 

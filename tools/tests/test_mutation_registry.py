@@ -45,3 +45,16 @@ def test_every_kilearn_run_mutation_changes_exactly_one_place_in_its_source():
         if not old or old == new or count != 1:
             stale.append(f"{rel}: {label!r} (found {count})")
     assert not stale, "\n".join(stale)
+
+
+def test_every_device_tier_mutation_changes_exactly_one_place_in_its_source():
+    """The same rule for the device tier's registry (`--t1`), whose paths name kilearn's package or kilearn-run's."""
+    krm = _tool("run_mutation_check")
+
+    stale = []
+    for label, rel, old, new in krm.T1 + krm.T1_CUDA:
+        count = krm.source(rel).read_text(encoding="utf-8").count(old)
+        if not old or old == new or count != 1:
+            stale.append(f"{rel}: {label!r} (found {count})")
+    assert not stale, "\n".join(stale)
+    assert {rel.split("/")[0] for _, rel, _, _ in krm.T1 + krm.T1_CUDA} <= {"kilearn", "kilearn_run"}

@@ -112,8 +112,11 @@ def test_a_cuda_run_with_the_default_prepares_and_its_facts_name_the_allocator(c
     monkeypatch.setattr(torch.cuda, "get_device_properties",
                         lambda device: SimpleNamespace(name="a card", total_memory=1, major=9, minor=0))
     monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: True)
-    assert backend.facts()["allocator"] == {"settings": EXPANDABLE, "from": "kilearn-run"}
-    assert "allocator" not in cpu.facts()  # the CPU's facts are as they were
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    facts = backend.facts()
+    assert facts["allocator"] == {"settings": EXPANDABLE, "from": "kilearn-run"}
+    assert facts["current_device"] == 0  # the card this process asks for when it asks no tensor's
+    assert "allocator" not in cpu.facts() and "current_device" not in cpu.facts()  # the CPU's facts are as they were
     os.environ.pop(ko.ALLOC_ENV[0])
     other = backend_for("torch:cuda:0")
     with pytest.raises(ValueError, match="differs from 'expandable_segments:True'"):

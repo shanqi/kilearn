@@ -139,6 +139,8 @@ class TorchBackend:
                       # project, the job's environment, or kilearn-run's default
                       "allocator": {"settings": next((os.environ[n] for n in ALLOC_ENV if n in os.environ), None),
                                     "from": self.allocator_from}}
+            # the card this process asks for when it asks no tensor's (`_make_current`)
+            facts["current_device"] = torch.cuda.current_device()
         elif kind == "mps":
             facts |= {"device_name": _cpu_name(), "total_memory_bytes": _host_memory(),
                       "recommended_max_memory_bytes": torch.mps.recommended_max_memory(), "bf16": True,

@@ -16,6 +16,7 @@ htmlcov/
 /tmp/
 *.safetensors
 *.pt
+/selfcheck-*.json
 
 # Operating-system metadata
 .DS_Store

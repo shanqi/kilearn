@@ -379,13 +379,34 @@ def test_a_null_run_on_a_recipe_with_weight_decay_is_refused_before_anything_is_
     from kilearn_run.testing import variant
 
     tr = FakeTrainer()
-    tr.recipe = rc.from_dict(variant(optimizer__weight_decay=0.01))
+    tr.recipe = rc.from_dict(variant(optimizer__weight_decay=0.01, batch__positions=64))
     folder = rd.Folder(tmp_path / "null", poll=0.01, timeout=5)
     rolled(folder, 0, [row(0)])
     with pytest.raises(ValueError, match=r"weight decay \(0.01\).*optimizer.weight_decay 0"):
         rd.train_rounds(folder, tr, rounds=1, lr=0.1, null=True, log=lambda _: None)
     assert not folder.init.exists() and not tr.steps and not folder.stopped
     folder = rd.Folder(tmp_path / "trained", poll=0.01, timeout=5)
+    rolled(folder, 0, [row(0)])
+    rd.train_rounds(folder, tr, rounds=1, lr=0.1, log=lambda _: None)
+    assert len(tr.steps) == 1
+
+
+def test_a_trainer_whose_recipe_has_no_positions_budget_is_refused_before_anything_is_written(tmp_path):
+    """A round's rows are packed by the recipe's batch.positions, which a recipe may leave null: refused before the
+    run starts, not as a TypeError at round 0's second row, after the sampler has served it. The same trainer with a
+    budget trains."""
+    from kilearn_run import recipe as rc
+    from kilearn_run.testing import variant
+
+    tr = FakeTrainer()
+    tr.recipe = rc.from_dict(variant(batch__positions=None))
+    folder = rd.Folder(tmp_path / "none", poll=0.01, timeout=5)
+    rolled(folder, 0, [row(0)])
+    with pytest.raises(ValueError, match=r"recipe's batch.positions .* has it null: give batch.positions a number"):
+        rd.train_rounds(folder, tr, rounds=1, lr=0.1, log=lambda _: None)
+    assert not folder.init.exists() and not tr.steps and not folder.stopped
+    tr.recipe = rc.from_dict(variant(batch__positions=64))
+    folder = rd.Folder(tmp_path / "budget", poll=0.01, timeout=5)
     rolled(folder, 0, [row(0)])
     rd.train_rounds(folder, tr, rounds=1, lr=0.1, log=lambda _: None)
     assert len(tr.steps) == 1
@@ -553,6 +574,49 @@ def test_a_part_rolled_but_not_yet_visible_is_waited_for_with_the_folders_poll_a
     reader.join(timeout=10)
     assert raised == ["round 0: rolled with 2 parts, and part 1 not there after 0 s"]
     assert parts.waited >= 0.25  # it slept between looks, and gave up
+
+
+def test_a_part_whose_routing_is_not_visible_yet_is_waited_for_and_never_read_without_it(tmp_path):
+    """A part's routing is renamed into place before its rows, but a file system shared between hosts may show the
+    rows first. Its rows name their tables, so the training side waits for the npz with the folder's poll and
+    timeout, and a direct read refuses, instead of training the part without the sampler's routing. A part written
+    before rows named their tables reads as it did."""
+    folder = rd.Folder(tmp_path, poll=0.02, timeout=0.3)
+    d = folder.round(0)
+    rd.write_part(d, 0, [row(0, True), row(1)])
+    npz, held = d / "parts" / "000.npz", tmp_path / "held.npz"
+    os.replace(npz, held)  # the rows visible, their routing not yet
+    with pytest.raises(FileNotFoundError, match=r"rows \[0\] carry routing, and .*000.npz is not there"):
+        rd.read_part(d, 0)
+    rd._write_json(d / "rollout.json", {"policy": "pol-s0000", "parts": 1, "row_counts": {}})
+    (d / "ROLLED").touch()
+    late = threading.Timer(0.1, lambda: os.replace(held, npz))
+    late.start()
+    parts = rd.RoundParts(folder, 0)
+    got = list(parts)
+    late.join()
+    assert [r.routing is None for r in got[0]] == [False, True] and parts.waited >= 0.05
+    assert got[0][0].routing.tolist() == [[[0, 1]], [[2, 3]]]
+    os.replace(npz, held)
+    parts, raised = rd.RoundParts(folder, 0), []
+
+    def read():
+        try:
+            list(parts)
+        except TimeoutError as exc:
+            raised.append(str(exc))
+
+    reader = threading.Thread(target=read, daemon=True)  # bounded: a reader that never gives up fails, not hangs
+    reader.start()
+    reader.join(timeout=10)
+    assert raised == ["round 0: part 0's rows carry routing, and its npz not there after 0 s"]
+    jsonl = d / "parts" / "000.jsonl"  # as written before rows named their tables: row i's "r{i}", when it is there
+    lines = [json.loads(line) for line in jsonl.read_text(encoding="utf-8").splitlines()]
+    jsonl.write_text("".join(json.dumps({k: v for k, v in line.items() if k != "routing"}) + "\n" for line in lines),
+                     encoding="utf-8")
+    assert [r.routing for r in rd.read_part(d, 0)] == [None, None]
+    os.replace(held, npz)
+    assert rd.read_part(d, 0)[0].routing.tolist() == [[[0, 1]], [[2, 3]]]
 
 
 def test_each_side_records_its_settings_and_refuses_a_folder_holding_its_own_earlier_rounds(tmp_path):
@@ -766,6 +830,67 @@ def test_a_run_that_died_resumes_in_its_folder_and_gives_the_rounds_of_one_that_
     curricula = [json.loads((f.round(rounds - 1) / "curriculum.json").read_text(encoding="utf-8"))
                  for f in (again, whole)]
     assert curricula[0] == curricula[1]
+
+
+WINDOWED = ("dropped_groups", "dropped_tries", "dropped_ms")  # the counts only a draw window's rounds have
+
+
+def windowless(recs):
+    """`records` without the counts a draw window adds to rollout.json."""
+    return [{**rec, "rollout.json": {k: v for k, v in rec["rollout.json"].items() if k not in WINDOWED}}
+            for rec in recs]
+
+
+@pytest.mark.parametrize("window", [False, True])
+def test_a_run_recorded_before_the_draw_window_resumes_with_waves_and_one_recorded_with_it_with_its_window(tmp_path,
+                                                                                                            window):
+    """A run recorded before the draw window existed: its sampler's settings have no "window", as a waved sampler's
+    still have none. Its sampling side dies drawing round 2. A sampling side that draws in a window is refused before
+    it writes anything, and one that draws in waves resumes it into the rounds of a run that never stopped. A run
+    recorded with a window (2 x 8 workers tries ahead) is refused waves, and resumes with its window."""
+    rounds, kw, other = 5, {"max_draws": 4}, {"max_draws": 4, "window": not window}
+    kw["window"] = window
+    whole, _, errors = both_sides(tmp_path / "whole", Resuming(), rounds=rounds, sampler_kw=kw)
+    assert errors == []
+    root = tmp_path / "halves"
+    halves, _, errors = both_sides(root, Resuming(), rounds=rounds, die_drawing=3, sampler_kw=kw)
+    assert isinstance(errors[0], KeyError) and halves.failed.startswith("sampling")
+    sampler = json.loads((halves.init / "run.json").read_text(encoding="utf-8"))["sampling"]["sampler"]
+    assert sampler.get("window", "none") == ({"ahead": 16} if window else "none")
+    before = sorted(p.relative_to(root).as_posix() for p in root.rglob("*"))
+    with pytest.raises(ValueError, match=r"sampling settings differ from init/run.json's: \['sampler'\]"):
+        scripted_rollouts(root, halves, sampler_kw=other).run(rounds, resume=True)
+    assert sorted(p.relative_to(root).as_posix() for p in root.rglob("*")) == before  # nothing written
+    again, trained, errors = both_sides(root, Resuming(), rounds=rounds, resume=True, sampler_kw=kw)
+    assert errors == [] and ended_after_their_rounds(again) and [rec["round"] for rec in trained] == [2, 3, 4]
+    got, wanted = records(again, rounds, root), records(whole, rounds, tmp_path / "whole")
+    assert all((WINDOWED[0] in rec["rollout.json"]) is window for rec in got)
+    assert windowless(got) == windowless(wanted)
+    assert [rec["rollout.json"].get("dropped_groups") for rec in got] == [rec["rollout.json"].get(
+        "dropped_groups") for rec in wanted]
+
+
+def test_a_window_that_draws_no_task_ahead_gives_the_rounds_of_waves(tmp_path):
+    """Every group of the scripted environment is mixed, so the first two tasks a round draws are all it keeps. A
+    window with fewer tries ahead than a group has draws no task ahead: each round draws, keeps and trains what waves
+    do (the same parts in the same order, the same steps, the same records but for the window's counts), at every
+    round of a run. With its default 2 x workers tries ahead it draws two tasks more each round and drops them: its
+    first round's parts and records are those of waves still, but the curriculum is told of the tasks drawn ahead."""
+    rounds, runs = 4, {}
+    for name, kw in (("waves", {}), ("no_ahead", {"window": True, "ahead": 1}), ("window", {"window": True})):
+        trainer = FakeTrainer()
+        folder, trained, errors = both_sides(tmp_path / name, trainer, rounds=rounds,
+                                             sampler_kw={"max_draws": 4, **kw})
+        assert errors == [] and len(trained) == rounds and ended_after_their_rounds(folder)
+        runs[name] = (trainer.parts, trainer.steps, records(folder, rounds, tmp_path / name))
+    waves, no_ahead, window = runs["waves"], runs["no_ahead"], runs["window"]
+    assert [rec["rollout.json"]["draws"] for rec in waves[2]] == [2] * rounds
+    assert [rec["rollout.json"]["dropped_groups"] for rec in no_ahead[2]] == [0] * rounds
+    assert no_ahead[:2] == waves[:2] and windowless(no_ahead[2]) == windowless(waves[2])
+    assert [rec["rollout.json"]["draws"] for rec in window[2]] == [4] * rounds
+    assert window[0][0] == waves[0][0] and window[1][0] == waves[1][0]  # the first round's parts and step
+    first = windowless(window[2])[0]
+    assert {**first, "rollout.json": {**first["rollout.json"], "draws": 2}} == windowless(waves[2])[0]
 
 
 @pytest.mark.parametrize("recorded", [True, False])

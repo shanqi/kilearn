@@ -88,6 +88,9 @@ def _routing(rows: Sequence[Row], width: int) -> torch.Tensor | None:
 def pack(rows: Sequence[Row], *, positions: int, seq_len: int | None = None, drop_zero: bool = True) -> list[Batch]:
     """Rows -> forward passes of at most `positions` tokens (rows x width), longest first. Rows whose advantage is zero
     add no gradient and are dropped unless drop_zero is False (the null step keeps them, to measure the mask)."""
+    if isinstance(positions, bool) or not isinstance(positions, int):
+        raise ValueError(f"rows are packed into passes of at most `positions` padded positions, a whole number (a "
+                         f"recipe's batch.positions), not {positions!r}")
     keep = [r for r in rows if r.advantage != 0.0 or not drop_zero]
     if len({r.routing is None for r in keep}) > 1:
         raise ValueError("a step's rows all carry the sampler's routing or none do: it is replayed everywhere or "

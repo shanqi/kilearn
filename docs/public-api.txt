@@ -162,6 +162,7 @@ module kilearn.manifest
   canonical_json: def kilearn.manifest.canonical_json(obj: 'Any') -> 'bytes'
   diff: def kilearn.manifest.diff(expected: 'Mapping[str, Any]', actual: 'Mapping[str, Any]') -> 'list[Mismatch]'
   digest: def kilearn.manifest.digest(manifest: 'Mapping[str, Any]') -> 'str'
+  file_entry: def kilearn.manifest.file_entry(path: 'str | Path') -> 'dict'
   read: def kilearn.manifest.read(artifact_dir: 'str | Path') -> 'dict'
   sha256_bytes: def kilearn.manifest.sha256_bytes(data: 'bytes') -> 'str'
 
@@ -732,6 +733,7 @@ module kilearn_run.data.stream
     .fixed_order(self, n: 'int', *, positions: 'int | None' = None) -> 'list[int]'
     .row(self, row: 'int') -> 'tuple[list[int], list[bool], dict]'
     .step(self, micro_batches: 'int', *, positions: 'int | None' = None, passes: 'int' = 1) -> 'list[Batch]'
+  collate: def kilearn_run.data.stream.collate(rows: 'list[tuple[list[int], list[bool]]]', *, seq_len: 'int | None' = None) -> 'Batch'
   shuffled_labels: def kilearn_run.data.stream.shuffled_labels(batch: 'Batch', *, seed: 'int', step: 'int') -> 'Batch'
 
 module kilearn_run.device
@@ -1088,9 +1090,10 @@ module kilearn_run.rl.groups
     .record(self, task: 'Any', signal: 'Signal', grades: 'Sequence[Grade]', *, step: 'int', failures: 'Sequence[str]') -> 'Any'
   Group: class kilearn_run.rl.groups.Group(object)(task: 'str', family: 'str', status: 'str', tries: 'list[Try]', graduated: 'bool' = False, rewards: 'list[float]' = <factory>, advantages: 'list[float]' = <factory>, rows: 'list[Row]' = <factory>, evolved: 'str | None' = None, problems: 'list[str]' = <factory>, evolved_task: 'Any' = None) -> None
     .passed: property
-  GroupSampler: class kilearn_run.rl.groups.GroupSampler(object)(env: 'Environment', curriculum: 'Curriculum', *, group_size: 'int', groups: 'int', max_draws: 'int | None' = None, infra_retries: 'int' = 2, workers: 'int' = 8, seed: 'int' = 0, signal: 'Callable[[Any, Sequence[Grade]], Signal]' = <function drgrpo>, max_len: 'int' = 24576, routing: 'bool' = False, routing_left_out: 'float' = 0.0, work_dir: 'str | Path' = '.', policy_failure_reward: 'bool' = False)
+  GroupSampler: class kilearn_run.rl.groups.GroupSampler(object)(env: 'Environment', curriculum: 'Curriculum', *, group_size: 'int', groups: 'int', max_draws: 'int | None' = None, infra_retries: 'int' = 2, workers: 'int' = 8, seed: 'int' = 0, signal: 'Callable[[Any, Sequence[Grade]], Signal]' = <function drgrpo>, max_len: 'int' = 24576, routing: 'bool' = False, routing_left_out: 'float' = 0.0, work_dir: 'str | Path' = '.', policy_failure_reward: 'bool' = False, window: 'bool' = False, ahead: 'int | None' = None)
     .collect(self, step: 'int', policy: 'Policy', *, stop: 'threading.Event | None' = None, on_group: 'Callable[[Group], None] | None' = None) -> 'StepTries'
     .settings(self) -> 'dict[str, Any]'
+  SKIPPED: tuple = ('skipped_infra', 'skipped_grade_error', 'corrupt')
   Signal: class kilearn_run.rl.groups.Signal(object)(status: 'str', rewards: 'list[float]', advantages: 'list[float]', contributes: 'bool') -> None
   StepTries: class kilearn_run.rl.groups.StepTries(object)(step: 'int', groups: 'list[Group]' = <factory>, counts: 'dict[str, int]' = <factory>, rows_counts: 'dict[str, int]' = <factory>, corrupt: 'list[str]' = <factory>, seconds: 'float' = 0.0, stopped: 'bool' = False) -> None
     .bump(self, key: 'str', n: 'int' = 1) -> 'None'
@@ -1327,6 +1330,15 @@ module kilearn_run.run.state
   save_train_state: def kilearn_run.run.state.save_train_state(state: 'Mapping', path: 'str | Path') -> 'dict'
   train_state: def kilearn_run.run.state.train_state(session: 'Session', *, step: 'int', run: 'str | Path', data_position: 'Any' = None) -> 'dict'
 
+module kilearn_run.selfcheck
+  CASES: PosixPath
+  SCHEMA: str = 'kilearn-run.selfcheck/1'
+  devices: def kilearn_run.selfcheck.devices(spec: 'str') -> 'tuple[str, ...]'
+  main: def kilearn_run.selfcheck.main(argv: 'Sequence[str] | None' = None) -> 'int'
+  run: def kilearn_run.selfcheck.run(backend: 'str', out: 'str | Path', *, pytest_args: 'Sequence[str]' = ()) -> 'dict'
+
+module kilearn_run.selfcheck.__main__
+
 module kilearn_run.serve
   Call: class kilearn_run.serve.Call(object)(prompt_ids: 'list[int] | None', completion_ids: 'list[int] | None', logprobs: 'list[float] | None', role: 'str' = 'policy', trains: 'bool' = True, completion_mask: 'list[int] | None' = None, model: 'str' = '', served_model: 'str' = '', version: 'str' = '', finish: 'str | None' = None, sampling: 'dict[str, Any]' = <factory>, routed_experts: 'Any' = None, usage: 'dict[str, int]' = <factory>, seconds: 'float' = 0.0) -> None
     .from_json(cls, data: 'Mapping[str, Any]') -> "'Call'": classmethod
@@ -1515,16 +1527,18 @@ module kilearn_run.testing.rl
     .add(self, rows)
     .discard(self)
     .finish(self, *, lr, counts=None)
-  LocalServer: class kilearn_run.testing.rl.LocalServer(object)(loaded, params, tokenizer_dir: 'Path', *, name: 'str')
+  LocalServer: class kilearn_run.testing.rl.LocalServer(object)(loaded, params, tokenizer_dir: 'Path', *, name: 'str', precision: 'str' = 'fp32')
     .base_url: property
     .close(self) -> 'None'
     .complete(self, body: 'dict') -> 'dict'
+    .device: property
+    .last_logits(self, ids: 'list[int]') -> 'torch.Tensor'
     .models(self) -> 'list[str]'
     .render(self, messages) -> 'list[int]'
   Refused: class kilearn_run.testing.rl.Refused(RuntimeError)
   ScriptedTask: class kilearn_run.testing.rl.ScriptedTask(object)(i)
   WordTask: class kilearn_run.testing.rl.WordTask(object)(id: 'str', prompt: 'str', family: 'str', behavior: 'str' = 'first-word', difficulty: 'str' = 'easy') -> None
-  WordsRun: class kilearn_run.testing.rl.WordsRun(object)(root, recipe, tokenizer_dir, records_dir, *, devices=('cpu',), trainer_kw=None, curriculum_kw=None, sampler_kw=None, slow: 'float' = 0.0, publish=None, dies: 'str | None' = None, at: 'int' = 2)
+  WordsRun: class kilearn_run.testing.rl.WordsRun(object)(root, recipe, tokenizer_dir, records_dir, *, devices=('cpu',), trainer_kw=None, curriculum_kw=None, sampler_kw=None, slow: 'float' = 0.0, publish=None, dies: 'str | None' = None, at: 'int' = 2, server_device: 'str' = 'cpu')
     .close(self) -> 'None'
     .p_pass(self, name: 'str') -> 'float'
     .train(self, rounds: 'int', *, lr: 'float', resume: 'bool' = False, **train) -> 'list[dict]'
@@ -1534,4 +1548,4 @@ module kilearn_run.testing.rl
   scripted_env: def kilearn_run.testing.rl.scripted_env(calls_for) -> 'types.ModuleType'
   scripted_rollouts: def kilearn_run.testing.rl.scripted_rollouts(root, folder, curriculum=None, *, sampler_kw=None, rollouts_kw=None)
   words_env: def kilearn_run.testing.rl.words_env(max_tokens: 'int' = 1, passing=range(0, 20)) -> 'types.ModuleType'
-  words_recipe: def kilearn_run.testing.rl.words_recipe(root, word_tokenizer, *, base=None, replicas: 'int' = 1)
+  words_recipe: def kilearn_run.testing.rl.words_recipe(root, word_tokenizer, *, base=None, replicas: 'int' = 1, precision: 'str' = 'fp32')

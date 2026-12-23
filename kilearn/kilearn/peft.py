@@ -24,10 +24,12 @@ trains (a multimodal release puts the text layers one level deeper, say). This m
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
 import shutil
+import sys
 import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -124,12 +126,36 @@ def _check_dtype(path: Path, dtype: str, expected: int | None) -> dict[str, int]
     return counts
 
 
+def _exchange(a: Path, b: Path) -> bool:
+    """Exchange paths `a` and `b` in one step: renameat2's RENAME_EXCHANGE on Linux, renamex_np's RENAME_SWAP on
+    macOS (both flag 2). False, with nothing moved, where the C library or the file system has no such call."""
+    import ctypes
+
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        if sys.platform == "darwin":
+            call, args = libc.renamex_np, (os.fsencode(a), os.fsencode(b), ctypes.c_uint(2))
+        elif sys.platform.startswith("linux"):  # -100: AT_FDCWD
+            call, args = libc.renameat2, (-100, os.fsencode(a), -100, os.fsencode(b), ctypes.c_uint(2))
+        else:
+            return False
+    except (OSError, AttributeError):
+        return False
+    if call(*args) == 0:
+        return True
+    err = ctypes.get_errno()
+    if err in (errno.EINVAL, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP):
+        return False
+    raise OSError(err, os.strerror(err), str(a), None, str(b))
+
+
 def save(tensors: Mapping[str, torch.Tensor], config: Mapping[str, Any], out_dir: str | Path, *,
          dtype: str = "bf16", metadata: Mapping[str, str] | None = None,
          expected_tensors: int | None = None) -> dict[str, Any]:
     """Write a PEFT folder: `tensors` (write) and `config` as adapter_config.json (indented, keys sorted), built in a
-    folder beside `out_dir` and swapped in whole. `expected_tensors`, when given, is the count the file must hold.
-    Returns where it went with write's record and the file's tensors by stored dtype."""
+    folder beside `out_dir` and swapped in whole: in one step where the system and the file system exchange two paths
+    (Linux, macOS), else by two renames, between which `out_dir` is briefly absent. `expected_tensors`, when given, is
+    the count the file must hold. Returns where it went with write's record and the file's tensors by stored dtype."""
     out_dir = Path(out_dir)
     out_dir.parent.mkdir(parents=True, exist_ok=True)
     tmp = Path(tempfile.mkdtemp(prefix=f".{out_dir.name}.tmp.", dir=str(out_dir.parent)))
@@ -137,7 +163,9 @@ def save(tensors: Mapping[str, torch.Tensor], config: Mapping[str, Any], out_dir
         written = write(tensors, tmp / WEIGHTS_FILE, dtype=dtype, metadata=metadata)
         dtypes = _check_dtype(tmp / WEIGHTS_FILE, dtype, expected_tensors)
         (tmp / CONFIG_FILE).write_text(json.dumps(dict(config), indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        if out_dir.exists():
+        if out_dir.exists() and _exchange(tmp, out_dir):  # the new folder in and the old one at tmp, in one step
+            shutil.rmtree(tmp, ignore_errors=True)
+        elif out_dir.exists():
             old = Path(tempfile.mkdtemp(prefix=f".{out_dir.name}.old.", dir=str(out_dir.parent)))
             old.rmdir()
             os.replace(out_dir, old)
