@@ -286,6 +286,16 @@ to draw from how their groups went. Each of these modules' docstrings says how. 
 that imports torch, so the sampling side runs without a training stack. The trainer and the rows were
 `kilearn_run.stages.rollout` and `kilearn_run.stages.rows`, which still export the names they did.
 
+A step draws its tasks in waves by default: each wave's tries all end before the next wave is drawn.
+`GroupSampler(window=True)` draws them in a sliding window instead, so the workers do not wait on a wave's slowest
+try.
+- It holds a task for each mixed group the step still lacks and, past them, at most `ahead` tries (2 x `workers` by
+  default) of tasks the step may not need. It draws more as each group settles.
+- What it draws and keeps depends on the groups' outcomes in draw order, never on timing.
+- Each round's record counts what it drew and dropped: `dropped_groups`, `dropped_tries` and `dropped_ms`.
+- The sampler's settings record "window" only when it is on. So a run recorded before the window existed resumes with
+  waves, and is refused a window.
+
 `rl.trainer` is one policy step on rollouts: `Row` (ids, the sampled positions, the sampler's log-probabilities,
 a reward and an advantage), `collate` and `pack` into kilearn batches, and `RLTrainer`, which keeps the base loaded and one
 LoRA adapter with its optimizer across rounds. Turning a rollout system's own records into rows is the caller's. Its

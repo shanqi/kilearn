@@ -768,6 +768,67 @@ def test_a_run_that_died_resumes_in_its_folder_and_gives_the_rounds_of_one_that_
     assert curricula[0] == curricula[1]
 
 
+WINDOWED = ("dropped_groups", "dropped_tries", "dropped_ms")  # the counts only a draw window's rounds have
+
+
+def windowless(recs):
+    """`records` without the counts a draw window adds to rollout.json."""
+    return [{**rec, "rollout.json": {k: v for k, v in rec["rollout.json"].items() if k not in WINDOWED}}
+            for rec in recs]
+
+
+@pytest.mark.parametrize("window", [False, True])
+def test_a_run_recorded_before_the_draw_window_resumes_with_waves_and_one_recorded_with_it_with_its_window(tmp_path,
+                                                                                                            window):
+    """A run recorded before the draw window existed: its sampler's settings have no "window", as a waved sampler's
+    still have none. Its sampling side dies drawing round 2. A sampling side that draws in a window is refused before
+    it writes anything, and one that draws in waves resumes it into the rounds of a run that never stopped. A run
+    recorded with a window (2 x 8 workers tries ahead) is refused waves, and resumes with its window."""
+    rounds, kw, other = 5, {"max_draws": 4}, {"max_draws": 4, "window": not window}
+    kw["window"] = window
+    whole, _, errors = both_sides(tmp_path / "whole", Resuming(), rounds=rounds, sampler_kw=kw)
+    assert errors == []
+    root = tmp_path / "halves"
+    halves, _, errors = both_sides(root, Resuming(), rounds=rounds, die_drawing=3, sampler_kw=kw)
+    assert isinstance(errors[0], KeyError) and halves.failed.startswith("sampling")
+    sampler = json.loads((halves.init / "run.json").read_text(encoding="utf-8"))["sampling"]["sampler"]
+    assert sampler.get("window", "none") == ({"ahead": 16} if window else "none")
+    before = sorted(p.relative_to(root).as_posix() for p in root.rglob("*"))
+    with pytest.raises(ValueError, match=r"sampling settings differ from init/run.json's: \['sampler'\]"):
+        scripted_rollouts(root, halves, sampler_kw=other).run(rounds, resume=True)
+    assert sorted(p.relative_to(root).as_posix() for p in root.rglob("*")) == before  # nothing written
+    again, trained, errors = both_sides(root, Resuming(), rounds=rounds, resume=True, sampler_kw=kw)
+    assert errors == [] and ended_after_their_rounds(again) and [rec["round"] for rec in trained] == [2, 3, 4]
+    got, wanted = records(again, rounds, root), records(whole, rounds, tmp_path / "whole")
+    assert all((WINDOWED[0] in rec["rollout.json"]) is window for rec in got)
+    assert windowless(got) == windowless(wanted)
+    assert [rec["rollout.json"].get("dropped_groups") for rec in got] == [rec["rollout.json"].get(
+        "dropped_groups") for rec in wanted]
+
+
+def test_a_window_that_draws_no_task_ahead_gives_the_rounds_of_waves(tmp_path):
+    """Every group of the scripted environment is mixed, so the first two tasks a round draws are all it keeps. A
+    window with fewer tries ahead than a group has draws no task ahead: each round draws, keeps and trains what waves
+    do (the same parts in the same order, the same steps, the same records but for the window's counts), at every
+    round of a run. With its default 2 x workers tries ahead it draws two tasks more each round and drops them: its
+    first round's parts and records are those of waves still, but the curriculum is told of the tasks drawn ahead."""
+    rounds, runs = 4, {}
+    for name, kw in (("waves", {}), ("no_ahead", {"window": True, "ahead": 1}), ("window", {"window": True})):
+        trainer = FakeTrainer()
+        folder, trained, errors = both_sides(tmp_path / name, trainer, rounds=rounds,
+                                             sampler_kw={"max_draws": 4, **kw})
+        assert errors == [] and len(trained) == rounds and ended_after_their_rounds(folder)
+        runs[name] = (trainer.parts, trainer.steps, records(folder, rounds, tmp_path / name))
+    waves, no_ahead, window = runs["waves"], runs["no_ahead"], runs["window"]
+    assert [rec["rollout.json"]["draws"] for rec in waves[2]] == [2] * rounds
+    assert [rec["rollout.json"]["dropped_groups"] for rec in no_ahead[2]] == [0] * rounds
+    assert no_ahead[:2] == waves[:2] and windowless(no_ahead[2]) == windowless(waves[2])
+    assert [rec["rollout.json"]["draws"] for rec in window[2]] == [4] * rounds
+    assert window[0][0] == waves[0][0] and window[1][0] == waves[1][0]  # the first round's parts and step
+    first = windowless(window[2])[0]
+    assert {**first, "rollout.json": {**first["rollout.json"], "draws": 2}} == windowless(waves[2])[0]
+
+
 @pytest.mark.parametrize("recorded", [True, False])
 def test_each_side_records_what_it_ran_on_and_a_resume_on_other_software_records_its_own(tmp_path, monkeypatch,
                                                                                         recorded):
