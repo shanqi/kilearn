@@ -14,7 +14,8 @@ pytest over `kilearn/tests`, `cloud/tests`, `run/tests` and `tools/tests` (`pyte
 GPU, no model weights, no dataset and no network: the models are tiny random ones with the real architectures, and
 the tokenizers and configurations it reads are fixtures in the repository. A gate's test feeds it a known-bad input
 that must be refused, beside the good one that must pass. `PYTEST_ARGS="--part N/M"` runs one part of the suite, split
-by test file (`tools/t0_halves.py`); the parts together run every test. The suite also compares the packages' public
+by test file (`tools/t0_halves.py`); the parts together run every test. A test that writes into kilearn's own support
+records fails, and so does the run (`tools/records_guard.py`). The suite also compares the packages' public
 names with the committed snapshot `docs/public-api.txt` (`make api` rewrites it, [PUBLIC-API.md](docs/PUBLIC-API.md)).
 
 ## Installed packages and built wheels

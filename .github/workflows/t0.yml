@@ -26,7 +26,8 @@
 # `tests` runs on a pull request that ships nothing else but adds or changes test files (test_*.py under kilearn/tests,
 # cloud/tests or run/tests): one job builds the wheels and runs just those files against them
 # (verify_installation.py --file), since a test can fail only there: one that reads a checkout file through a package's
-# path passes from the checkout and fails against the wheels. A conftest.py, or a file t0_halves.py spreads over the parts by case,
+# path passes from the checkout and fails against the wheels. A conftest.py or tools/records_guard.py (the conftests
+# load it into every test), or a file t0_halves.py spreads over the parts by case,
 # turns `packages` on instead: one job could not hold every test they touch in its twenty minutes.
 #
 # torch comes from the PyTorch CPU index so the runner does not download the CUDA build; the pin compares as a

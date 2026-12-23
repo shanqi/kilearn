@@ -143,11 +143,12 @@ def test_negative_control_what_is_not_a_test_file_to_run_is_not_listed(line):
 @pytest.mark.parametrize("line, why", [
     ("M\tkilearn/tests/conftest.py", "a conftest, every test it governs"),
     ("M\tconftest.py", "a conftest, every test it governs"),
+    ("M\ttools/records_guard.py", "the records guard, every test it governs"),
     ("M\tkilearn/tests/test_w2_pilot.py", "a test file spread over the parts by case"),
 ])
 def test_a_conftest_or_a_file_split_by_case_runs_the_whole_wheels_job(line, why):
-    """Neither fits one job's twenty minutes: a conftest governs every test below it, and a BY_CASE file is nearly
-    a part by itself (tools/t0_halves.py)."""
+    """None fits one job's twenty minutes: a conftest governs every test below it, and so does the records guard the
+    conftests load; a BY_CASE file is nearly a part by itself (tools/t0_halves.py)."""
     assert ws.reasons([line]) == [f"{line.split(chr(9))[0][0]} {line.split(chr(9))[-1]}: {why}"]
 
 

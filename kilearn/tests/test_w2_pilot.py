@@ -60,7 +60,7 @@ def files(tmp_path_factory):
 @pytest.fixture
 def ternary(tmp_path, monkeypatch):
     """A published ternary model for a small teacher: a GGUF file folded in blocks of 128, and the two contracts of
-    that block width with support records gated into a records folder of this test's own."""
+    that block width with support records gated into a records folder of this test's own (`records`)."""
     records = tmp_path / "support"
     shutil.copytree(onboard.RECORDS, records)
     with kilearn_records(records):
@@ -76,7 +76,7 @@ def ternary(tmp_path, monkeypatch):
                                    linear_value_head_dim=32, linear_num_key_heads=2, linear_num_value_heads=4)
         teacher = _teacher(tmp_path / "teacher", config, steps=10)
         write_ternary_gguf(tmp_path / "ternary.gguf", teacher)
-        paths = {"teacher": tmp_path / "teacher", "gguf": tmp_path / "ternary.gguf",
+        paths = {"teacher": tmp_path / "teacher", "gguf": tmp_path / "ternary.gguf", "records": records,
                  "rows": _rows(tmp_path / "train.safetensors", 16, 64, 1), "held_out": _rows(tmp_path / "held.safetensors", 8, 64, 2)}
         for name in ("rows", "held_out"):
             paths[f"{name}_targets"] = tmp_path / f"{name}.teacher.safetensors"
@@ -143,13 +143,14 @@ def test_the_correlations_of_the_probe_are_pearsons_and_the_one_its_signs_imply(
 
 @pytest.fixture
 def ternary_offsets(ternary, tmp_path, monkeypatch):
-    """`ternary` with the offset contracts of its block width, 1 and 4 bits, gated into its records."""
+    """`ternary` with the offset contracts of its block width, 1 and 4 bits, gated into its records folder, named: not
+    through `onboard.RECORDS`, which is that folder only while `ternary`'s redirect holds."""
     checkpoint = tmp_path / "tiny"
     for bits in (1, 4):
         name = f"w2m{bits}-h128s-v4-fp32"
         monkeypatch.setitem(kp.CONTRACTS, name, kp.Contract(torch.float32, None, tables=w2.V4,
                                                             w2=w2.Scheme("w2", "signed-fwht128", True, offset_bits=bits)))
-        assert onboard.gate(checkpoint, name, source=onboard_cli.TINY_SOURCE, records=onboard.RECORDS)["passed"]
+        assert onboard.gate(checkpoint, name, source=onboard_cli.TINY_SOURCE, records=ternary["records"])["passed"]
     return ternary
 
 
