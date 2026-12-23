@@ -123,6 +123,10 @@ def _cached(out: Path, expected: int, keep_episodes: bool, run: Mapping[str, Any
         return None
     summary = json.loads(path.read_text(encoding="utf-8"))
     differ = _differ(summary, run)
+    unrecorded = [d.removesuffix(" (unrecorded)") for d in differ if d.endswith(" (unrecorded)")]
+    if differ and len(unrecorded) == len(differ):
+        raise RuntimeError(f"{path} does not record its run ({', '.join(unrecorded)} unrecorded, as an older probe "
+                           "saved it), so it may be another run's: move it aside or score under another label")
     if differ:
         raise RuntimeError(f"{path} is the summary of another run ({', '.join(differ)} differ): this run would be "
                            "given its numbers; move it aside or score under another label")

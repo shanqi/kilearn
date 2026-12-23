@@ -265,7 +265,7 @@ def test_a_summary_that_does_not_record_its_run_is_refused(adapter, tmp_path):
     for name in ("task_keys", "identity", "keep_episodes"):
         del old[name]
     path.write_text(json.dumps(old), encoding="utf-8")
-    with pytest.raises(RuntimeError, match="task_keys \\(unrecorded\\), identity \\(unrecorded\\) differ"):
+    with pytest.raises(RuntimeError, match="does not record its run \\(task_keys, identity unrecorded, as an older"):
         ep.score(env, TASKS, FakeServer(), adapter, label="c", out_dir=tmp_path, samples=2, log=lambda _: None)
     assert sum(env.runs.values()) == 6
 
