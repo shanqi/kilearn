@@ -11,11 +11,11 @@ installed, kilearn_run from this checkout, and kilearn-run's tests, side by side
 refuses a run that would import kilearn_run from anywhere else. Every entry is (label, path under run/, old text,
 new text), and the old text occurs exactly once (tools/tests/test_mutation_registry.py).
 
-`--t1 DEVICE` checks the device tier's registry instead (`T1`; on a CUDA card `T1_CUDA` too): defects the tier
-(kilearn_run/selfcheck/t1) catches on an accelerator and the suite on the CPU cannot, since there a tensor made on the
-CPU is already where it is used. Its paths are under the staged project: `kilearn/...` is kilearn's package,
-`kilearn_run/...` kilearn-run's (`source`). Each mutant runs the whole tier on DEVICE, so a run takes the tier's time
-once per entry.
+`--t1 DEVICE` checks the device tier's registry instead (`T1`; on a CUDA card `T1_CUDA` too, on MPS `T1_MPS`, as
+`t1_mutations` picks them): defects the tier (kilearn_run/selfcheck/t1) catches on an accelerator and the suite on the
+CPU cannot, since there a tensor made on the CPU is already where it is used. Its paths are under the staged project:
+`kilearn/...` is kilearn's package, `kilearn_run/...` kilearn-run's (`source`). Each mutant runs the whole tier on
+DEVICE, so a run takes the tier's time once per entry.
 """
 
 from __future__ import annotations
@@ -1200,6 +1200,12 @@ T1_CUDA = [
     ("t1 cuda: the process's current card is not reported", TORCH,
      '            facts["current_device"] = torch.cuda.current_device()', '            facts["current_device"] = 0'),
 ]
+# Caught only on MPS (`--t1 mps`): torch's own defects there, which kilearn steps around. On a CUDA card or the CPU the
+# changed line computes the same values, so the mutant would survive there.
+T1_MPS = [
+    ("t1 mps: a tensor reaches the host in float64 in one move and cast, wrong on MPS (torch 2.14)",
+     "kilearn/w2/codec.py", "    return t.cpu().to(torch.float64)\n", "    return t.to(\"cpu\", torch.float64)\n"),
+]
 
 
 def source(rel: str) -> Path:
@@ -1234,6 +1240,11 @@ def run(mutations=MUTATIONS, *, pytest_args: tuple[str, ...] = (), log_dir: Path
         return mc.run(stage(Path(directory)), mutations, pytest_args=pytest_args, log_dir=log_dir, timeout=timeout)
 
 
+def t1_mutations(device: str) -> list[tuple[str, str, str, str]]:
+    """The device tier's registry for `device`: `T1` everywhere, `T1_CUDA` on a CUDA card, `T1_MPS` on MPS."""
+    return T1 + (T1_CUDA if device.startswith("cuda") else []) + (T1_MPS if device.startswith("mps") else [])
+
+
 def t1_pytest_args(device: str) -> tuple[str, ...]:
     """The device tier on `device`, in the staged project: its own pytest.ini, and the staged conftest still loaded."""
     cases = "kilearn_run/selfcheck/t1"
@@ -1249,9 +1260,8 @@ def main(argv=None) -> int:
     if pytest_args[:1] == ["--"]:
         pytest_args = pytest_args[1:]
     if args.t1:
-        mutations = T1 + (T1_CUDA if args.t1.startswith("cuda") else [])
-        return run(mutations, pytest_args=t1_pytest_args(args.t1) + tuple(pytest_args), log_dir=args.log_dir,
-                   timeout=args.timeout)
+        return run(t1_mutations(args.t1), pytest_args=t1_pytest_args(args.t1) + tuple(pytest_args),
+                   log_dir=args.log_dir, timeout=args.timeout)
     return run(pytest_args=tuple(pytest_args), log_dir=args.log_dir, timeout=args.timeout)
 
 
