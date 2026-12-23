@@ -885,9 +885,13 @@ def rollouts(student: nn.Module, precision: str, teacher: nn.Module, teacher_pre
              picks: Sequence[int], *, stage: str, samples: int, max_new_tokens: int, eos_token_id: int | Sequence[int] | None,
              seed: int, coef: float = 1.0, anchor: float = 0.0, k: int = 128, temperature: float = 1.0,
              reward: Reward | None = None, shuffle_rewards: bool = False,
-             stop_loops: bool = False, staging: dict | None = None) -> tuple[list[ks.Batch], dict]:
+             stop_loops: bool = False, staging: dict | None = None, sampler=None) -> tuple[list[ks.Batch], dict]:
     """One step's data: for each picked prompt, a group of `samples` continuations by the student with their
     advantages (and, with `anchor`, the teacher's targets on them), and what was seen while making them.
+
+    `sampler` writes the continuations in place of the student's own sampler (`_write`), with its arguments: a
+    scorer's, which reads the rows a serving engine wrote (`served.ServedSampler`). Rows it hands over with a
+    `student_logprobs` field were read by the student already; opd takes that read rather than make it again.
 
     opd: the advantage of a token is −coef·(log π_student − log π_teacher), both read from a teacher-forced forward of
     the finished text, so a teacher that is the student gives exactly zero. rl: the advantage of a row is its reward
@@ -897,8 +901,8 @@ def rollouts(student: nn.Module, precision: str, teacher: nn.Module, teacher_pre
         raise ValueError("the stage is opd, which takes no reward, or rl, which takes one")
     device, teacher_device = next(student.parameters()).device, next(teacher.parameters()).device
     groups, rewards, gap, tokens, ended, halted = [], [], 0.0, 0, 0, 0
-    written = _write(student, prompts, picks, samples, max_new_tokens, staging, seed=seed, precision=precision,
-                     eos_token_id=eos_token_id, stop_loops=stop_loops)
+    written = (sampler or _write)(student, prompts, picks, samples, max_new_tokens, staging, seed=seed, precision=precision,
+                                  eos_token_id=eos_token_id, stop_loops=stop_loops)
     wrote_by = [responses(batch, eos_token_id) for batch in written]
     if stage == "rl":  # the whole step's continuations to the checker at once, where it can take them so
         rewards = [torch.tensor(given, dtype=torch.float32)
@@ -909,7 +913,7 @@ def rollouts(student: nn.Module, precision: str, teacher: nn.Module, teacher_pre
         halted += halted_rows(wrote, _limit_of(index, max_new_tokens, staging))
         fields = dict(batch.fields)
         if stage == "opd":
-            ours = read_logprobs(student, precision, batch)
+            ours = fields["student_logprobs"] if "student_logprobs" in fields else read_logprobs(student, precision, batch)
             theirs = read_logprobs(teacher, teacher_precision, _moved(batch, teacher_device)).to(device)
             fields["advantages"] = ka.opd(ours, theirs, batch.loss_mask, coef)
             # Kept beside the advantage they make: a step's file carries them, so that a trainer whose student has
@@ -940,17 +944,19 @@ def rollouts(student: nn.Module, precision: str, teacher: nn.Module, teacher_pre
 @torch.no_grad()
 def evaluate(student: nn.Module, precision: str, teacher: nn.Module, teacher_precision: str, prompts: Prompts, *,
              count: int, samples: int, max_new_tokens: int, eos_token_id: int | Sequence[int] | None, reward: Reward | None,
-             stop_loops: bool = False, staging: dict | None = None) -> dict:
+             stop_loops: bool = False, staging: dict | None = None, sampler=None) -> dict:
     """The first `count` held-out prompts, each continued `samples` times with its own fixed seed: the reverse KL to
     the teacher over the written tokens with its standard error over prompts, the mean reward with its error, the
-    share of continuations that end before the limit and the mean number of tokens written."""
+    share of continuations that end before the limit and the mean number of tokens written. `sampler`: as in
+    `rollouts`."""
     device = next(student.parameters()).device
     count = min(count, len(prompts.ids))
     kl, tokens, rewards, ended, halted = torch.zeros(count, dtype=torch.float64), torch.zeros(count, dtype=torch.float64), [], 0, 0
     written = []
     for at in range(0, count, EVAL_TOGETHER):  # the same prompts together with the same seed at every evaluation
-        written += _write(student, prompts, range(at, min(at + EVAL_TOGETHER, count)), samples, max_new_tokens, staging,
-                          seed=EVAL_SEED + at, precision=precision, eos_token_id=eos_token_id, stop_loops=stop_loops)
+        written += (sampler or _write)(student, prompts, range(at, min(at + EVAL_TOGETHER, count)), samples, max_new_tokens,
+                                       staging, seed=EVAL_SEED + at, precision=precision, eos_token_id=eos_token_id,
+                                       stop_loops=stop_loops)
     wrote_by = [responses(batch, eos_token_id) for batch in written]
     for i, (batch, wrote) in enumerate(zip(written, wrote_by)):
         total, n = reverse_kl(student, precision, teacher, teacher_precision, batch)
@@ -1216,7 +1222,12 @@ def write(args, reward: Reward | None = None) -> list[dict]:
     k-th on, is writer (s·K + k) mod `--writers`'s, in a file of its own with a seed of its own. With K times
     `--refresh` writers, every writer writes one part a round, so a round is `--refresh` steps where it would be
     as many steps as there are writers: the student a reply is written by is that much fresher, and a round is
-    no shorter than its longest reply takes."""
+    no shorter than its longest reply takes.
+
+    With `--served` the writer is a scorer: a serving engine wrote the rows (`served.serve`, the engine side), and
+    each part's replies are read from `served/` in place of being written here (`served.ServedSampler`); everything
+    after the writing is as above, and the step's file is the file a writer writes. The engine's log-probabilities
+    against the student's, over the part's tokens, go into the part's record (`engine_*` in `seen`)."""
     if args.stage == "rl" and reward is None:
         reward = answer_key
     if args.stage == "opd" and (reward is not None or args.shuffle_rewards):
@@ -1263,6 +1274,23 @@ def write(args, reward: Reward | None = None) -> list[dict]:
         raise ValueError(f"{folder} is a run under other settings than this writer's")
     model = precision = None
     loaded, read = None, set()
+    serving = bool(getattr(args, "served", False))
+    if serving:
+        from kilearn.w2 import served  # the engine side's files: imported where they are read
+
+    def served_held(version: int):
+        if not serving:
+            return None
+        return served.ServedSampler(served.held_file(folder, version), wait_minutes=args.wait_minutes,
+                                    expect={"version": version, "held": True, "settings": json.loads(json.dumps(under)),
+                                            "student": student})
+
+    def served_part(step: int, part: int, version: int):
+        if not serving:
+            return None
+        return served.ServedSampler(served.replies_file(folder, step, part), wait_minutes=args.wait_minutes,
+                                    expect={"version": version, "step": step, "part": part, "parts": parts,
+                                            "settings": json.loads(json.dumps(under)), "student": student})
 
     def load(version: int) -> None:
         """Hold student version `version` in place of the one held (never two: a 27B fills its card), and, as
@@ -1292,10 +1320,12 @@ def write(args, reward: Reward | None = None) -> list[dict]:
         if args.writer == 0 and version not in read and read_here(args, version):  # one writer reads; the others only write
             read.add(version)
             clock = time.monotonic()
+            sampler = served_held(version)
             scores = evaluate(model, precision, teacher, teacher_precision, held, count=args.eval_prompts,
                               samples=args.eval_samples, max_new_tokens=args.max_new_tokens, eos_token_id=args.eos,
-                              reward=reward, stop_loops=args.stop_loops, staging=staging_of(args, held))
+                              reward=reward, stop_loops=args.stop_loops, staging=staging_of(args, held), sampler=sampler)
             emit({"event": "eval", "step": version, "held_out": scores, "eval_seconds": round(time.monotonic() - clock, 3),
+                  **(_engine_line(sampler.stats) if sampler is not None else {}),
                   **distill.memory(args.device), "seconds": round(time.monotonic() - began, 3)})
 
     for start in range(0, args.steps, args.refresh):
@@ -1310,15 +1340,19 @@ def write(args, reward: Reward | None = None) -> list[dict]:
             if (step * parts + part) % args.writers != args.writer or path.exists():
                 continue
             clock = time.monotonic()
+            sampler = served_part(step, part, version)
             groups, seen = rollouts(model, precision, teacher, teacher_precision, prompts, _picks(prompts, args, step)[part::parts],
                                     stage=args.stage, samples=args.samples, max_new_tokens=args.max_new_tokens,
                                     eos_token_id=args.eos, seed=part_seed(args, step, part), coef=args.coef, anchor=args.anchor,
                                     k=args.k, temperature=args.temperature, reward=reward, shuffle_rewards=args.shuffle_rewards,
-                                    stop_loops=args.stop_loops, staging=staging_of(args, prompts))
+                                    stop_loops=args.stop_loops, staging=staging_of(args, prompts), sampler=sampler)
+            if sampler is not None:  # what the engine drew with, against the student's read: summed over a step's parts
+                seen = {**seen, **{name: value for name, value in sampler.stats.items()
+                                   if name not in ("engine_largest", "engine_seconds")}}
             shared = {"part": part, "parts": parts} if parts > 1 else {}
             write_step(path, groups, seen, {"step": step, "version": version, "settings": under, "student": student, **shared})
             emit({"event": "written", "step": step, **shared, "version": version, **seen,
-                  "seconds": round(time.monotonic() - clock, 3)})
+                  **(_engine_line(sampler.stats) if sampler is not None else {}), "seconds": round(time.monotonic() - clock, 3)})
     if args.writer == 0:  # the versions no round was written from are read too, the run's end among them
         for version in versions(args.steps, args.refresh):
             gone = version and not version_folder(folder, version).exists() and any(
@@ -1328,6 +1362,15 @@ def write(args, reward: Reward | None = None) -> list[dict]:
     model = None
     emit({"event": "end", "steps": args.steps, "seconds": round(time.monotonic() - began, 3)})
     return records
+
+
+def _engine_line(stats: dict) -> dict:
+    """A scorer's line on how far the engine's text is from the student's: over the tokens whose engine probability
+    is known, the mean of log p_engine − log p_student (an estimate of KL(engine ‖ student) at the drawn tokens), its
+    mean absolute value and its largest."""
+    n = stats["engine_tokens"]
+    return {"engine_kl": stats["engine_gap"] / n if n else None, "engine_abs_gap": stats["engine_abs"] / n if n else None,
+            "engine_largest_gap": stats["engine_largest"], "engine_other_end": stats["engine_other_end"]}
 
 
 def train(args, reward: Reward | None = None) -> list[dict]:
@@ -1362,6 +1405,11 @@ def _train(args, reward: Reward | None, opened: contextlib.ExitStack) -> list[di
     end_ids(args.eos)
     rollouts_dir = Path(args.rollouts) if getattr(args, "rollouts", None) else None
     meshed = bool(getattr(args, "mesh", False))
+    if getattr(args, "serve", False):
+        from kilearn.w2 import served
+        return served.serve(args)
+    if getattr(args, "served", False) and not getattr(args, "write", False):
+        raise ValueError("--served is a writer's (--write): it scores the rows a serving engine wrote")
     if getattr(args, "write", False):
         return write(args, reward)
     if meshed and rollouts_dir is None:
@@ -1818,6 +1866,27 @@ def parser() -> argparse.ArgumentParser:
         r.add_argument("--write", action="store_true",
                        help="this process is a writer: it holds the student whole and the teacher, and writes the steps' files")
         r.add_argument("--writer", type=int, default=0, help="which writer this is")
+        r.add_argument("--served", action="store_true",
+                       help="with --write: a serving engine writes the rows (--serve), this writer scores them: it "
+                            "reads its parts' replies, reads them with the student and the teacher, and writes the "
+                            "step files as a writer does")
+        r.add_argument("--serve", action="store_true",
+                       help="this process is the engine side: for each round it puts the round's student version on "
+                            "the servers (--reload) and sends them every row of the round's parts, writing each part's "
+                            "replies for the --served writers. It holds no model")
+        r.add_argument("--servers", nargs="+", default=None, metavar="URL", help="--serve: the engine servers' base URLs")
+        r.add_argument("--engine", choices=("llama", "openai"), default="openai",
+                       help="--serve: what the servers speak: llama-server's /completion or an OpenAI-compatible "
+                            "/v1/completions (vLLM)")
+        r.add_argument("--engine-slots", type=int, default=32, metavar="N", help="--serve: requests at once a server")
+        r.add_argument("--engine-timeout", type=float, default=7200.0, metavar="SECONDS",
+                       help="--serve: how long one request may take")
+        r.add_argument("--serve-order", choices=("limit", "step"), default="limit",
+                       help="--serve: send a round's rows longest limits first (limit), or its first step first (step)")
+        r.add_argument("--reload", default=None, metavar="COMMAND",
+                       help="--serve: a shell command that puts a student version on the servers: run with "
+                            "KILN_VERSION, KILN_VERSION_DIR (the start student, or a published version) and "
+                            "KILN_SERVED_NAME in its environment; the servers then serve it under that name")
         r.add_argument("--writers", type=int, default=1, help="how many writers share the steps")
         r.add_argument("--wait-minutes", type=float, default=60.0,
                        help="how long a trainer waits for a step's file, or a writer for a version, before it gives up")

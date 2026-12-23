@@ -1966,41 +1966,43 @@ def rebuild_tables(model: nn.Module, embedding: str, head: str, scheme: Scheme =
 
 
 @torch.no_grad()
-def dense_weight(module: W2Linear) -> torch.Tensor:
+def dense_weight(module: W2Linear, on: str | torch.device | None = None) -> torch.Tensor:
     """The fp32 weight [out, in] of the plain linear that computes what the module computes: the hard weight taken
     back to the module's own input, row by row — `(ŵ·H)·D`, the inverse of the rotation the forward applies to the
     activation — and cut to the input width, since the columns past it only ever multiply the zero padding.
     Without a transform it is the hard weight itself. Under one, its values are sums of grid values and no
     longer on the grid: equal as a function to fp32 rounding, not the two-bit weight in another layout. The sums
     are taken in float64 on the host and rounded to fp32 once, not once a stage. A linear with butterfly angles
-    is taken back by its own rotation, `(ŵ·Bᵀ)·D`."""
+    is taken back by its own rotation, `(ŵ·Bᵀ)·D`. `on`: where the float64 sums are taken (default the host; a
+    card that computes in float64 takes a 27B's in seconds where the host takes minutes; the same sums)."""
     hard = module.fast_weight()
     if module.block is not None:
-        wide, signs, angles = hard.to("cpu", torch.float64), module.signs().cpu(), module.angles()
+        on = "cpu" if on is None else on
+        wide, signs, angles = hard.to(on, torch.float64), module.signs().to(on), module.angles()
         if angles is None:
             wide = signed_fwht_inverse(wide, signs, module.block)
         elif module.block <= module.scheme.products_to:  # `(ŵ·Bᵀ)·D`: the inverse of a rotation is its transpose
-            matrix = _butterfly(angles.detach().to("cpu", torch.float64), module.block)
+            matrix = _butterfly(angles.detach().to(on, torch.float64), module.block)
             wide = _turned(wide, matrix.T, module.block) * signs
         else:  # the same, stage by stage
-            wide = _staged(wide, angles.detach().to("cpu", torch.float64), module.block, reverse=True, owned=True) * signs
+            wide = _staged(wide, angles.detach().to(on, torch.float64), module.block, reverse=True, owned=True) * signs
         hard = wide.to(hard.device, torch.float32)
     return hard[:, :module.in_features].contiguous()
 
 
 @torch.no_grad()
-def to_plain(model: nn.Module) -> tuple[str, ...]:
+def to_plain(model: nn.Module, on: str | torch.device | None = None) -> tuple[str, ...]:
     """Replace every two-bit linear by the nn.Linear holding its `dense_weight` (and its bias), in place, and
     return their names. What is left is the plain model — Hugging Face's parameter names, no two-bit tensor — that
     computes what the two-bit model computed, for anything that reads 16-bit weights. The masters, the scales and
-    the codes are gone: this is an export, not a stage a run comes back from."""
+    the codes are gone: this is an export, not a stage a run comes back from. `on`: as `dense_weight`'s."""
     fix_signs(model)  # trained signs go out as the signs they are
     fix_rotation(model)  # and a trained rotation as the rotation it is
     names = tuple(linears(model)) + tuple(tables(model))
     made: dict[int, nn.Parameter] = {}  # by the module replaced: a tied embedding takes its head's new weight
     for name in names:
         module = model.get_submodule(name)
-        weight = nn.Parameter(dense_weight(module), requires_grad=module.weight.requires_grad)
+        weight = nn.Parameter(dense_weight(module, on), requires_grad=module.weight.requires_grad)
         if isinstance(module, GridEmbedding):
             plain = nn.Embedding(1, 1, padding_idx=None, device=weight.device)
             plain.num_embeddings, plain.embedding_dim, plain.padding_idx = module.num_embeddings, module.embedding_dim, module.padding_idx
