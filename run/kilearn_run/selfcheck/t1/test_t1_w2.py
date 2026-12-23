@@ -31,14 +31,6 @@ pytestmark = pytest.mark.t1
 # for one tensor computed two ways on the same device: rtol 1e-5, atol 1e-6.
 GATE_RTOL, GATE_ATOL, SAME_RTOL, SAME_ATOL = 1e-3, 1e-5, 1e-5, 1e-6
 
-# `FrozenCodes.stored` (w2/vq.py) builds the row offsets of a table per block of rows with torch.arange on the CPU and
-# adds them to codes on the device, so an fp32 decode with `rows_per_table` fails off the CPU. Its fix is a pull
-# request of its own (#39): until it lands the case is an expected failure there, and once it lands the mark comes off.
-# Its two siblings (the bf16 decode and its backward, `_codebook_matrix` and `_NarrowDecode.backward`) build theirs on
-# the codes' device and pass.
-TABLES_ON_THE_CPU = ("w2/vq.py FrozenCodes.stored adds row offsets built on the CPU (torch.arange without the codes' "
-                     "device) to codes on the device; fixed by pull request #39, after which this case passes")
-
 # torch on MPS (2.14) returns wrong values from one `.to("cpu", torch.float64)` of an MPS tensor (some come back 0;
 # `.cpu()` then `.double()` is right, and so is every other dtype). kilearn makes that cast where it fits a two-bit
 # linear's scales (w2.fit_scales and fit_offsets, w2/codec.py) and takes a transformed hard weight back to a plain one
@@ -203,14 +195,11 @@ CASES = [(name, "fp32") for name in SITES] + [(name, "bf16") for name, (site, _)
 
 
 @pytest.mark.parametrize("name,dtype", CASES, ids=[f"{n}-{d}" for n, d in CASES])
-def test_a_frozen_code_weight_decodes_and_trains_on_the_device_as_on_the_cpu(device, name, dtype, request):
+def test_a_frozen_code_weight_decodes_and_trains_on_the_device_as_on_the_cpu(device, name, dtype):
     """A weight fitted on the CPU and moved to the device decodes there as on the CPU (to the bit without a rotation,
     to rtol 1e-5 with one), in fp32 and, on a codebook grid, narrowed to bf16; and a loss of it gives every trained
     part (entries, scales, minimums, angles) the CPU's gradient to the gate's bounds."""
     site, shape = SITES[name]
-    tables = isinstance(site.grid, vq.Codebook) and site.grid.rows_per_table is not None
-    if tables and dtype == "fp32" and device.type != "cpu":
-        request.applymarker(pytest.mark.xfail(reason=TABLES_ON_THE_CPU, raises=RuntimeError, strict=True))
     q = vq.FrozenCodes.fit(_w(*shape), site, signs=w2.seeded_signs(shape[-1], 5) if site.rotation else None)
     if hasattr(q, "angles"):
         with torch.no_grad():
