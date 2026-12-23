@@ -443,6 +443,11 @@ A backend owns where and how kilearn's step runs, never what it computes (`base.
   over devices that run at once; `torch_backend.read_through` reads a weights file through once before it is mapped.
 - `import kilearn_run.device` loads no torch: its names are imported on first use.
 
+**Checking a device before it trains** (`kilearn_run.selfcheck`): `python -m kilearn_run.selfcheck --backend
+torch:cuda:0,1 --out selfcheck.json` runs the device tier, cases shipped in the wheel, on the devices a recipe's
+backend names (`make t1 DEVICE=mps` from a checkout) and writes a record of each case; see
+[VERIFICATION.md](../VERIFICATION.md#the-device-tier-t1).
+
 ## The dashboard (`kilearn_run.run.dashboard`)
 
 A read-only view of run folders. It reads them and nothing else: it writes nothing and sends nothing anywhere.

@@ -1,7 +1,7 @@
 PYTHON ?= $(CURDIR)/.venv/bin/python
 PYTEST_ARGS ?=
 
-.PHONY: test test-isolated records mutation wheels api
+.PHONY: test test-isolated records mutation wheels api t1
 
 test:
 	$(PYTHON) -m pytest -q $(PYTEST_ARGS)
@@ -15,6 +15,14 @@ records:
 
 mutation:
 	$(PYTHON) tools/mutation_check.py --root kilearn
+
+# The device tier (kilearn_run.selfcheck): its cases on DEVICE (cpu, mps, cuda:0 or cuda:0,1), from the installed
+# packages, and a JSON record of each case in T1_OUT.
+DEVICE ?= cpu
+T1_OUT ?= selfcheck-$(subst :,-,$(subst $(COMMA),_,$(DEVICE))).json
+COMMA := ,
+t1:
+	$(PYTHON) -m kilearn_run.selfcheck --backend torch:$(DEVICE) --out $(T1_OUT) $(if $(PYTEST_ARGS),-- $(PYTEST_ARGS))
 
 wheels:
 	$(PYTHON) -m pip wheel --no-deps --wheel-dir dist ./kilearn ./cloud ./run

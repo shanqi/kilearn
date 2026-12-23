@@ -1327,6 +1327,15 @@ module kilearn_run.run.state
   save_train_state: def kilearn_run.run.state.save_train_state(state: 'Mapping', path: 'str | Path') -> 'dict'
   train_state: def kilearn_run.run.state.train_state(session: 'Session', *, step: 'int', run: 'str | Path', data_position: 'Any' = None) -> 'dict'
 
+module kilearn_run.selfcheck
+  CASES: PosixPath
+  SCHEMA: str = 'kilearn-run.selfcheck/1'
+  devices: def kilearn_run.selfcheck.devices(spec: 'str') -> 'tuple[str, ...]'
+  main: def kilearn_run.selfcheck.main(argv: 'Sequence[str] | None' = None) -> 'int'
+  run: def kilearn_run.selfcheck.run(backend: 'str', out: 'str | Path', *, pytest_args: 'Sequence[str]' = ()) -> 'dict'
+
+module kilearn_run.selfcheck.__main__
+
 module kilearn_run.serve
   Call: class kilearn_run.serve.Call(object)(prompt_ids: 'list[int] | None', completion_ids: 'list[int] | None', logprobs: 'list[float] | None', role: 'str' = 'policy', trains: 'bool' = True, completion_mask: 'list[int] | None' = None, model: 'str' = '', served_model: 'str' = '', version: 'str' = '', finish: 'str | None' = None, sampling: 'dict[str, Any]' = <factory>, routed_experts: 'Any' = None, usage: 'dict[str, int]' = <factory>, seconds: 'float' = 0.0) -> None
     .from_json(cls, data: 'Mapping[str, Any]') -> "'Call'": classmethod
@@ -1515,16 +1524,18 @@ module kilearn_run.testing.rl
     .add(self, rows)
     .discard(self)
     .finish(self, *, lr, counts=None)
-  LocalServer: class kilearn_run.testing.rl.LocalServer(object)(loaded, params, tokenizer_dir: 'Path', *, name: 'str')
+  LocalServer: class kilearn_run.testing.rl.LocalServer(object)(loaded, params, tokenizer_dir: 'Path', *, name: 'str', precision: 'str' = 'fp32')
     .base_url: property
     .close(self) -> 'None'
     .complete(self, body: 'dict') -> 'dict'
+    .device: property
+    .last_logits(self, ids: 'list[int]') -> 'torch.Tensor'
     .models(self) -> 'list[str]'
     .render(self, messages) -> 'list[int]'
   Refused: class kilearn_run.testing.rl.Refused(RuntimeError)
   ScriptedTask: class kilearn_run.testing.rl.ScriptedTask(object)(i)
   WordTask: class kilearn_run.testing.rl.WordTask(object)(id: 'str', prompt: 'str', family: 'str', behavior: 'str' = 'first-word', difficulty: 'str' = 'easy') -> None
-  WordsRun: class kilearn_run.testing.rl.WordsRun(object)(root, recipe, tokenizer_dir, records_dir, *, devices=('cpu',), trainer_kw=None, curriculum_kw=None, sampler_kw=None, slow: 'float' = 0.0, publish=None, dies: 'str | None' = None, at: 'int' = 2)
+  WordsRun: class kilearn_run.testing.rl.WordsRun(object)(root, recipe, tokenizer_dir, records_dir, *, devices=('cpu',), trainer_kw=None, curriculum_kw=None, sampler_kw=None, slow: 'float' = 0.0, publish=None, dies: 'str | None' = None, at: 'int' = 2, server_device: 'str' = 'cpu')
     .close(self) -> 'None'
     .p_pass(self, name: 'str') -> 'float'
     .train(self, rounds: 'int', *, lr: 'float', resume: 'bool' = False, **train) -> 'list[dict]'
@@ -1534,4 +1545,4 @@ module kilearn_run.testing.rl
   scripted_env: def kilearn_run.testing.rl.scripted_env(calls_for) -> 'types.ModuleType'
   scripted_rollouts: def kilearn_run.testing.rl.scripted_rollouts(root, folder, curriculum=None, *, sampler_kw=None, rollouts_kw=None)
   words_env: def kilearn_run.testing.rl.words_env(max_tokens: 'int' = 1, passing=range(0, 20)) -> 'types.ModuleType'
-  words_recipe: def kilearn_run.testing.rl.words_recipe(root, word_tokenizer, *, base=None, replicas: 'int' = 1)
+  words_recipe: def kilearn_run.testing.rl.words_recipe(root, word_tokenizer, *, base=None, replicas: 'int' = 1, precision: 'str' = 'fp32')
