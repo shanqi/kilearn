@@ -334,6 +334,12 @@ same request (`test_rl_rounds.py`).
 
 `kilearn_run.testing` holds the helpers kilearn-run's own tests share (a valid recipe and its variants, the copy task, a
 bf16 base, an admission through gated support records); it is part of the package, as `kilearn.testing` is of kilearn's.
+`kilearn_run.testing.rl` holds the RL tests' harness:
+- `WordsRun`: both sides of a whole run on the tiny model, built as a run's processes build them, on `words_recipe`'s
+  recipe. kilearn's trainer runs on the CPU, on a device, or on replicas, and a vLLM stand-in (`LocalServer`) serves
+  the toy `words_env`.
+- Fakes of a run's parts, with no model and no server: a trainer (`FakeTrainer`), a server (`FakeServer`), and both
+  sides on a scripted environment (`both_sides`).
 
 ## Evals (`kilearn_run.evals`)
 

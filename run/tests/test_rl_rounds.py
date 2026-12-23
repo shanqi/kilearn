@@ -19,12 +19,14 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from kilearn_run.envs import Episode, Grade
+from kilearn_run.envs import Episode
 from kilearn_run.rl import rounds as rd
 from kilearn_run.rl.curriculum import Curriculum
 from kilearn_run.rl.groups import GroupSampler
 from kilearn_run.serve import Call
 from kilearn_run.stages.rows import RoundRows, Row
+from kilearn_run.testing.rl import (FakeServer, FakeTrainer, Refused, ScriptedTask, WordsRun, both_sides, fake_adapter,
+                                    scripted_env, scripted_rollouts, words_recipe)
 
 pytestmark = pytest.mark.t0
 
@@ -134,20 +136,13 @@ def test_the_training_side_adds_each_part_as_it_lands_and_drops_a_round_refused_
     assert not (refused.round(0) / "step.json").exists() and not (refused.round(0) / "TRAINED").exists()
 
 
-def tensors_file(path: Path, content: bytes, step: int = 0) -> None:
-    from safetensors.numpy import save_file
-
-    save_file({"w": np.frombuffer(content, dtype=np.uint8).copy()}, str(path), metadata={"step": str(step)})
-
-
 def test_tensor_digest_reads_the_tensors_only(tmp_path):
     a, b = tmp_path / "a", tmp_path / "b"
     for d, step in ((a, 1), (b, 2)):
-        d.mkdir()
-        tensors_file(d / "adapter.safetensors", b"same weights", step)  # the header's notes differ
+        fake_adapter(d, b"same weights", step)  # the header's notes differ
         (d / "manifest.json").write_text(json.dumps({"step": step}), encoding="utf-8")
     assert rd.tensor_digest(a) == rd.tensor_digest(b)
-    tensors_file(b / "adapter.safetensors", b"other weights")
+    fake_adapter(b, b"other weights")
     assert rd.tensor_digest(a) != rd.tensor_digest(b)
     (tmp_path / "empty").mkdir()
     with pytest.raises(FileNotFoundError):
@@ -188,51 +183,20 @@ def test_folder_waits_stops_and_times_out(tmp_path):
     assert g.stopped  # FAILED alone stops a run too
 
 
-class FakeServer:
-    base_url = "http://unused/v1"
-
-    def __init__(self):
-        self.swaps = []
-
-    def swap(self, name, path, *, previous=None, reset_cache=True):
-        self.swaps.append((name, previous, reset_cache))
-        return [name]
-
-
-def adapter(d: Path, content: bytes) -> Path:
-    d.mkdir(parents=True, exist_ok=True)
-    tensors_file(d / "adapter.safetensors", content)
-    return d
-
-
 def test_serving_names_steps_keeps_unchanged_tensors_and_prunes_old_copies(tmp_path):
     server = FakeServer()
     ro = rd.Rollouts(rd.Folder(tmp_path / "r"), sampler=None, server=server, name="pol", served_dir=tmp_path / "s",
                      reset_cache=True, keep=2)
-    first = ro.serve(adapter(tmp_path / "a0", b"w0"), 0)
+    first = ro.serve(fake_adapter(tmp_path / "a0", b"w0"), 0)
     assert first["name"] == "pol-s0000" and server.swaps == [("pol-s0000", "pol", True)]
-    same = ro.serve(adapter(tmp_path / "a1", b"w0"), 1)
+    same = ro.serve(fake_adapter(tmp_path / "a1", b"w0"), 1)
     assert same["name"] == "pol-s0000" and same["unchanged_from"].endswith("a1") and len(server.swaps) == 1
     assert not (tmp_path / "s" / "step_0001").exists()
-    ro.serve(adapter(tmp_path / "a2", b"w2"), 2)
-    ro.serve(adapter(tmp_path / "a3", b"w3"), 3)
+    ro.serve(fake_adapter(tmp_path / "a2", b"w2"), 2)
+    ro.serve(fake_adapter(tmp_path / "a3", b"w3"), 3)
     assert server.swaps[-1] == ("pol-s0003", "pol-s0002", True)
     assert sorted(p.name for p in (tmp_path / "s").iterdir()) == ["step_0002", "step_0003"]
     assert ro.policy().version == f"pol-s0003@{ro.served['digest'][:12]}"
-
-
-def scripted_env(calls_for):
-    env = types.ModuleType("scripted")
-    env.NAME, env.tasks, env.task_key, env.task_family = "scripted", (lambda s: []), (lambda t: t.id), (lambda t: "f")
-    env.run = lambda task, policy, *, attempt, seed, work_dir: Episode(
-        task=task.id, attempt=attempt, seed=seed, calls=calls_for(policy, attempt), record={"p": attempt % 2 == 0})
-    env.grade = lambda task, ep: Grade(passed=ep.record["p"], reward=float(ep.record["p"]))
-    return env
-
-
-class Task:
-    def __init__(self, i):
-        self.id, self.family, self.behavior, self.difficulty = f"t{i}", "f", "b", "easy"
 
 
 def test_a_corrupt_round_is_refused_before_any_row_is_written(tmp_path):
@@ -241,9 +205,9 @@ def test_a_corrupt_round_is_refused_before_any_row_is_written(tmp_path):
                      model=policy.model, version=policy.version)]
 
     folder = rd.Folder(tmp_path / "r", poll=0.01, timeout=5)
-    sampler = GroupSampler(scripted_env(calls), Curriculum([Task(0), Task(1)]), group_size=2, groups=2)
+    sampler = GroupSampler(scripted_env(calls), Curriculum([ScriptedTask(0), ScriptedTask(1)]), group_size=2, groups=2)
     ro = rd.Rollouts(folder, sampler, FakeServer(), name="pol", served_dir=tmp_path / "s", log=lambda _: None)
-    adapter(folder.init / "adapter", b"w0")
+    fake_adapter(folder.init / "adapter", b"w0")
     (folder.init / "TRAINED").touch()
     out = ro.run(3)
     d = folder.round(0)
@@ -251,56 +215,6 @@ def test_a_corrupt_round_is_refused_before_any_row_is_written(tmp_path):
     assert (d / "REFUSED").exists() and folder.stopped and not (d / "ROLLED").exists()
     assert not (d / "rows.jsonl").exists() and not (d / "parts").exists()
     assert json.loads((folder.root / "done.json").read_text(encoding="utf-8"))["ended"] == "round 0 corrupt"
-
-
-class FakeTrainer:
-    def __init__(self, refuse_at=None):
-        self.steps, self.saved, self.souped, self.refuse_at = [], [], None, refuse_at
-        self.parts, self.discarded, self.begun = [], 0, []
-
-    def begin(self, *, drop_zero=True, **given):
-        self.begun.append(given)  # what train_rounds passed beyond drop_zero
-        return FakeUpdate(self, drop_zero)
-
-    def save(self, d):
-        adapter(Path(d), f"w{len(self.steps)}".encode())
-
-    def gap(self, rr):
-        return {"rows": len(rr.rows)}
-
-    def step(self, rr, *, lr, drop_zero=True):
-        if self.refuse_at == len(self.steps):
-            raise Refused("too far")
-        self.steps.append((len(rr.rows), round(lr, 6), [r.advantage for r in rr.rows], drop_zero))
-        return {"loss": 0.1} if rr.rows else {"skipped": "no row with signal"}
-
-    def soup(self, sources, weights, out, *, form="exact"):
-        self.souped = ([Path(s).parent.name for s in sources], list(weights), form)
-        adapter(Path(out), b"soup")
-        return {"digest": "d", "adapter": {"rank": 12}}
-
-
-class FakeUpdate:
-    """RoundUpdate's protocol over FakeTrainer.step: the parts in order, stepped on together at finish."""
-
-    def __init__(self, trainer, drop_zero):
-        self.trainer, self.drop_zero, self.got, self.held, self.rows = trainer, drop_zero, [], [], 0
-
-    def add(self, rows):
-        self.got.append([r.group for r in rows])
-        self.held.extend(rows)
-        self.rows += len(rows)
-
-    def finish(self, *, lr, counts=None):
-        self.trainer.parts.append(self.got)
-        return self.trainer.step(RoundRows(rows=self.held, counts=dict(counts or {})), lr=lr, drop_zero=self.drop_zero)
-
-    def discard(self):
-        self.trainer.discarded += 1
-
-
-class Refused(RuntimeError):
-    failures = ["too far"]
 
 
 def rolled(folder, r, rows):
@@ -495,7 +409,7 @@ def mixed_sampler(**kw):
     def calls(policy, attempt):
         return [Call(prompt_ids=[1], completion_ids=[2], logprobs=[-0.1], model=policy.model, version=policy.version)]
 
-    return GroupSampler(scripted_env(calls), Curriculum([Task(0), Task(1)]), group_size=2, groups=2, **kw)
+    return GroupSampler(scripted_env(calls), Curriculum([ScriptedTask(0), ScriptedTask(1)]), group_size=2, groups=2, **kw)
 
 
 def test_a_round_whose_parts_are_not_its_training_groups_in_draw_order_is_refused(tmp_path):
@@ -517,7 +431,7 @@ def test_a_round_whose_parts_are_not_its_training_groups_in_draw_order_is_refuse
     sampler.collect = first_unlanded
     folder = rd.Folder(tmp_path / "r", poll=0.01, timeout=5)
     ro = rd.Rollouts(folder, sampler, FakeServer(), name="pol", served_dir=tmp_path / "s", log=lambda _: None)
-    adapter(folder.init / "adapter", b"w0")
+    fake_adapter(folder.init / "adapter", b"w0")
     (folder.init / "TRAINED").touch()
     with pytest.raises(RuntimeError, match=r"the parts written \(1\) are not the groups that train \(2\)"):
         ro.run(1)
@@ -542,7 +456,7 @@ def sampling_side(folder, tmp_path, *, draw=None):
     def calls(policy, attempt):
         return [Call(prompt_ids=[1], completion_ids=[2], logprobs=[-0.1], model=policy.model, version=policy.version)]
 
-    curriculum = Curriculum([Task(0), Task(1)])
+    curriculum = Curriculum([ScriptedTask(0), ScriptedTask(1)])
     if draw is not None:
         curriculum.draw = draw
     sampler = GroupSampler(scripted_env(calls), curriculum, group_size=2, groups=2)
@@ -578,7 +492,7 @@ def test_a_training_side_that_dies_writes_failed_and_the_sampling_side_stops_at_
 
 def test_a_sampling_side_that_dies_writes_failed_and_the_training_side_stops_at_once(tmp_path):
     folder = rd.Folder(tmp_path / "r", poll=0.01, timeout=60)
-    real = Curriculum([Task(0), Task(1)])
+    real = Curriculum([ScriptedTask(0), ScriptedTask(1)])
 
     def draw(n, *, exclude=frozenset(), step=None):
         if step == 2:
@@ -649,7 +563,7 @@ def test_each_side_records_its_settings_and_refuses_a_folder_holding_its_own_ear
         return [Call(prompt_ids=[1], completion_ids=[2], logprobs=[-0.1], model=policy.model, version=policy.version)]
 
     def sampling(folder, **kw):
-        sampler = GroupSampler(scripted_env(calls), Curriculum([Task(0), Task(1)], seed=5), group_size=2, groups=2,
+        sampler = GroupSampler(scripted_env(calls), Curriculum([ScriptedTask(0), ScriptedTask(1)], seed=5), group_size=2, groups=2,
                                seed=9, signal=partial(drgrpo, floor=0.0), work_dir=tmp_path / "work")
         return rd.Rollouts(folder, sampler, FakeServer(), name="pol", served_dir=tmp_path / "s", api_key="sk-not-kept",
                            sampling={"temperature": 1.0}, log=lambda _: None)
@@ -761,53 +675,6 @@ class Resuming(Keeping):
         steps = json.loads(Path(state_path).read_text(encoding="utf-8"))["steps"]
         self.steps, self.resumed = [None] * steps, (Path(adapter_dir).parent.name, steps)
         return {"steps": steps}
-
-
-def scripted_rollouts(root, folder, curriculum=None):
-    """both_sides' sampling side."""
-    def calls(policy, attempt):
-        return [Call(prompt_ids=[1], completion_ids=[2], logprobs=[-0.1], model=policy.model, version=policy.version)]
-
-    curriculum = curriculum or Curriculum([Task(i) for i in range(5)], adaptive=True, seed=7)
-    sampler = GroupSampler(scripted_env(calls), curriculum, group_size=2, groups=2, seed=4)
-    return rd.Rollouts(folder, sampler, FakeServer(), name="pol", served_dir=root / "s", log=lambda _: None)
-
-
-def both_sides(root, trainer, *, rounds, resume=False, die_drawing=None, timeout=20, stale=None):
-    """One run in root/r on the scripted environment (every group mixed) with an adaptive curriculum, so each step's
-    draws depend on everything before it: the sampling side on a thread, the training side here, as two processes
-    run them. `die_drawing`: the curriculum's draw raises at that step; `stale`: the folder's. Returns the folder, what
-    the training side returned or raised, and what the sampling side raised."""
-    curriculum = Curriculum([Task(i) for i in range(5)], adaptive=True, seed=7)
-    if die_drawing is not None:
-        real = curriculum.draw
-
-        def draw(n, *, exclude=frozenset(), step=None):
-            if step == die_drawing:
-                raise KeyError("the task store went away")
-            return real(n, exclude=exclude, step=step)
-
-        curriculum.draw = draw
-    folder = rd.Folder(root / "r", poll=0.01, timeout=timeout, stale=stale)
-    ro = scripted_rollouts(root, folder, curriculum)
-    errors = []
-
-    def run():
-        try:
-            ro.run(rounds, resume=resume)
-        except Exception as exc:  # noqa: BLE001 - the test reads it
-            errors.append(exc)
-
-    thread = threading.Thread(target=run, daemon=True)
-    thread.start()
-    try:
-        trained = rd.train_rounds(folder, trainer, rounds=rounds, lr=0.1, schedule={"warmup": 1}, resume=resume,
-                                  keep_train_states=True, log=lambda _: None)
-    except RuntimeError as exc:
-        trained = exc
-    thread.join(timeout=timeout)
-    assert not thread.is_alive()
-    return folder, trained, errors
 
 
 # The parameters each side leaves out of the settings it records in init/run.json, on purpose, and why.
@@ -1150,7 +1017,7 @@ def test_a_side_killed_without_a_word_is_lost_once_its_heartbeat_is_stale_and_th
     assert "round 001: not trained, the sampling side is lost (no heartbeat)" in said
 
     folder = rd.Folder(tmp_path / "s", poll=0.01, timeout=20, stale=1)  # a trainer killed once it had saved init
-    adapter(folder.init / "adapter", b"w0")
+    fake_adapter(folder.init / "adapter", b"w0")
     (folder.init / "TRAINED").touch()
     stale_heartbeat(folder, "training")
     t0 = time.monotonic()
@@ -1201,7 +1068,7 @@ def test_a_side_killed_without_a_word_stops_the_run_and_it_resumes_with_no_marki
     rounds, release, root = 5, threading.Event(), tmp_path / "halves"
     whole, _, errors = both_sides(tmp_path / "whole", Resuming(), rounds=rounds)
     assert errors == []
-    curriculum, trainer = Curriculum([Task(i) for i in range(5)], adaptive=True, seed=7), Resuming()
+    curriculum, trainer = Curriculum([ScriptedTask(i) for i in range(5)], adaptive=True, seed=7), Resuming()
     if dies == "sampling":
         draw = curriculum.draw
         curriculum.draw = lambda n, *, exclude=frozenset(), step=None: (
@@ -1448,7 +1315,7 @@ def test_a_run_records_its_publish_by_the_names_it_had_before_rounds_was_split(t
 def test_serving_an_adapter_loads_no_torch(tmp_path):
     """The sampling side's own work on an adapter, in a fresh process: its copy and digest (the default publish) and
     the swap to serve it. None of it may load torch, which a sampling node need not have."""
-    adapter(tmp_path / "a", b"weights")
+    fake_adapter(tmp_path / "a", b"weights")
     code = (
         "import sys, json\n"
         "from pathlib import Path\n"
@@ -1485,111 +1352,48 @@ def pg_kind():
 
 
 def run_on_cpu(tmp_path, word_tokenizer, tiny_base, tiny_records, *, rounds, lr, null=False, publish=None,
-               soup=None, overlap=True, slow=0.0, early=None, replicas=1, batch=None, updates=1, trainer_kw=None,
+               soup=None, overlap=True, slow=0.0, early=None, replicas=1, updates=1, trainer_kw=None,
                keep_train_states=False):
-    """A whole run on CPU (module docstring). Returns the folder, the training log, the trainer's and server's
-    log-probability gaps before every update, and the probability of a passing first token, before and after.
-    `overlap` is train_rounds'; `slow` delays each try by up to that many seconds (a random wait, the timing only);
-    `early`, a list, gets for each part the trainer adds whether its round was not rolled yet. `replicas` > 1 trains
-    on that many CPU replicas (kilearn_run.device.replicated); `batch` replaces the recipe's. `updates` and
-    `keep_train_states` are train_rounds'; `trainer_kw` goes to the trainer (RLTrainer). The gaps are read before each
-    round's first update."""
-    import torch
-    from kilearn import loop
-    from kilearn_run.device import backend_for
-    from kilearn_run.serve.vllm import Server
-    from kilearn_run.stages.rollout import RLTrainer
-    from kilearn_run.testing import adapter_recipe
-    from kilearn_run.testing.rl import LocalServer, words_env
+    """A whole run on CPU (kilearn_run.testing.rl.WordsRun) in tmp_path, on the fp32 tiny base. Returns the folder,
+    the training log, the trainer's and server's log-probability gaps before every update, the server, and the
+    probability of a passing first token, before and after. `publish` and `slow` are WordsRun's; `overlap`, `updates`
+    and `keep_train_states` are train_rounds', `soup` its (soup_form, soup_every); `trainer_kw` goes to the trainer
+    (RLTrainer). `early`, a list, gets for each part the trainer adds whether its round was not rolled yet.
+    `replicas` > 1 trains on that many CPU replicas (kilearn_run.device.replicated), each pass two of a group's rows
+    (words_recipe). The gaps are read before each round's first update."""
+    recipe = words_recipe(tmp_path, word_tokenizer, base=tiny_base, replicas=replicas)
+    with WordsRun(tmp_path, recipe, word_tokenizer, tiny_records, devices=["cpu"] * replicas, trainer_kw=trainer_kw,
+                  slow=slow, publish=publish) as run:
+        trainer, gaps, begun = run.trainer, [], []
+        begin = trainer.begin
 
-    lora = {"kind": "lora", "targets": ["q_proj", "v_proj", "in_proj_qkv", "o_proj", "out_proj", "gate_proj",
-                                        "up_proj", "down_proj"], "rank": 8, "alpha": 16.0}
-    recipe = adapter_recipe(tmp_path, word_tokenizer, signals=[{"kind": "pg"}], base=str(tiny_base), precision="fp32",
-                            base_dtype="fp32", activation_checkpointing=False, params=lora,
-                            batch=batch or {"rows": 8, "micro_batches": 1, "seq_len": 64, "positions": 512})
-    if replicas > 1:
-        from kilearn_run.device.replicated import ReplicatedBackend
+        def checked(**kw):  # before each round's first update, the server sampled exactly what the trainer holds
+            update = begin(**kw)
+            if not kw.get("gated", True):  # a later update of the same round: the trainer has moved since
+                return update
+            add, finish, held = update.add, update.finish, []
+            r = len(begun)
+            begun.append(r)
 
-        backend = ReplicatedBackend(["cpu"] * replicas)
-    else:
-        backend = backend_for("torch:cpu")
-    trainer = RLTrainer(recipe, backend, records_dir=tiny_records, **(trainer_kw or {}))
-    serving = RLTrainer(recipe, backend_for("torch:cpu"), records_dir=tiny_records)  # the server's own copy
-    # A target the model can reach: the half of the vocabulary on the positive side of its output matrix's main
-    # direction, which one direction of the last hidden state raises together (a random half, such as the even ids,
-    # no direction reaches: such a run learns too slowly to test).
-    w = trainer.loaded.model.get_output_embeddings().weight.detach().float()
-    w = w - w.mean(0)
-    side = w @ torch.linalg.svd(w, full_matrices=False).Vh[0]
-    passing = sorted(i for i in range(w.shape[0]) if side[i] > side.median())
-    env = words_env(max_tokens=1, passing=set(passing))
-    if slow:
-        import random
+            def add_rows(rows):
+                if early is not None:
+                    early.append(not (run.folder.round(r) / "ROLLED").exists())
+                held.extend(rows)
+                return add(rows)
 
-        run, timing = env.run, random.Random()
+            def made(**k):
+                gaps.append(trainer.gap(RoundRows(rows=held, counts={})).get("mean_abs_row_gap"))
+                return finish(**k)
 
-        def slowed(*a, **kw):
-            time.sleep(timing.uniform(0.0, slow))
-            return run(*a, **kw)
-
-        env.run = slowed
-    gaps, begun = [], []
-    begin = trainer.begin
-
-    def checked(**kw):  # before each round's first update, the server sampled exactly what the trainer holds
-        update = begin(**kw)
-        if not kw.get("gated", True):  # a later update of the same round: the trainer has moved since
+            update.add, update.finish = add_rows, made
             return update
-        add, finish, held = update.add, update.finish, []
-        r = len(begun)
-        begun.append(r)
 
-        def add_rows(rows):
-            if early is not None:
-                early.append(not (folder.round(r) / "ROLLED").exists())
-            held.extend(rows)
-            return add(rows)
-
-        def made(**k):
-            gaps.append(trainer.gap(RoundRows(rows=held, counts={})).get("mean_abs_row_gap"))
-            return finish(**k)
-
-        update.add, update.finish = add_rows, made
-        return update
-
-    trainer.begin = checked
-    local = LocalServer(serving.loaded, recipe.params, word_tokenizer, name="pol")
-
-    def p_pass(name):
-        with local.lock:
-            local._use(name)
-            total = 0.0
-            for t in env.tasks():
-                ids = torch.tensor([local.render([{"role": "user", "content": t.prompt}])])
-                with torch.no_grad():
-                    logits = local.loaded.model(input_ids=ids).logits[0, -1].float()
-                    total += float(torch.softmax(logits, -1)[passing].sum())
-            return total / len(env.tasks())
-
-    try:
-        folder = rd.Folder(tmp_path / "rounds", poll=0.02, timeout=120)
-        sampler = GroupSampler(env, Curriculum(env.tasks()), group_size=6, groups=4, max_draws=8, workers=4, seed=3,
-                               work_dir=tmp_path)
-        ro = rd.Rollouts(folder, sampler, Server(local.base_url), name="pol", served_dir=tmp_path / "served",
-                         sampling={"temperature": 1.0}, reset_cache=True, publish=publish, log=lambda _: None)
-        thread = threading.Thread(target=lambda: ro.run(rounds), daemon=True)
-        thread.start()
-        log = rd.train_rounds(folder, trainer, rounds=rounds, lr=lr, null=null, refused=(loop.MismatchRefused,),
-                              soup_form=soup[0] if soup else "exact", soup_every=soup[1] if soup else None,
-                              overlap=overlap, updates=updates, keep_train_states=keep_train_states,
-                              log=lambda _: None)
-        thread.join(timeout=60)
-        before, after = p_pass("pol"), p_pass(ro.served["name"])
-    finally:
-        local.close()
-        if replicas > 1:
-            backend.close()
-    return folder, log, gaps, local, before, after
+        trainer.begin = checked
+        log = run.train(rounds, lr=lr, null=null, soup_form=soup[0] if soup else "exact",
+                        soup_every=soup[1] if soup else None, overlap=overlap, updates=updates,
+                        keep_train_states=keep_train_states)
+        before, after = run.p_pass("pol"), run.p_pass(run.rollouts.served["name"])
+    return run.folder, log, gaps, run.server, before, after
 
 
 def test_a_whole_run_on_cpu_learns(pg_kind, tmp_path, word_tokenizer, tiny_base, tiny_records):
@@ -1703,13 +1507,11 @@ def test_the_overlap_gives_the_bytes_of_waiting_for_each_whole_round(pg_kind, tm
     replicas each part's passes are shared out (two of a group's six rows a pass: three passes a part, two to one
     replica and one to the other) and their shares summed at the update: the same, on both replicas."""
     rounds, runs, early = 4, {}, []
-    batch = {"rows": 8, "micro_batches": 1, "seq_len": 16, "positions": 18} if replicas > 1 else None
     for overlap in (True, False):
         (tmp_path / str(overlap)).mkdir()
         folder, log, gaps, _, before, after = run_on_cpu(
             tmp_path / str(overlap), word_tokenizer, tiny_base, tiny_records, rounds=rounds, lr=0.01, overlap=overlap,
-            slow=0.03 if overlap else 0.0, early=early if overlap else None, replicas=replicas, batch=batch,
-            keep_train_states=True)
+            slow=0.03 if overlap else 0.0, early=early if overlap else None, replicas=replicas, keep_train_states=True)
         runs[overlap] = (records(folder, rounds, tmp_path / str(overlap)), [timeless(rec) for rec in log], gaps,
                          before, after)
     with_overlap, without = runs[True], runs[False]
@@ -1780,89 +1582,20 @@ def test_a_run_on_cpu_with_two_updates_a_round_bounds_the_second_by_its_clip(pg_
     assert state["step"] == log[-1]["again"][-1]["step"] + 1 == sum(1 + len(rec["again"]) for rec in log) == 16
 
 
-def cpu_recipe(root, word_tokenizer, tiny_base, *, bf16, replicas):
-    """run_on_cpu's recipe under `root`; with `bf16`, on a base held in bf16 (its A and B train as fp32 masters and
-    are written in bf16)."""
-    from kilearn_run.testing import adapter_recipe
-
-    lora = {"kind": "lora", "targets": ["q_proj", "v_proj", "in_proj_qkv", "o_proj", "out_proj", "gate_proj",
-                                        "up_proj", "down_proj"], "rank": 8, "alpha": 16.0}
-    batch = ({"rows": 8, "micro_batches": 1, "seq_len": 16, "positions": 18} if replicas > 1
-             else {"rows": 8, "micro_batches": 1, "seq_len": 64, "positions": 512})
-    dtype = {} if bf16 else {"base": str(tiny_base), "precision": "fp32", "base_dtype": "fp32"}
-    return adapter_recipe(root, word_tokenizer, signals=[{"kind": "pg"}], activation_checkpointing=False, params=lora,
-                          batch=batch, **dtype)
-
-
 def cpu_sides(root, recipe, word_tokenizer, tiny_records, *, rounds, resume=False, dies=None, at=2, replicas=1,
               trainer_kw=None):
-    """One run of run_on_cpu's in root/rounds, each side built afresh, as a process started again builds it: a
-    trainer (on `replicas` CPU replicas), a server of its own, an adaptive curriculum. `dies` ("training" or
-    "sampling") makes round `at` die: the trainer at its update, once the round is rolled, or the sampler drawing it."""
-    import torch
-    from kilearn import loop
-    from kilearn_run.device import backend_for
-    from kilearn_run.serve.vllm import Server
-    from kilearn_run.stages.rollout import RLTrainer
-    from kilearn_run.testing.rl import LocalServer, words_env
-
-    if replicas > 1:
-        from kilearn_run.device.replicated import ReplicatedBackend
-
-        backend = ReplicatedBackend(["cpu"] * replicas)
-    else:
-        backend = backend_for("torch:cpu")
-    trainer = RLTrainer(recipe, backend, records_dir=tiny_records, **(trainer_kw or {}))
-    serving = RLTrainer(recipe, backend_for("torch:cpu"), records_dir=tiny_records)
-    w = trainer.loaded.model.get_output_embeddings().weight.detach().float()  # run_on_cpu's reachable target
-    w = w - w.mean(0)
-    side = w @ torch.linalg.svd(w, full_matrices=False).Vh[0]
-    env = words_env(max_tokens=1, passing={i for i in range(w.shape[0]) if side[i] > side.median()})
-    curriculum = Curriculum(env.tasks(), adaptive=True, seed=5)
-    if dies == "sampling":
-        real = curriculum.draw
-
-        def draw(n, *, exclude=frozenset(), step=None):
-            if step == at + 1:
-                raise KeyError("the task store went away")
-            return real(n, exclude=exclude, step=step)
-
-        curriculum.draw = draw
-    if dies == "training":
-        begin, begun = trainer.begin, []
-
-        def dying(**kw):
-            update = begin(**kw)
-            begun.append(kw)
-            if len(begun) == at + 1:
-                def finish(**k):
-                    raise RuntimeError("the trainer's device went away")
-
-                update.finish = finish
-            return update
-
-        trainer.begin = dying
-    local = LocalServer(serving.loaded, recipe.params, word_tokenizer, name="pol")
-    try:
-        folder = rd.Folder(root / "rounds", poll=0.02, timeout=120)
-        sampler = GroupSampler(env, curriculum, group_size=6, groups=4, max_draws=8, workers=4, seed=3,
-                               work_dir=root)
-        ro = rd.Rollouts(folder, sampler, Server(local.base_url), name="pol", served_dir=root / "served",
-                         sampling={"temperature": 1.0}, reset_cache=True, log=lambda _: None)
-        thread = threading.Thread(target=lambda: ro.run(rounds, resume=resume), daemon=True)
-        thread.start()
+    """One run of run_on_cpu's in root/rounds, each side built afresh, as a process started again builds it
+    (WordsRun): a trainer (on `replicas` CPU replicas), a server of its own, an adaptive curriculum. `dies` ("training"
+    or "sampling") makes round `at` die: the trainer at its update, once the round is rolled, or the sampler drawing
+    it. Returns the folder, what the training side returned or raised, and the server."""
+    with WordsRun(root, recipe, word_tokenizer, tiny_records, devices=["cpu"] * replicas, trainer_kw=trainer_kw,
+                  curriculum_kw={"adaptive": True, "seed": 5}, dies=dies, at=at) as run:
         try:
-            trained = rd.train_rounds(folder, trainer, rounds=rounds, lr=0.01, refused=(loop.MismatchRefused,),
-                                      keep_train_states=True, resume=resume, log=lambda _: None)
+            trained = run.train(rounds, lr=0.01, keep_train_states=True, resume=resume)
         except RuntimeError as exc:
             trained = exc
-        thread.join(timeout=60)
-        assert not thread.is_alive()
-    finally:
-        local.close()
-        if replicas > 1:
-            backend.close()
-    return folder, trained, local
+        assert not run.sampling.is_alive()
+    return run.folder, trained, run.server
 
 
 @pytest.mark.parametrize("dies, replicas", [("training", 1), ("sampling", 1), ("training", 2)])
@@ -1884,7 +1617,7 @@ def test_a_run_on_cpu_that_died_and_resumed_gives_the_bytes_of_one_that_never_st
     for name in ("whole", "halves"):
         root = tmp_path / name
         root.mkdir()
-        recipe = cpu_recipe(root, word_tokenizer, tiny_base, bf16=bf16, replicas=replicas)
+        recipe = words_recipe(root, word_tokenizer, base=None if bf16 else tiny_base, replicas=replicas)
         folder, trained, _ = cpu_sides(root, recipe, word_tokenizer, tiny_records, rounds=rounds, replicas=replicas,
                                        trainer_kw=kw, dies=None if name == "whole" else dies)
         if name == "halves":
@@ -1929,7 +1662,7 @@ def test_a_trainer_resumed_on_a_bf16_base_makes_the_steps_it_would_have_made(pg_
     from kilearn_run.device import backend_for
     from kilearn_run.stages.rollout import RLTrainer
 
-    recipe = cpu_recipe(tmp_path, word_tokenizer, tiny_base, bf16=True, replicas=1)
+    recipe = words_recipe(tmp_path, word_tokenizer)  # on a base held in bf16
     rng = random.Random(0)
     rows = RoundRows(rows=[Row(ids=[rng.randrange(1, 200) for _ in range(12)], sampled=[False] * 4 + [True] * 8,
                                sampler_logprobs=[-1.0] * 8, group=f"g{i}", reward=1.0, episode=i, advantage=1.0)
