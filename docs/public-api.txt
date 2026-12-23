@@ -1033,6 +1033,20 @@ module kilearn_run.rl.curriculum
     .prior_mixed: property
     .top_failures(self, n: 'int' = 5) -> 'list[str]'
 
+module kilearn_run.rl.folder
+  Folder: class kilearn_run.rl.folder.Folder(object)(root: 'str | Path', *, poll: 'float' = 1.0, timeout: 'float' = 7200.0, beat: 'float | None' = None, stale: 'float | None' = None)
+    .alive(self, side: 'str') -> 'dict | None'
+    .ended(self, side: 'str') -> 'dict | None'
+    .fail(self, side: 'str', error: 'BaseException') -> 'None'
+    .failed: property
+    .init: property
+    .mark_ended(self, side: 'str', ended: 'str' = 'marked by hand', **record: 'Any') -> 'None'
+    .refuse(self, d: 'Path') -> 'None'
+    .round(self, r: 'int') -> 'Path'
+    .stop(self) -> 'None'
+    .stopped: property
+    .wait(self, *done: 'Path') -> 'Path | None'
+
 module kilearn_run.rl.groups
   Curriculum: class kilearn_run.rl.groups.Curriculum(typing.Protocol)(*args, **kwargs)
     .draw(self, n: 'int', *, exclude: 'set[str]', step: 'int') -> 'list[Any]'
@@ -1056,8 +1070,18 @@ module kilearn_run.rl.groups
   failure_sample: def kilearn_run.rl.groups.failure_sample(grades: 'Sequence[Grade]', *, limit: 'int' = 3, width: 'int' = 160) -> 'list[str]'
   task_seed: def kilearn_run.rl.groups.task_seed(seed: 'int', step: 'int', task_id: 'str') -> 'int'
 
+module kilearn_run.rl.parts
+  RoundParts: class kilearn_run.rl.parts.RoundParts(object)(folder: 'Folder', r: 'int', *, overlap: 'bool' = True)
+  read_part: def kilearn_run.rl.parts.read_part(d: 'Path', index: 'int') -> 'list[Row]'
+  read_rows: def kilearn_run.rl.parts.read_rows(d: 'Path') -> 'list[Row]'
+  read_tasks: def kilearn_run.rl.parts.read_tasks(d: 'Path', env) -> 'list[Any]'
+  write_part: def kilearn_run.rl.parts.write_part(d: 'Path', index: 'int', rows: 'Sequence[Row]') -> 'None'
+  write_rows: def kilearn_run.rl.parts.write_rows(d: 'Path', rows: 'Sequence[Row]') -> 'None'
+
+module kilearn_run.rl.resume
+
 module kilearn_run.rl.rounds
-  Folder: class kilearn_run.rl.rounds.Folder(object)(root: 'str | Path', *, poll: 'float' = 1.0, timeout: 'float' = 7200.0, beat: 'float | None' = None, stale: 'float | None' = None)
+  Folder: class kilearn_run.rl.folder.Folder(object)(root: 'str | Path', *, poll: 'float' = 1.0, timeout: 'float' = 7200.0, beat: 'float | None' = None, stale: 'float | None' = None)
     .alive(self, side: 'str') -> 'dict | None'
     .ended(self, side: 'str') -> 'dict | None'
     .fail(self, side: 'str', error: 'BaseException') -> 'None'
@@ -1069,25 +1093,40 @@ module kilearn_run.rl.rounds
     .stop(self) -> 'None'
     .stopped: property
     .wait(self, *done: 'Path') -> 'Path | None'
-  Rollouts: class kilearn_run.rl.rounds.Rollouts(object)(folder: 'Folder', sampler: 'GroupSampler', server: 'Server', *, name: 'str', served_dir: 'str | Path', sampling: 'Mapping[str, Any] | None' = None, publish: 'Callable[[Path, Path], Mapping] | None' = None, probe: 'Callable[[Server, str], Any] | None' = None, reset_cache: 'bool' = False, keep: 'int' = 2, keep_episodes: 'int | None' = None, api_key: 'str | None' = None, timeout: 'float' = 600.0, log: 'Callable[[str], None]' = <built-in function print>)
+  Rollouts: class kilearn_run.rl.sampling.Rollouts(object)(folder: 'Folder', sampler: 'GroupSampler', server: 'Server', *, name: 'str', served_dir: 'str | Path', sampling: 'Mapping[str, Any] | None' = None, publish: 'Callable[[Path, Path], Mapping] | None' = None, probe: 'Callable[[Server, str], Any] | None' = None, reset_cache: 'bool' = False, keep: 'int' = 2, keep_episodes: 'int | None' = None, api_key: 'str | None' = None, timeout: 'float' = 600.0, log: 'Callable[[str], None]' = <built-in function print>)
     .policy(self) -> 'Policy'
     .roll(self, r: 'int') -> 'tuple[dict[str, Any], StepTries]'
     .run(self, rounds: 'int', *, resume: 'bool' = False) -> 'list[dict[str, Any]]'
     .serve(self, adapter_dir: 'Path', index: 'int') -> 'dict[str, Any]'
     .settings(self) -> 'dict[str, Any]'
-  RoundParts: class kilearn_run.rl.rounds.RoundParts(object)(folder: 'Folder', r: 'int', *, overlap: 'bool' = True)
+  RoundParts: class kilearn_run.rl.parts.RoundParts(object)(folder: 'Folder', r: 'int', *, overlap: 'bool' = True)
   SOUP_WEIGHTS: tuple = (0.5, 0.35, 0.15)
-  checkpoint_rounds: def kilearn_run.rl.rounds.checkpoint_rounds(applied: 'Sequence[bool]', every: 'int') -> 'list[int]'
-  cosine_lr: def kilearn_run.rl.rounds.cosine_lr(step: 'int', steps: 'int', lr: 'float', *, warmup: 'int' = 0, floor: 'float' = 0.0) -> 'float'
+  checkpoint_rounds: def kilearn_run.rl.training.checkpoint_rounds(applied: 'Sequence[bool]', every: 'int') -> 'list[int]'
+  cosine_lr: def kilearn_run.rl.training.cosine_lr(step: 'int', steps: 'int', lr: 'float', *, warmup: 'int' = 0, floor: 'float' = 0.0) -> 'float'
   peft_publisher: def kilearn_run.rl.rounds.peft_publisher(*, names=None, template: 'Mapping[str, Any] | None' = None, targets: 'str | None' = None, dtype: 'str' = 'bf16', metadata: 'Mapping[str, str] | None' = None, expected: 'set[str] | None' = None) -> 'Callable[[Path, Path], dict[str, Any]]'
-  read_part: def kilearn_run.rl.rounds.read_part(d: 'Path', index: 'int') -> 'list[Row]'
-  read_rows: def kilearn_run.rl.rounds.read_rows(d: 'Path') -> 'list[Row]'
-  read_tasks: def kilearn_run.rl.rounds.read_tasks(d: 'Path', env) -> 'list[Any]'
-  soup_picks: def kilearn_run.rl.rounds.soup_picks(saved: 'Sequence') -> 'tuple'
+  read_part: def kilearn_run.rl.parts.read_part(d: 'Path', index: 'int') -> 'list[Row]'
+  read_rows: def kilearn_run.rl.parts.read_rows(d: 'Path') -> 'list[Row]'
+  read_tasks: def kilearn_run.rl.parts.read_tasks(d: 'Path', env) -> 'list[Any]'
+  soup_picks: def kilearn_run.rl.training.soup_picks(saved: 'Sequence') -> 'tuple'
   tensor_digest: def kilearn_run.rl.rounds.tensor_digest(adapter_dir: 'str | Path') -> 'str'
-  train_rounds: def kilearn_run.rl.rounds.train_rounds(folder: 'Folder', trainer, *, rounds: 'int', lr: 'float', schedule: 'Mapping[str, Any] | None' = None, null: 'bool' = False, soup_every: 'int | None' = None, soup_form: 'str' = 'exact', publish: 'Callable[[Path, Path], Mapping] | None' = None, refused: 'tuple[type[BaseException], ...] | None' = None, overlap: 'bool' = True, updates: 'int' = 1, resume: 'bool' = False, keep_train_states: 'bool' = False, log: 'Callable[[str], None]' = <built-in function print>) -> 'list[dict]'
-  write_part: def kilearn_run.rl.rounds.write_part(d: 'Path', index: 'int', rows: 'Sequence[Row]') -> 'None'
-  write_rows: def kilearn_run.rl.rounds.write_rows(d: 'Path', rows: 'Sequence[Row]') -> 'None'
+  train_rounds: def kilearn_run.rl.training.train_rounds(folder: 'Folder', trainer, *, rounds: 'int', lr: 'float', schedule: 'Mapping[str, Any] | None' = None, null: 'bool' = False, soup_every: 'int | None' = None, soup_form: 'str' = 'exact', publish: 'Callable[[Path, Path], Mapping] | None' = None, refused: 'tuple[type[BaseException], ...] | None' = None, overlap: 'bool' = True, updates: 'int' = 1, resume: 'bool' = False, keep_train_states: 'bool' = False, log: 'Callable[[str], None]' = <built-in function print>) -> 'list[dict]'
+  write_part: def kilearn_run.rl.parts.write_part(d: 'Path', index: 'int', rows: 'Sequence[Row]') -> 'None'
+  write_rows: def kilearn_run.rl.parts.write_rows(d: 'Path', rows: 'Sequence[Row]') -> 'None'
+
+module kilearn_run.rl.sampling
+  Rollouts: class kilearn_run.rl.sampling.Rollouts(object)(folder: 'Folder', sampler: 'GroupSampler', server: 'Server', *, name: 'str', served_dir: 'str | Path', sampling: 'Mapping[str, Any] | None' = None, publish: 'Callable[[Path, Path], Mapping] | None' = None, probe: 'Callable[[Server, str], Any] | None' = None, reset_cache: 'bool' = False, keep: 'int' = 2, keep_episodes: 'int | None' = None, api_key: 'str | None' = None, timeout: 'float' = 600.0, log: 'Callable[[str], None]' = <built-in function print>)
+    .policy(self) -> 'Policy'
+    .roll(self, r: 'int') -> 'tuple[dict[str, Any], StepTries]'
+    .run(self, rounds: 'int', *, resume: 'bool' = False) -> 'list[dict[str, Any]]'
+    .serve(self, adapter_dir: 'Path', index: 'int') -> 'dict[str, Any]'
+    .settings(self) -> 'dict[str, Any]'
+
+module kilearn_run.rl.training
+  SOUP_WEIGHTS: tuple = (0.5, 0.35, 0.15)
+  checkpoint_rounds: def kilearn_run.rl.training.checkpoint_rounds(applied: 'Sequence[bool]', every: 'int') -> 'list[int]'
+  cosine_lr: def kilearn_run.rl.training.cosine_lr(step: 'int', steps: 'int', lr: 'float', *, warmup: 'int' = 0, floor: 'float' = 0.0) -> 'float'
+  soup_picks: def kilearn_run.rl.training.soup_picks(saved: 'Sequence') -> 'tuple'
+  train_rounds: def kilearn_run.rl.training.train_rounds(folder: 'Folder', trainer, *, rounds: 'int', lr: 'float', schedule: 'Mapping[str, Any] | None' = None, null: 'bool' = False, soup_every: 'int | None' = None, soup_form: 'str' = 'exact', publish: 'Callable[[Path, Path], Mapping] | None' = None, refused: 'tuple[type[BaseException], ...] | None' = None, overlap: 'bool' = True, updates: 'int' = 1, resume: 'bool' = False, keep_train_states: 'bool' = False, log: 'Callable[[str], None]' = <built-in function print>) -> 'list[dict]'
 
 module kilearn_run.run
   RunFolder: class kilearn_run.run.folder.RunFolder(object)(path: 'str | Path')
