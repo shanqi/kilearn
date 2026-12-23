@@ -14,7 +14,9 @@ of its sampling and its training instead of their sum; the next round still samp
 so the run is as on-policy as it was. `train_rounds(overlap=False)` waits for the whole round first: the same bytes,
 later.
 
-    init/run.json                                 both: the run's settings, plain data ("training", then "sampling")
+    init/run.json                                 both: the run's settings, plain data ("training", then "sampling"),
+                                                  and what each side ran on: its software ("environment", by side),
+                                                  the trainer's facts ("backend"), the server's ("server")
     init/adapter, init/load.json, init/TRAINED   training: round 0's adapter (the start adapter, untrained)
     init/served.json, init/probe.json             sampling: what it served as round 0's policy; the server's probe
     NNN/served.json                               sampling: the policy round NNN sampled from (name, version, digest)
@@ -48,8 +50,9 @@ later.
                                                   run, so the other side, asked for more, stops at once
     soup/adapter or soup/peft, soup/soup.json     training: the late/mid/early soup, when asked
     done.json                                     sampling: how the run ended
-    resumes/NNN/resume.json, resumes/NNN/set_aside/   training: a resume (where, from what) and what it set aside
-    resumes/NNN/sampling.json                     sampling: it took that resume up
+    resumes/NNN/resume.json, resumes/NNN/set_aside/   training: a resume (where, from what, what it runs on now) and
+                                                  what it set aside
+    resumes/NNN/sampling.json                     sampling: it took that resume up (and what it runs on now)
 
 Each side starts in a rounds folder that holds none of its own records (an earlier run's rounds): either refuses
 one that does with FileExistsError, before it writes anything, unless it is told to resume the run there

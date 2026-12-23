@@ -1,6 +1,6 @@
 """What both sides of an RL run read and write to record the run and resume it (`kilearn_run.rl.rounds`): the run's
-settings (init/run.json), the resumes recorded under resumes/, the rounds trained, and the wait for each side of an
-earlier run to have ended. The training side's own part of a resume (taking the trainer's state back, setting aside
+settings and what each side ran on (init/run.json), the resumes recorded under resumes/, the rounds trained, and the
+wait for each side of an earlier run to have ended. The training side's own part of a resume (taking the trainer's state back, setting aside
 what the run left) is in `kilearn_run.rl.training`. Nothing here imports torch; comparing a side's settings with the
 record's imports only a module the record names, where a callable or class it names differs from today's as text.
 """
@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
+from kilearn_run import site
 from kilearn_run.rl.folder import Folder, _ended_itself, _held, _Look, _lose, _read_json, _who, _write_json
 
 __all__: list[str] = []
@@ -28,15 +29,26 @@ def _settings(obj: Any) -> Any:
     return settings() if callable(settings) else None
 
 
-def _record_run(folder: Folder, side: str, settings: Mapping[str, Any]) -> None:
-    """init/run.json gains `side`'s settings. The training side writes before init/TRAINED and the sampling side
-    only after it, so the two never write it at once."""
+def _environment() -> dict[str, Any]:
+    """The software this process runs (`kilearn_run.site.environment()`: Python, the platform, the pinned packages,
+    and kilearn's, kilearn-run's and the project's code by commit and digest). It loads no torch."""
+    return site.environment()
+
+
+def _record_run(folder: Folder, side: str, settings: Mapping[str, Any], ran: Mapping[str, Any]) -> None:
+    """init/run.json gains `side`'s settings, and what it ran on (`ran`): its software under "environment", by side,
+    and the rest as it is ("backend" for the training side, "server" for the sampling side). The training side writes
+    before init/TRAINED and the sampling side only after it, so the two never write it at once. A resume compares the
+    settings only: what a side runs on may change across a resume, which records its own (resumes/NNN/)."""
     path = folder.init / "run.json"
     try:
         held = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         held = {"schema": RUN_SCHEMA}
     held[side] = dict(settings)
+    ran = dict(ran)
+    held.setdefault("environment", {})[side] = ran.pop("environment")
+    held.update(ran)
     _write_json(path, held)
 
 

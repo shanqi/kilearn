@@ -19,8 +19,8 @@ from kilearn_run.hashing import sha256_file
 from kilearn_run.rl.folder import Folder, _held, _Live, _now, _read_json, _starts_empty, _write_json
 from kilearn_run.rl.groups import described
 from kilearn_run.rl.parts import RoundParts
-from kilearn_run.rl.resume import (RUN_SCHEMA, _differ, _last_trained, _plain, _record_run, _resume_dir, _settings,
-                                   _wait_ended)
+from kilearn_run.rl.resume import (RUN_SCHEMA, _differ, _environment, _last_trained, _plain, _record_run, _resume_dir,
+                                   _settings, _wait_ended)
 from kilearn_run.rl.rounds import peft_publisher
 from kilearn_run.stages.rows import RoundRows, Row
 
@@ -96,6 +96,9 @@ class StatefulTrainer(Protocol):
 class TrainerDetails(Protocol):
     """What `train_rounds` reads of a trainer where it has it, each member on its own, by name (RLTrainer has all):
     - `settings()`: what it was built with, as plain data: init/run.json's "trainer", which a resume must match;
+    - `facts()`: what it runs on (its backend's device, memory, dtype support and library versions, as
+      `Backend.facts`), as plain data: init/run.json's "backend", and each resume's (resumes/NNN/resume.json), which
+      may differ;
     - `seconds` and `init`: what loading it took, and the adapter it started from: init/load.json's;
     - `refusals`: the exceptions with which it refuses a round (`train_rounds(refused=None)`; none without it);
     - `signal`: its policy gradient, whose `form` "tis" refuses `updates` > 1;
@@ -109,6 +112,8 @@ class TrainerDetails(Protocol):
     recipe: Recipe
 
     def settings(self) -> Any: ...
+
+    def facts(self) -> Mapping[str, Any]: ...
 
 
 def cosine_lr(step: int, steps: int, lr: float, *, warmup: int = 0, floor: float = 0.0) -> float:
@@ -182,7 +187,10 @@ def train_rounds(folder: Folder, trainer: RoundTrainer, *, rounds: int, lr: floa
     The resume waits for both sides of the earlier run to have ended, and counts a side whose heartbeat went stale as
     ended, "lost", with no marking by hand. A side of it that still beats in a run that is not stopped is running:
     refused (RuntimeError). The training settings (these and the trainer's `settings()`) go into init/run.json before
-    round 0's adapter is saved; a resumed run's must equal them.
+    round 0's adapter is saved; a resumed run's must equal them. What this side runs on goes there too, never compared:
+    its software (`kilearn_run.site.environment()`, under "environment", "training") and the trainer's `facts()`
+    ("backend": its device, memory and library versions; None for a trainer without them). A resume records its own,
+    which may differ, in resumes/NNN/resume.json.
     Where the trainer keeps its optimizer's state (`save_state`), train_state.pt is written beside each adapter and
     its hash recorded in that round's step.json (init's in load.json); once it is, the one before it is removed, so
     the folder holds the latest only (each is about twice the adapter, in fp32, and nothing reads the older ones).
@@ -222,11 +230,12 @@ def train_rounds(folder: Folder, trainer: RoundTrainer, *, rounds: int, lr: floa
                 "soup_every": soup_every, "soup_form": soup_form, "overlap": overlap, "updates": updates,
                 "publish": None if publish is None else described(publish), "refused": [described(t) for t in refusals],
                 "keep_train_states": keep_train_states, "trainer": _settings(trainer)}
+    ran = {"environment": _environment(), "backend": _facts(trainer)}  # what it runs on: recorded, never compared
     live = _Live(folder, "training", log)
     try:
         resumed = None
         if resume and _held(folder, "training"):
-            resumed = _resume_training(folder, trainer, settings, live=live, log=log)
+            resumed = _resume_training(folder, trainer, settings, ran, live=live, log=log)
         else:
             _starts_empty(folder, "training")
             live.claim()
@@ -237,7 +246,7 @@ def train_rounds(folder: Folder, trainer: RoundTrainer, *, rounds: int, lr: floa
             out = _train_rounds(folder, trainer, settings, rounds=rounds, lr=lr, schedule=schedule, null=null,
                                 soup_every=soup_every, soup_form=soup_form, publish=publish, refusals=refusals,
                                 marked=marked, overlap=overlap, updates=updates, keep_train_states=keep_train_states,
-                                resumed=resumed, live=live, log=log)
+                                resumed=resumed, ran=ran, live=live, log=log)
             ended = "rounds" if _last_trained(folder) >= rounds - 1 else "stopped"
             return out
         except BaseException as error:
@@ -255,6 +264,12 @@ def train_rounds(folder: Folder, trainer: RoundTrainer, *, rounds: int, lr: floa
                     folder.stop()
     finally:
         live.close()
+
+
+def _facts(trainer: RoundTrainer) -> dict | None:
+    """What the trainer runs on (`TrainerDetails.facts`), where it says; else None."""
+    facts = getattr(trainer, "facts", None)
+    return dict(facts()) if callable(facts) else None
 
 
 def _save_state(trainer: RoundTrainer, d: Path, folder: Folder) -> dict | None:
@@ -278,11 +293,12 @@ def _train_rounds(folder: Folder, trainer: RoundTrainer, settings: Mapping[str, 
                   schedule: Mapping[str, Any] | None, null: bool, soup_every: int | None, soup_form: str,
                   publish: Callable[[Path, Path], Mapping] | None, refusals: tuple[type[BaseException], ...],
                   marked: list[BaseException], overlap: bool, updates: int, keep_train_states: bool,
-                  resumed: Mapping[str, Any] | None, live: _Live, log: Callable[[str], None]) -> list[dict]:
+                  resumed: Mapping[str, Any] | None, ran: Mapping[str, Any], live: _Live,
+                  log: Callable[[str], None]) -> list[dict]:
     init = folder.init
     if resumed is None:
         init.mkdir(parents=True, exist_ok=True)
-        _record_run(folder, "training", settings)
+        _record_run(folder, "training", settings, ran)
         trainer.save(init / "adapter")
         kept = _save_state(trainer, init, folder)
         _write_json(init / "load.json", {**getattr(trainer, "seconds", {}), "init": getattr(trainer, "init", None),
@@ -424,13 +440,13 @@ def _set_aside(folder: Folder, r: int, to: Path) -> tuple[list[str], bool]:
     return moved, kept
 
 
-def _resume_training(folder: Folder, trainer: RoundTrainer, settings: Mapping[str, Any], *, live: _Live,
-                     log: Callable[[str], None]) -> dict:
+def _resume_training(folder: Folder, trainer: RoundTrainer, settings: Mapping[str, Any], ran: Mapping[str, Any], *,
+                     live: _Live, log: Callable[[str], None]) -> dict:
     """Resume the training side of the run in `folder` (`train_rounds(resume=True)`): checked first, nothing written
     until every check passed but this side's heartbeat, which it holds once both sides of the earlier run have ended
     (`live`); then the trainer takes back its last trained round's adapter and state, what the run left after that
-    round is set aside, and the resume is recorded (resumes/NNN/resume.json), which the sampling side waits for.
-    Returns that record."""
+    round is set aside, and the resume is recorded (resumes/NNN/resume.json, with what this side runs on now: `ran`),
+    which the sampling side waits for. Returns that record."""
     try:
         run = _read_json(folder.init / "run.json")
     except FileNotFoundError:
@@ -485,7 +501,7 @@ def _resume_training(folder: Folder, trainer: RoundTrainer, settings: Mapping[st
     to.mkdir(parents=True)  # before anything moves: a sampling side told to resume sees a resume under way
     moved, kept = _set_aside(folder, r, to / "set_aside")
     out = {"resume": k, "round": r + 1, "from": d.name, "rolled": kept, "set_aside": moved, "time": _now(),
-           "trainer": taken}
+           "trainer": taken, **ran}
     try:
         _write_json(to / "resume.json", out)  # last: the sampling side waits for it
     except BaseException:
