@@ -216,11 +216,22 @@ def load_teacher(backend, artifact, adapter, *, base_dtype):
     return loaded, teacher
 
 
+def _teacher_of(artifact, adapter) -> dict:
+    """The teacher `load_teacher` will name, from the artifacts' manifests, without loading a weight."""
+    from kilearn import manifest as mf
+
+    teacher = {"digest": mf.read(artifact)["digest"], "artifact": str(artifact)}
+    return teacher if adapter is None else {"digest": mf.read(adapter)["digest"], "artifact": str(adapter),
+                                            "base": teacher}
+
+
 def cmd_answers(args, settings: Settings) -> int:
     """A model's answers to one split of a task (`--source`, GSM8K unless named): the artifact answers every
     question of the shard greedily, with the task's answer-line instruction in the prompt, and each batch is
-    appended to the rows file as it finishes, so a restarted job continues. The record beside the rows is written
-    last; `compile <task>-answers` and `score` read only recorded shards."""
+    appended to the rows file as it finishes, so a restarted job continues. The teacher and the setting are recorded
+    before the first row, and a shard begun or resumed with others than its split records is refused before the
+    model loads (`teacher_answers.asked`). The record beside the rows is written last; `compile <task>-answers` and
+    `score` read only recorded shards."""
     import torch
     from kilearn.codec import Codec
     from kilearn_run import sources
@@ -253,12 +264,6 @@ def cmd_answers(args, settings: Settings) -> int:
     out.mkdir(parents=True, exist_ok=True)
     name = teacher_answers.shard_name(args.split, k, n)
     rows_path = out / f"{name}.jsonl"
-    done = set()
-    if rows_path.exists():
-        done = {json.loads(line)["id"] for line in rows_path.read_text(encoding="utf-8").splitlines()}
-    todo = sorted((q for q in questions if q[0] not in done), key=lambda q: (len(q[1]), q[0]))  # like lengths together
-    backend = backend_for(args.backend)
-    loaded, teacher = load_teacher(backend, artifact, args.adapter, base_dtype=args.base_dtype)
     setting = {"instruction": instruction, "max_new_tokens": args.max_new_tokens, "precision": args.precision,
                "base_dtype": args.base_dtype, "template_kwargs": _kv(args.template_kwarg), "decoding": "greedy",
                "split": args.split}
@@ -268,6 +273,16 @@ def cmd_answers(args, settings: Settings) -> int:
         setting["stage"] = args.stage
     if second_pass is not None:
         setting["without_target_in"] = second_pass
+    expected = _teacher_of(artifact, args.adapter)
+    teacher_answers.asked(out, args.split, name, teacher=expected, setting=setting)  # refused before the load
+    done = set()
+    if rows_path.exists():
+        done = {json.loads(line)["id"] for line in rows_path.read_text(encoding="utf-8").splitlines()}
+    todo = sorted((q for q in questions if q[0] not in done), key=lambda q: (len(q[1]), q[0]))  # like lengths together
+    backend = backend_for(args.backend)
+    loaded, teacher = load_teacher(backend, artifact, args.adapter, base_dtype=args.base_dtype)
+    if teacher != expected:  # the files changed between the manifest's read and the load
+        raise SystemExit(f"the teacher loaded is {teacher}, not {expected} as its manifest said a moment before")
     print(f"{name}: {len(todo)} questions to answer ({len(done)} already in {rows_path.name})", flush=True)
     answered = len(done)
     with rows_path.open("a", encoding="utf-8") as handle:
@@ -386,6 +401,10 @@ def cmd_probe(args, settings: Settings) -> int:
     """C4 for a finished run: exact match on the same held-out items of the task its set was compiled from, base
     vs the run's final artifact.
 
+    The items are the split's first `--items`, or for a task that names a `STRATUM` (MATH: its subject) a draw
+    stratified by it from `--draw-seed` (`probes.drawn`), recorded with the measurements, in the cache's key and in
+    the report: a probe is compared only with one drawn the same way.
+
     An adapter run loads its base once: the base answers, the adapter is attached to that same model (kilearn's
     `adapters.attach`, which verifies the base and the adapter's files), and it answers again. `--before-cache`
     names a folder of base measurements keyed by the base artifact's digest, the items and the decoding, so a sweep
@@ -410,8 +429,6 @@ def cmd_probe(args, settings: Settings) -> int:
     final_dir = Path(summary["final_checkpoint"]) / "artifact"
     tokenizer_dir = base_dir.parent / "tokenizer"
     codec = Codec.load(tokenizer_dir, template_kwargs=_kv(args.template_kwarg))
-    items = probes.items(recipe["data"], split=args.split, n=args.items)
-    ids = probes.ids_of(items)
     # a probe answers on one device: a run trained on replicas is probed on the first of its cards, not loaded
     # onto all of them (a run trained on two cards and probed where one is free would ask for cuda:1); with the
     # run's own options, so its CUDA allocator is applied as the backend is built, before CUDA starts, as in the run
@@ -425,6 +442,9 @@ def cmd_probe(args, settings: Settings) -> int:
 
     source = compiled.read(recipe["data"], verify_shards=False)["source"]
     task = sources.task_of(source)
+    items, draw = probes.drawn(recipe["data"], split=args.split, n=args.items, by=getattr(task, "STRATUM", None),
+                               seed=args.draw_seed)
+    ids = probes.ids_of(items)
     instruction = source.get("instruction")
     if args.answer_line:
         instruction = task.ANSWER_LINE
@@ -436,6 +456,9 @@ def cmd_probe(args, settings: Settings) -> int:
         setting["instruction"] = instruction  # absent when there is none, so earlier base measurements stay valid
     if args.stage:
         setting["stage"] = args.stage  # absent when decoding is not staged, for the same reason
+    drew = {} if draw["kind"] == "first" else {"draw": draw}  # absent for the first items, for the same reason
+    if drew:
+        setting["draw"] = {k: v for k, v in draw.items() if k != "strata"}  # the strata follow from the rest
     cached = None
     if args.before_cache:
         from kilearn_run.hashing import sha256_json
@@ -445,7 +468,8 @@ def cmd_probe(args, settings: Settings) -> int:
     def measure(model) -> dict:
         return probes.exact_match(model, codec, task, args.data, items, device=backend.device,
                                   precision=recipe["precision"], batch_size=args.batch_size,
-                                  max_new_tokens=args.max_new_tokens, instruction=instruction, stage=args.stage)
+                                  max_new_tokens=args.max_new_tokens, instruction=instruction,
+                                  stage=args.stage) | drew
 
     results = {}
     if cached is not None and cached.exists():
@@ -791,6 +815,9 @@ def add_commands(sub, settings: Settings = DEFAULT) -> None:
     p.add_argument("--before-cache", metavar="DIR", default=None,
                    help="a folder of base measurements keyed by base digest, items and decoding: read if present, "
                         "written if not")
+    p.add_argument("--draw-seed", type=int, default=0,
+                   help="the seed of a draw stratified by the task's STRATUM (MATH: subject); a task without one "
+                        "takes the split's first items")
     _runs(p, cmd_probe, settings)
 
     p = sub.add_parser("score", help="answers folders under a root as a table: exact match, groups, gain over base")

@@ -22,7 +22,7 @@ from kilearn_run.data import compiled
 from kilearn_run.run.folder import RunFolder
 from kilearn_run.sources import gsm8k
 
-__all__ = ["answer", "exact_match", "first_turn", "greedy", "in_halves", "items", "record"]
+__all__ = ["answer", "drawn", "exact_match", "first_turn", "greedy", "in_halves", "items", "record"]
 
 
 final_number, same_number = gsm8k.final_number, gsm8k.same_number  # the answer format is the source's
@@ -44,6 +44,18 @@ def items(set_dir: str | Path, *, split: str, n: int) -> list[dict]:
             break
         out.append(example.meta)
     return out
+
+
+def drawn(set_dir: str | Path, *, split: str, n: int, by: str | None = None, seed: int = 0) -> tuple[list[dict], dict]:
+    """`n` examples of the split, with the question text and gold answer from their meta, and how they were drawn
+    (`compiled.draw`): the first `n` without `by`; with it (a task's `STRATUM`, MATH's `subject`), stratified by
+    that meta key from `seed`. The draw is part of the probe's identity: a probe records it, a base measurement is
+    cached under it, and C4 pairs a before and an after only when it is the same."""
+    if not by:
+        return items(set_dir, split=split, n=n), {"kind": "first"}
+    metas = compiled.metas_of(set_dir, compiled.read(set_dir, verify_shards=False), split)
+    positions, how = compiled.draw(metas, n, by=by, seed=seed)
+    return [metas[p] for p in positions], how
 
 
 def greedy(model, input_ids: torch.Tensor, attention_mask: torch.Tensor, *, max_new_tokens: int, pad_id: int,
@@ -192,9 +204,11 @@ def rescored(result: dict) -> dict:
 
 
 def record(folder: RunFolder, result: dict, *, when: str, step: int) -> None:
-    """Write a probe event the verdict reads (`when` is before or after)."""
+    """Write a probe event the verdict reads (`when` is before or after), with the draw of a probe whose items were
+    not the first n (`drawn`)."""
+    drew = {"draw": result["draw"]} if "draw" in result else {}  # absent for the first n, as before draws
     folder.event("probe", step=step, when=when, name=result["name"], items=result["items"], scores=result["scores"],
-                 mean=result["mean"], replies=result["replies"])
+                 mean=result["mean"], replies=result["replies"], **drew)
 
 
 def ids_of(probe_items: Iterable[dict]) -> list[str]:

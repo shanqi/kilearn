@@ -170,7 +170,7 @@ whether the run learned:
 | C1 train trend | the last window's mean is below the first window's by more than twice the standard error of the difference, and log-loss over the second half does not trend upward (Mann–Kendall, two-sided 5%) |
 | C2 held-out | the paired bootstrap interval of (last − first) per-example held-out losses lies below zero |
 | C3 health | every gradient norm finite, nothing quarantined, the learning rate followed its schedule, no failure in training |
-| C4 task probe | (when a probe ran) the paired interval of (after − before) excludes zero |
+| C4 task probe | (when a probe ran) the paired interval of (after − before) excludes zero; a before and an after are paired only when they drew their items the same way |
 
 CONVERGING when C1–C3 pass; DIVERGING when the loss rises, a held-out loss is not finite (recorded as null) or C3
 fails; FLAT when nothing moved beyond noise; INCONCLUSIVE with too little to decide, or when a shuffled-labels control
@@ -225,10 +225,14 @@ the same data compiled elsewhere has the same digest. `read()` verifies the dige
   the project that compiled it registers its consent check before reading it.
 - **Tasks:** a task is a source that is also a benchmark: a module with every name in `sources.REQUIRED` (`NAME`,
   `REPO`, `REVISION`, `FILES`, `ANSWER_LINE`, `APART`, `verify`, `source_record`, `conversations`, `read_answer`,
-  `same_answer`; `cluster` is optional). GSM8K, GSM-Plus and MATH are built in, with a teacher's-answers source over
-  any task; a project adds its own with `sources.register(module, by=)`. A task's name may not end in `-answers`
-  (`compile <task>-answers` names its teacher's answers), and one repository is read by one task (`task_of` finds a
-  compiled set's task by it).
+  `same_answer`; `cluster` and `STRATUM`, the meta key a probe draws its items across, are optional). GSM8K, GSM-Plus
+  and MATH are built in, with a teacher's-answers source over any task; a project adds its own with
+  `sources.register(module, by=)`. A task's name may not end in `-answers` (`compile <task>-answers` names its
+  teacher's answers), and one repository is read by one task (`task_of` finds a compiled set's task by it).
+- **Teacher's answers:** `answers` records each shard's teacher (its digest, and its base's for an adapter) and
+  decoding setting in `asked-<split>-<K>of<N>.json` before the shard's first row, and checks them before the model
+  loads: a shard begun or resumed with another teacher or setting than any shard of the split records is refused,
+  naming what differs (`answers.asked`), and so are rows no record speaks for (`answers.unrecorded`).
 - **Connectors:** `sources.register_connector(name, connect, by=)`, a named function from a project's export to kilearn
   records, for a command line to call by name.
 
@@ -403,7 +407,12 @@ same request (`test_rl_rounds.py`).
 ## Evals (`kilearn_run.evals`)
 
 - **The task probe** (`evals.probes`): exact match on a task's items before and after a run, for the verdict's C4.
-  `items(set_dir, split=, n=)` takes the first items of a compiled set's split; `exact_match` renders each question
+  `items(set_dir, split=, n=)` takes the first items of a compiled set's split; `drawn(set_dir, split=, n=, by=,
+  seed=)` draws them across a task's `STRATUM` instead (MATH's first items by id are all algebra): each subject its
+  share of n by largest remainder, within it the items whose SHA-256 of seed and id is smallest (`compiled.draw`).
+  `kilearn-run probe` draws so for a task with a `STRATUM` (`--draw-seed`, 0 by default) and records the draw in the
+  probe's setting, its cache key and its event, so a before and an after drawn differently are never paired; a task
+  without one takes the first items, and its records are what they were. `exact_match` renders each question
   through the artifact's codec, decodes greedily with the model's own `generate` (`greedy`; `stage=` decodes that
   many tokens at a time and drops finished rows), reads the reply by the task's rule and records every reply;
   `record` writes the probe event the verdict reads. `answer` is the same decoding for any `(id, question, gold)`

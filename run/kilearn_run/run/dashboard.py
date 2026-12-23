@@ -165,7 +165,8 @@ def _probe(path: Path) -> dict | None:
     lo, hi = (d.get("ci95") or [None, None])
     task = None if lo is None else "IMPROVED" if lo > 0 else "REGRESSED" if hi < 0 else "UNRESOLVED"
     return {"name": c4.get("name") or reports[-1].stem, "before": c4.get("before_mean"), "after": c4.get("after_mean"),
-            "difference": d.get("mean"), "ci95": d.get("ci95"), "pairs": d.get("pairs"), "task": task}
+            "difference": d.get("mean"), "ci95": d.get("ci95"), "pairs": d.get("pairs"), "task": task,
+            "draw": (r.get("setting") or {}).get("draw")}  # None: the split's first items (`probes.drawn`)
 
 
 def _memory_gb(memory: dict | None) -> float | None:
@@ -250,7 +251,8 @@ def render_table(view: dict, *, match: str = "") -> str:
                      fmt(held[0] if held else None, ".4f"), fmt(held[-1] if held else None, ".4f"),
                      fmt(min(held) if held else None, ".4f"), fmt(v["median_step_seconds"], ".2f"),
                      fmt(max(memory) if memory else None, ".1f"), fmt(wall, ".1f"),
-                     "—" if not probe else "line" if str(probe.get("name")).endswith("answer_line") else "bare",
+                     "—" if not probe else ("line" if str(probe.get("name")).endswith("answer_line") else "bare")
+                     + (f" by {probe['draw'].get('by')}" if probe.get("draw") else ""),  # its items drawn by a stratum
                      fmt(probe.get("before"), ".3f"), fmt(probe.get("after"), ".3f"), probe.get("task") or "—",
                      v["verdict"] or "—"))
     widths = [max(len(r[i]) for r in rows) for i in range(len(head))]

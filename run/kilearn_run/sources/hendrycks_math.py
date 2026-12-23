@@ -8,7 +8,9 @@ dated 2025-01-02.
 
 A problem's gold answer is the content of the last `\boxed{}` of its solution. The question is asked with an answer
 line, as GSM8K's is, and the gold conversation is the solution followed by that line, so a model trained on the
-dataset's own solutions learns the format the probe reads. A row's group is its level (`Level 1` to `Level 5`).
+dataset's own solutions learns the format the probe reads. A row's group is its level (`Level 1` to `Level 5`), and
+its `subject` the stratum a probe's items are drawn by (`STRATUM`): its ids sort by subject, so the first problems of
+a split are algebra's.
 
 Answers are compared as text after a normalisation, the rules of the dataset's own repository
 (`hendrycks/math`, `math_equivalence.py`, MIT) written again here with a few more: `\dfrac` and `\tfrac` are
@@ -79,6 +81,7 @@ FILES = {
 }
 ANSWER_LINE = "Finish with the final answer alone on the last line, in the form: #### <answer>"
 APART: tuple[str, ...] = ()
+STRATUM = "subject"  # the meta key a probe's items are drawn stratified by (`kilearn_run.data.compiled.draw`)
 WRAPPERS = ("\\text", "\\textbf", "\\textit", "\\mbox", "\\mathrm", "\\mathbf", "\\boxed", "\\fbox")
 THOUSANDS = re.compile(r"-?\d{1,3}(?:,\d{3})+(?:\.\d+)?")
 PLAIN = re.compile(r"-?\d+(?:\.\d+)?")

@@ -173,6 +173,21 @@ def test_a_task_probe_report_shows_its_task_line(tmp_path):
                "difference": {"mean": -0.13, "ci95": [-0.215, -0.045], "pairs": 200}}}), encoding="utf-8")
     view = dashboard.collect([tmp_path])["runs"][0]
     assert view["probe"]["task"] == "REGRESSED" and view["probe"]["before"] == 0.6
+    assert view["probe"]["draw"] is None  # the split's first items, as every probe before draws took them
+
+
+def test_a_probe_drawn_by_a_stratum_says_so_in_the_table(tmp_path):
+    folder = make_run(tmp_path, "drawn")
+    (folder.path / "probes").mkdir()
+    draw = {"kind": "stratified", "by": "subject", "seed": 0}
+    (folder.path / "probes" / "math_exact_match.json").write_text(json.dumps({
+        "setting": {"base_digest": "b" * 64, "draw": draw},
+        "C4": {"name": "math_exact_match", "before_mean": 0.3, "after_mean": 0.4,
+               "difference": {"mean": 0.1, "ci95": [0.02, 0.18], "pairs": 200}}}), encoding="utf-8")
+    view = dashboard.collect([tmp_path])
+    assert view["runs"][0]["probe"]["draw"] == draw
+    row = next(line for line in dashboard.render_table(view).splitlines() if line.startswith("drawn"))
+    assert "bare by subject" in row and "IMPROVED" in row
 
 
 def test_the_table_puts_main_runs_side_by_side_and_filters_by_name(tmp_path):

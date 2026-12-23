@@ -697,8 +697,10 @@ module kilearn_run.data.compiled
   SCHEMA: str = 'kiln.dataset/1'
   codec_of: def kilearn_run.data.compiled.codec_of(manifest: 'Mapping') -> 'dict'
   digest_of: def kilearn_run.data.compiled.digest_of(manifest: 'Mapping') -> 'str'
+  draw: def kilearn_run.data.compiled.draw(metas: 'Sequence[Mapping]', n: 'int', *, by: 'str | None' = None, seed: 'int' = 0) -> 'tuple[list[int], dict]'
   examples_of: def kilearn_run.data.compiled.examples_of(set_dir: 'str | Path', manifest: 'Mapping', split: 'str') -> 'Iterable[Example]'
   location_of: def kilearn_run.data.compiled.location_of(manifest: 'Mapping') -> 'dict'
+  metas_of: def kilearn_run.data.compiled.metas_of(set_dir: 'str | Path', manifest: 'Mapping', split: 'str') -> 'list[dict]'
   read: def kilearn_run.data.compiled.read(set_dir: 'str | Path', *, verify_shards: 'bool' = True) -> 'dict'
   register_alias: def kilearn_run.data.compiled.register_alias(name: 'str', *, leaves_out: 'tuple[str, ...]' = ('location',), location: 'Callable[[Mapping], dict] | None' = None, codec_paths: 'tuple[str, ...]' = (), by: 'str') -> 'None'
   write: def kilearn_run.data.compiled.write(out_dir: 'str | Path', *, splits: 'Mapping[str, Iterable[Example]]', codec: 'Mapping', source: 'Mapping', compiler: 'Mapping', counts: 'Mapping', shard_rows: 'int' = 1024, location: 'Mapping | None' = None) -> 'dict'
@@ -952,6 +954,7 @@ module kilearn_run.evals.env_probe
 
 module kilearn_run.evals.probes
   answer: def kilearn_run.evals.probes.answer(model, codec: 'Codec', questions: 'Sequence[tuple[str, str, str]]', *, device, max_new_tokens: 'int', batch_size: 'int', precision: 'str', stage: 'int' = 0, task=<module 'kilearn_run.sources.gsm8k' from '<kilearn_run>/sources/gsm8k.py'>) -> 'Iterator[list[dict]]'
+  drawn: def kilearn_run.evals.probes.drawn(set_dir: 'str | Path', *, split: 'str', n: 'int', by: 'str | None' = None, seed: 'int' = 0) -> 'tuple[list[dict], dict]'
   exact_match: def kilearn_run.evals.probes.exact_match(model, codec: 'Codec', task, data_dir: 'str | Path', probe_items: 'Sequence[dict]', *, device, max_new_tokens: 'int' = 320, batch_size: 'int' = 8, precision: 'str' = 'bf16', instruction: 'str | None' = None, stage: 'int' = 0) -> 'dict'
   first_turn: def kilearn_run.evals.probes.first_turn(text: 'str', end_of_turn: 'str') -> 'str'
   greedy: def kilearn_run.evals.probes.greedy(model, input_ids: 'torch.Tensor', attention_mask: 'torch.Tensor', *, max_new_tokens: 'int', pad_id: 'int', stop_ids: 'Sequence[int]', stage: 'int' = 0) -> 'list[torch.Tensor]'

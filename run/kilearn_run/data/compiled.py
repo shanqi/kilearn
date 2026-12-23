@@ -20,10 +20,11 @@ a function that finds them. Such a set is read and verified as it was written; o
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping, Sequence
 
 from kilearn_run.hashing import sha256_file, sha256_json
 
@@ -33,8 +34,8 @@ if TYPE_CHECKING:
 # torch, safetensors and kilearn.checkpoint are imported where shards are written or read, not here: the commands
 # that import this module at start (a project's command line, `--help`) then do not start torch.
 
-__all__ = ["DatasetError", "Example", "LOCATION", "MANIFEST", "SCHEMA", "codec_of", "digest_of", "examples_of",
-           "location_of", "read", "register_alias", "write"]
+__all__ = ["DatasetError", "Example", "LOCATION", "MANIFEST", "SCHEMA", "codec_of", "digest_of", "draw",
+           "examples_of", "location_of", "metas_of", "read", "register_alias", "write"]
 
 
 SCHEMA = "kiln.dataset/1"
@@ -237,6 +238,47 @@ def examples_of(set_dir: str | Path, manifest: Mapping, split: str) -> Iterable[
             n = int(tensors["lengths"][r])
             yield Example(tuple(tensors["input_ids"][r, :n].tolist()), tuple(tensors["target_mask"][r, :n].tolist()),
                           dict(meta[r]))
+
+
+def metas_of(set_dir: str | Path, manifest: Mapping, split: str) -> list[dict]:
+    """Every example's meta record of a split in canonical order, read from the sidecars alone."""
+    if split not in manifest["splits"]:
+        raise DatasetError("dataset.split", f"no split {split!r}; have {sorted(manifest['splits'])}")
+    return [dict(meta) for shard in manifest["splits"][split]["shards"]
+            for meta in json.loads((Path(set_dir) / shard["sidecar"]["file"]).read_text(encoding="utf-8"))]
+
+
+def draw(metas: Sequence[Mapping], n: int, *, by: str | None = None, seed: int = 0) -> tuple[list[int], dict]:
+    """Which `n` of a split's examples (their metas in canonical order) a measurement takes, as positions in that
+    order, and the record of how they were drawn.
+
+    Without `by`, the first `n`: {"kind": "first"}. A split compiled in the order of its ids is then whatever sorts
+    first: MATH's test split by id is algebra for its first 1,187 problems. With `by` (a meta key, MATH's `subject`)
+    the draw is stratified: each value of the key gets its share of `n` in proportion to its examples (whole numbers
+    by the largest remainder, a tie to the value met first), and takes its examples with the smallest SHA-256 of
+    `seed` and id. The record is {"kind": "stratified", "by", "seed", "strata": examples taken per value}. Both are
+    pure functions of the metas, `n`, `by` and `seed`: the same on any machine and in any release of Python."""
+    if not by:
+        return list(range(min(max(n, 0), len(metas)))), {"kind": "first"}
+    if type(seed) is not int:
+        raise ValueError(f"a draw's seed is an integer, got {seed!r}")
+    strata: dict[Any, list[int]] = {}
+    for position, meta in enumerate(metas):
+        if by not in meta:
+            raise DatasetError("draw.by", f"{meta.get('id', f'example {position}')} has no {by!r} to be drawn by")
+        strata.setdefault(meta[by], []).append(position)
+    total, n = len(metas), min(max(n, 0), len(metas))
+    shares = {value: n * len(members) // total for value, members in strata.items()} if total else {}
+    left = n - sum(shares.values())
+    order = sorted(strata, key=lambda v: -(n * len(strata[v]) % total))  # stable: a tie keeps the first value met
+    for value in order[:left]:
+        shares[value] += 1
+
+    def rank(position: int) -> str:
+        return hashlib.sha256(f"{seed}\0{metas[position]['id']}".encode()).hexdigest()
+
+    taken = sorted(p for value, members in strata.items() for p in sorted(members, key=rank)[:shares[value]])
+    return taken, {"kind": "stratified", "by": by, "seed": seed, "strata": {str(v): shares[v] for v in strata}}
 
 
 def codec_matches(manifest: Mapping, model_manifest: Mapping | None) -> None:

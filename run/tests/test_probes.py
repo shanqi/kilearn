@@ -82,3 +82,145 @@ def test_a_batch_that_does_not_fit_is_decoded_in_halves_in_order():
         pass
     else:
         raise AssertionError("one row that does not fit is an error")
+
+
+# MATH's test split: its problems per subject, in the order its ids sort (`hendrycks_math.conversations`)
+MATH_TEST = {"algebra": 1187, "counting_and_probability": 474, "geometry": 479, "intermediate_algebra": 903,
+             "number_theory": 540, "prealgebra": 871, "precalculus": 546}
+
+
+def math_metas(sizes=MATH_TEST):
+    return [{"id": f"math-test-{subject}-{i:05d}", "subject": subject} for subject, n in sizes.items()
+            for i in range(n)]
+
+
+def test_a_stratified_draw_gives_each_subject_its_share_of_the_items_from_a_seed():
+    from kilearn_run.data import compiled
+
+    metas = math_metas()
+    first, how = compiled.draw(metas, 200)
+    assert first == list(range(200)) and how == {"kind": "first"}
+    assert {metas[p]["subject"] for p in first} == {"algebra"}  # what a MATH probe of 200 was
+    taken, how = compiled.draw(metas, 200, by="subject")
+    # 200 × 1187/5000 = 47.48 → 47, ... : 196 in whole shares, and the four left go to the largest remainders,
+    # .96 (counting), .84 and .84 (prealgebra, then precalculus, a tie to the one met first) and .6 (number theory)
+    assert how == {"kind": "stratified", "by": "subject", "seed": 0, "strata": {
+        "algebra": 47, "counting_and_probability": 19, "geometry": 19, "intermediate_algebra": 36,
+        "number_theory": 22, "prealgebra": 35, "precalculus": 22}}
+    assert len(taken) == 200 and taken == sorted(set(taken))  # positions, in the split's order
+    for subject, k in how["strata"].items():
+        assert sum(metas[p]["subject"] == subject for p in taken) == k
+    assert [metas[p]["id"] for p in taken[:3]] != [m["id"] for m in metas[:3]]  # not a stratum's first problems
+    assert compiled.draw(metas, 200, by="subject") == (taken, how)  # a pure function of its arguments
+    other, _ = compiled.draw(metas, 200, by="subject", seed=1)
+    assert other != taken and len(other) == 200
+    backwards = metas[::-1]  # the same problems in another order: the same ones drawn, at their own positions
+    assert {backwards[p]["id"] for p in compiled.draw(backwards, 200, by="subject")[0]} == \
+        {metas[p]["id"] for p in taken}
+    everything, how = compiled.draw(metas, 9000, by="subject")
+    assert everything == list(range(5000)) and how["strata"]["algebra"] == 1187
+    assert compiled.draw(metas, 0, by="subject")[0] == [] and compiled.draw([], 5, by="subject")[0] == []
+    with pytest.raises(compiled.DatasetError, match="has no 'level' to be drawn by"):
+        compiled.draw(metas, 10, by="level")
+
+
+def math_set(tmp_path, word_tokenizer, sizes):
+    """A compiled set shaped like MATH's test split (its ids, subjects and source), in a tiny word vocabulary."""
+    from kilearn.codec import Codec
+    from kilearn_run.data import chat
+    from kilearn_run.sources import hendrycks_math
+
+    convs = [chat.Conversation(id=m["id"], split="test",
+                               messages=({"role": "user", "content": "how are you"},
+                                         {"role": "assistant", "content": "fine thanks"}),
+                               meta={"subject": m["subject"], "final_answer": "1", "group": "Level 1"})
+             for m in math_metas(sizes)]
+    out = tmp_path / "math" / "compiled"
+    out.parent.mkdir()
+    chat.compile(convs, Codec.load(word_tokenizer), chat.ChatSpec(seq_len=64, max_drop_rate=0.0), out,
+                 source={"kind": "hub", "name": hendrycks_math.NAME, "repo": hendrycks_math.REPO})
+    return out
+
+
+SMALL = {subject: n // 25 for subject, n in MATH_TEST.items()}  # 200 problems in MATH's proportions
+
+
+def test_a_maths_probe_draws_its_items_across_the_subjects(tmp_path, word_tokenizer):
+    from kilearn_run.sources import hendrycks_math
+
+    data = math_set(tmp_path, word_tokenizer, SMALL)
+    assert {m["subject"] for m in probes.items(data, split="test", n=20)} == {"algebra"}  # the first 20 by id
+    first, how = probes.drawn(data, split="test", n=20)
+    assert how == {"kind": "first"} and first == probes.items(data, split="test", n=20)
+    assert hendrycks_math.STRATUM == "subject"
+    drawn, how = probes.drawn(data, split="test", n=20, by=hendrycks_math.STRATUM)
+    assert how["strata"] == {"algebra": 5, "counting_and_probability": 2, "geometry": 2, "intermediate_algebra": 4,
+                             "number_theory": 2, "prealgebra": 3, "precalculus": 2}
+    assert {m["subject"] for m in drawn} == set(SMALL) and all("final_answer" in m for m in drawn)
+
+
+def test_c4_pairs_a_before_and_an_after_only_when_they_drew_their_items_alike():
+    from kilearn_run.run import convergence
+
+    items, draw = ["a", "b", "c"], {"kind": "stratified", "by": "subject", "seed": 0, "strata": {"x": 3}}
+    before = {"kind": "probe", "when": "before", "items": items, "scores": [0.0, 0.0, 1.0], "draw": draw}
+    after = {"kind": "probe", "when": "after", "items": items, "scores": [1.0, 1.0, 1.0], "draw": draw}
+    assert convergence.task_probe([before, after])["passed"] is not None
+    reseeded = after | {"draw": draw | {"seed": 1}}  # every item taken either way: the same items, another draw
+    assert convergence.task_probe([before, reseeded]) == {
+        "passed": None, "reason": "before and after drew their items differently"}
+    first = {k: v for k, v in after.items() if k != "draw"}  # a probe of the first items records no draw
+    assert convergence.task_probe([before, first])["reason"] == "before and after drew their items differently"
+
+
+def test_a_probe_records_its_draw_and_caches_its_base_under_it(tmp_path, word_tokenizer, capsys):
+    import json
+    import shutil
+    import types
+
+    from kilearn.testing import patched
+
+    import kilearn_run.device
+    from kilearn_run import cli
+    from kilearn_run.hashing import sha256_json
+    from kilearn_run.run.folder import RunFolder
+
+    data = math_set(tmp_path, word_tokenizer, SMALL)
+    base = tmp_path / "base" / "artifact"
+    shutil.copytree(word_tokenizer, base.parent / "tokenizer")  # a probe reads the codec beside the base
+    folder = RunFolder.create(tmp_path / "runs" / "math", {
+        "recipe": {"data": str(data), "backend": "torch:cpu", "precision": "fp32", "base_dtype": "fp32",
+                   "params": {"kind": "full"}}, "base": {"path": str(base), "digest": "b" * 64}})
+    folder.write_summary({"final_checkpoint": str(tmp_path / "runs" / "math" / "final"), "final_step": 4})
+    loaded = []
+
+    def backend_for(name, run_options=None):
+        def load(path, *, base_dtype):
+            loaded.append(path)
+            return types.SimpleNamespace(model="final" if "final" in str(path) else "base", manifest={})
+
+        return types.SimpleNamespace(load=load, device="cpu", release=lambda: None)
+
+    def exact_match(model, codec, task, data_dir, items, **kwargs):  # the final model gets every other one right
+        scores = [float(model == "final" and i % 2 == 0) for i in range(len(items))]
+        return {"name": "math_exact_match", "task": task.NAME, "items": [m["id"] for m in items], "scores": scores,
+                "mean": sum(scores) / len(scores),
+                "replies": [{"id": m["id"], "got": str(int(x)), "gold": "1"} for m, x in zip(items, scores)]}
+
+    with patched(kilearn_run.device, backend_for=backend_for), patched(probes, exact_match=exact_match):
+        cache = tmp_path / "cache"
+        probe = ["probe", str(folder.path), "--data", str(tmp_path), "--items", "20", "--before-cache", str(cache)]
+        assert cli.main(probe) == 0
+        report = json.loads((folder.path / "probes" / "math_exact_match.json").read_text())
+        assert report["setting"]["draw"] == {"kind": "stratified", "by": "subject", "seed": 0}
+        assert len({i.split("-")[2] for i in report["items"]}) == 7  # every subject, not the first 20 problems' one
+        assert report["before"]["draw"]["strata"]["algebra"] == 5 and report["C4"]["name"] == "math_exact_match"
+        events = [e for e in folder.events() if e["kind"] == "probe"]
+        assert [e["draw"]["seed"] for e in events] == [0, 0]
+        key = sha256_json({"setting": report["setting"], "items": report["items"]})
+        assert sorted(p.name for p in cache.iterdir()) == [f"{key}.json"]
+        assert cli.main(probe + ["--draw-seed", "1"]) == 0  # another draw: its own items, its own base measurement
+        assert len(list(cache.iterdir())) == 2 and len([p for p in loaded if "final" not in str(p)]) == 2
+        assert cli.main(probe) == 0  # the first draw again: its base is read from the cache
+        assert len([p for p in loaded if "final" not in str(p)]) == 2
+    capsys.readouterr()
