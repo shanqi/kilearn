@@ -322,8 +322,13 @@ records, `refusals`, and the `signal` and `recipe` a run's arguments are checked
     keeps waiting for a round that `ENDED.training` counts as trained, so it still serves the last adapter.
 
 An RL run that ended before its last round (a side died, or was stopped) resumes in its rounds folder: each side is
-started again with `resume=True` (`rl.rounds.train_rounds`, `Rollouts.run`), built as it was. The training side waits
-for both sides of the earlier run to have ended.
+started again with `resume=True` (`rl.rounds.train_rounds`, `Rollouts.run`), built as it was. Each side's settings are
+checked against those init/run.json holds, and a side whose settings differ is refused before it writes anything.
+A callable or class the record names by module and name (`rl.groups.described`: a publish step, the probe, the
+signal, the curriculum's class or its evolver's, the refusals) is the same where the name it recorded imports to
+today's: one moved behind a re-export at its old name still resumes. A partial's arguments are compared as they are,
+and a function's local (`<locals>`) by its name alone; a name is imported only where the two differ. The training
+side waits for both sides of the earlier run to have ended.
 
 - A side has ended once it has written `ENDED.<side>` and taken its heartbeat away. A side whose heartbeat has gone
   stale was killed without a word: the resume marks it lost, with no marking by hand.

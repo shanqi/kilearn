@@ -1470,10 +1470,10 @@ module kilearn_run.testing.rl
     .close(self) -> 'None'
     .p_pass(self, name: 'str') -> 'float'
     .train(self, rounds: 'int', *, lr: 'float', resume: 'bool' = False, **train) -> 'list[dict]'
-  both_sides: def kilearn_run.testing.rl.both_sides(root, trainer, *, rounds, resume=False, die_drawing=None, timeout=20, stale=None)
+  both_sides: def kilearn_run.testing.rl.both_sides(root, trainer, *, rounds, resume=False, die_drawing=None, timeout=20, stale=None, sampler_kw=None, rollouts_kw=None, train_kw=None)
   fake_adapter: def kilearn_run.testing.rl.fake_adapter(d: 'Path', content: 'bytes', step: 'int' = 0) -> 'Path'
   reachable_words: def kilearn_run.testing.rl.reachable_words(model) -> 'list[int]'
   scripted_env: def kilearn_run.testing.rl.scripted_env(calls_for) -> 'types.ModuleType'
-  scripted_rollouts: def kilearn_run.testing.rl.scripted_rollouts(root, folder, curriculum=None)
+  scripted_rollouts: def kilearn_run.testing.rl.scripted_rollouts(root, folder, curriculum=None, *, sampler_kw=None, rollouts_kw=None)
   words_env: def kilearn_run.testing.rl.words_env(max_tokens: 'int' = 1, passing=range(0, 20)) -> 'types.ModuleType'
   words_recipe: def kilearn_run.testing.rl.words_recipe(root, word_tokenizer, *, base=None, replicas: 'int' = 1)
