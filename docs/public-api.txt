@@ -887,14 +887,31 @@ module kilearn_run.envs
     .to_json(self) -> 'dict[str, Any]'
   Grade: class kilearn_run.envs.Grade(object)(passed: 'bool', reward: 'float', failures: 'list[str]' = <factory>, details: 'dict[str, Any]' = <factory>) -> None
     .to_json(self) -> 'dict[str, Any]'
-  OPTIONAL: tuple = ('cluster', 'preflight', 'evolve', 'task_to_json', 'task_from_json', 'controls', 'task_errors', 'episode_errors', 'mutations', 'script_options')
+  OPTIONAL: tuple = ('cluster', 'outcome', 'preflight', 'evolve', 'task_to_json', 'task_from_json', 'controls', 'task_errors', 'episode_errors', 'mutations', 'script_options')
   REQUIRED: tuple = ('NAME', 'tasks', 'task_key', 'task_family', 'run', 'grade')
   SEED_STRIDE: int = 9973
   environment: def kilearn_run.envs.environment(name: 'str') -> 'Environment'
+  outcome: def kilearn_run.envs.outcome(env: 'Environment', task: 'Any', episode: 'Episode') -> 'str'
   play: def kilearn_run.envs.play(env: 'Environment', task: 'Any', policy: 'Policy', *, attempt: 'int', seed: 'int', work_dir: 'str | Path') -> 'tuple[Episode, Grade | None]'
   register: def kilearn_run.envs.register(module: 'Environment', *, by: 'str') -> 'None'
   registered: def kilearn_run.envs.registered() -> 'dict[str, str]'
   sampling_seed: def kilearn_run.envs.sampling_seed(seed: 'int', attempt: 'int') -> 'int'
+
+module kilearn_run.envs.dispatch
+  Case: class kilearn_run.envs.dispatch.Case(object)(env: 'Environment', when: 'Callable[[Any], bool]', sampling: 'Mapping[str, Any]' = <factory>, max_timeout: 'float | None' = None) -> None
+    .policy(self, policy: 'Policy') -> 'Policy'
+  Dispatch: class kilearn_run.envs.dispatch.Dispatch(object)(default: 'Environment', cases: 'Sequence[Case]' = (), name: 'str | None' = None) -> None
+    .NAME: property
+    .case(self, task: 'Any') -> 'Case | None'
+    .describe(self, tasks: 'Sequence[Any]' = ()) -> 'dict[str, Any]'
+    .env(self, task: 'Any') -> 'Environment'
+    .grade(self, task: 'Any', episode: 'Episode') -> 'Grade'
+    .outcome(self, task: 'Any', episode: 'Episode') -> 'str'
+    .preflight(self, policy: 'Policy | None', *, work_dir: 'Path | None') -> 'None'
+    .run(self, task: 'Any', policy: 'Policy', *, attempt: 'int', seed: 'int', work_dir: 'Path') -> 'Episode'
+    .task_family(self, task: 'Any') -> 'str'
+    .task_key(self, task: 'Any') -> 'str'
+    .tasks(self, split: 'str') -> 'list[Any]'
 
 module kilearn_run.envs.toy_tools
   FAMILIES: tuple = ('add', 'mul', 'nested')

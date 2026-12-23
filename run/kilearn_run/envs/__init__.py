@@ -24,6 +24,9 @@ and, where it has them:
 
     cluster(task)                   the unit tasks come in, where they are not independent (a suite's bootstrap
                                     resamples by it)
+    outcome(task, episode) -> str   what a try was: "ok", "policy_failure" (the policy's own fault: a timeout, say) or
+                                    "infra" (says nothing about the policy). Without it, an episode error is infra and
+                                    any other episode ok; `outcome(env, task, episode)` asks either way
     preflight(policy, *, work_dir)  checks made once before a run's first episode (the server, the environment's own
                                     programs); raises when episodes would be wasted. Runners call it by name: a check
                                     does not depend on which function a runner was handed
@@ -36,7 +39,8 @@ and, where it has them:
                                     what `kilearn_run.evals.verifier` plays and checks to verify a task's grader
 
 Environments are a registry. A small example is built in (`toy_tools`, arithmetic with a calculator tool, for tests
-and examples); a project adds its own with `register(module, by=)`.
+and examples); a project adds its own with `register(module, by=)`. A suite whose tasks need different environments
+is played as one through `envs.dispatch.Dispatch`, which plays each task on the environment that suits it.
 """
 
 from __future__ import annotations
@@ -49,11 +53,11 @@ from typing import Any, Mapping, Protocol, Sequence
 
 from kilearn_run.serve import Call, Policy
 
-__all__ = ["Environment", "Episode", "Grade", "OPTIONAL", "REQUIRED", "SEED_STRIDE", "environment", "play",
+__all__ = ["Environment", "Episode", "Grade", "OPTIONAL", "REQUIRED", "SEED_STRIDE", "environment", "outcome", "play",
            "register", "registered", "sampling_seed"]
 
 REQUIRED = ("NAME", "tasks", "task_key", "task_family", "run", "grade")
-OPTIONAL = ("cluster", "preflight", "evolve", "task_to_json", "task_from_json", "controls", "task_errors",
+OPTIONAL = ("cluster", "outcome", "preflight", "evolve", "task_to_json", "task_from_json", "controls", "task_errors",
             "episode_errors", "mutations", "script_options")
 SEED_STRIDE = 9973  # a prime: the tries of a task, k apart, never share a sampling seed with a nearby task's
 
@@ -167,6 +171,12 @@ def play(env: Environment, task: Any, policy: Policy, *, attempt: int, seed: int
     if episode.error is not None:
         return episode, None
     return episode, env.grade(task, episode)
+
+
+def outcome(env: Environment, task: Any, episode: Episode) -> str:
+    """What a try of `task` was: the environment's own `outcome(task, episode)` where it has one; otherwise "infra"
+    for an episode that failed for infrastructure and "ok" for any other (`rl.groups.KINDS` names the kinds)."""
+    return env.outcome(task, episode) if hasattr(env, "outcome") else ("infra" if episode.error else "ok")
 
 
 from kilearn_run.envs import toy_tools  # noqa: E402 - the built-in example registers once the registry exists

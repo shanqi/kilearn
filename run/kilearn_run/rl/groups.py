@@ -69,7 +69,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Protocol, Sequence
 
-from kilearn_run.envs import Environment, Episode, Grade
+from kilearn_run.envs import Environment, Episode, Grade, outcome
 from kilearn_run.rl.rows import Row, episode_rows
 from kilearn_run.serve import Policy
 
@@ -176,7 +176,7 @@ def attempt(env: Environment, task: Any, slot: int, seed: int, policy: Policy, w
         episode = Episode(task=task.id, attempt=slot, seed=seed, error=f"{type(exc).__name__}: {exc}",
                           seconds=round(time.monotonic() - t0, 3))
     try:
-        kind = env.outcome(task, episode) if hasattr(env, "outcome") else ("infra" if episode.error else "ok")
+        kind = outcome(env, task, episode)
     except Exception as exc:
         if not grade_errors:
             raise
