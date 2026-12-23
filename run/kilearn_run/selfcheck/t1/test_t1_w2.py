@@ -35,9 +35,9 @@ GATE_RTOL, GATE_ATOL, SAME_RTOL, SAME_ATOL = 1e-3, 1e-5, 1e-5, 1e-6
 # `.cpu()` then `.double()` is right, and so is every other dtype). kilearn makes that cast where it fits a two-bit
 # linear's scales (w2.fit_scales and fit_offsets, w2/codec.py) and takes a transformed hard weight back to a plain one
 # (w2.dense_weight, w2/convert.py, which w2.to_plain calls; without a transform it casts nothing): an expected failure
-# on MPS until its own pull request.
+# on MPS until #43 lands, and once it lands the marks come off.
 FLOAT64_ON_MPS = ("torch on MPS returns wrong values from one .to('cpu', torch.float64) of an MPS tensor; kilearn "
-                  "makes that cast in w2.fit_scales, fit_offsets and dense_weight: fixed in its own pull request, "
+                  "makes that cast in w2.fit_scales, fit_offsets and dense_weight: fixed by pull request #43, "
                   "after which this case passes")
 
 
