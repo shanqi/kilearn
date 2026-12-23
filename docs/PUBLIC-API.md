@@ -20,8 +20,8 @@ A module exports what is meant to be used from outside it:
 
 Each module's docstring says what its names do. [`public-api.txt`](public-api.txt) lists every
 exported name with its signature: a function's parameters, defaults and annotations, a class's constructor and the
-public methods and properties it defines, a constant's type (and its value when it is a short string, number or tuple
-of them).
+public methods and properties it defines (a Protocol's attributes too, with their annotations), a constant's type (and
+its value when it is a short string, number or tuple of them).
 
 ## How the API changes
 

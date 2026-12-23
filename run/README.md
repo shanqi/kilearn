@@ -294,6 +294,11 @@ the model it holds, which then trains on as it was.
 The two sides of an RL run (`rl.rounds`: the sampling side, `Rollouts.run`, and the training side, `train_rounds`) each
 run in a process of their own and share only a rounds folder. Their code is in `rl.sampling` and `rl.training`, and
 the folder's protocol in `rl.folder`, `rl.resume` and `rl.parts`; every name stays importable from `rl.rounds`.
+What the training side calls on its trainer is `rl.rounds.RoundTrainer`: `begin` (a round's update, a
+`TrainerUpdate`: `add` each part, then `finish` or `discard`), `gap`, `save` and `soup`. `RLTrainer` is one, and so is
+`testing.rl.FakeTrainer`. What it reads only where a trainer has it is `StatefulTrainer` (`save_state` and `resume`:
+a train state beside each adapter, and a resume) and `TrainerDetails` (`settings`, `seconds` and `init` for the run's
+records, `refusals`, and the `signal` and `recipe` a run's arguments are checked against).
 
 - **Heartbeats.** Each side holds a heartbeat there while it runs: `ALIVE.<side>`, with its process (a token, pid,
   host and start time) and its last beat.

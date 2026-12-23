@@ -97,9 +97,10 @@ read by kilearn.tensorfile) loads none either; `peft_publisher` exports with kil
 Each part is a module of its own: `kilearn_run.rl.folder`, the folder's paths, markers and heartbeats, which both sides
 share; `kilearn_run.rl.resume`, the run's settings (init/run.json) and what a resume reads; `kilearn_run.rl.parts`, a
 round's rows; `kilearn_run.rl.sampling`, the sampling side (`Rollouts`); and `kilearn_run.rl.training`, the training
-side (`train_rounds`). This module gives out their names as before. It keeps the publish step itself
-(`tensor_digest`, `peft_publisher` and the default copy): init/run.json records a publish by its module and name, and
-a resume refuses a record that differs, so a run recorded before the split resumes after it.
+side (`train_rounds`, and what it asks of a trainer: `RoundTrainer`). This module gives out their names as before.
+It keeps the publish step itself (`tensor_digest`, `peft_publisher` and the default copy): init/run.json records a
+publish by its module and name, and a resume refuses a record that differs, so a run recorded before the split
+resumes after it.
 """
 
 from __future__ import annotations
@@ -120,11 +121,12 @@ from kilearn_run.rl.resume import RUN_SCHEMA, _last_trained, _wait_ended, _wait_
 
 if TYPE_CHECKING:  # given out by __getattr__ below
     from kilearn_run.rl.sampling import Rollouts
-    from kilearn_run.rl.training import SOUP_WEIGHTS, checkpoint_rounds, cosine_lr, soup_picks, train_rounds
+    from kilearn_run.rl.training import (SOUP_WEIGHTS, RoundTrainer, StatefulTrainer, TrainerDetails, TrainerUpdate,
+                                         checkpoint_rounds, cosine_lr, soup_picks, train_rounds)
 
-__all__ = ["Folder", "RoundParts", "Rollouts", "SOUP_WEIGHTS", "checkpoint_rounds", "cosine_lr", "peft_publisher",
-           "read_part", "read_rows", "read_tasks", "soup_picks", "tensor_digest", "train_rounds", "write_part",
-           "write_rows"]
+__all__ = ["Folder", "RoundParts", "RoundTrainer", "Rollouts", "SOUP_WEIGHTS", "StatefulTrainer", "TrainerDetails",
+           "TrainerUpdate", "checkpoint_rounds", "cosine_lr", "peft_publisher", "read_part", "read_rows", "read_tasks",
+           "soup_picks", "tensor_digest", "train_rounds", "write_part", "write_rows"]
 
 
 def tensor_digest(adapter_dir: str | Path) -> str:
@@ -169,7 +171,8 @@ def _copy_published(adapter_dir: Path, out_dir: Path) -> dict[str, Any]:
 # The two sides' names, imported from their modules when first asked for here: those modules import the publish step
 # from this one, so it cannot import them as it loads.
 _SIDES = {"Rollouts": "sampling", "SOUP_WEIGHTS": "training", "checkpoint_rounds": "training",
-          "cosine_lr": "training", "soup_picks": "training", "train_rounds": "training"}
+          "cosine_lr": "training", "soup_picks": "training", "train_rounds": "training", "RoundTrainer": "training",
+          "StatefulTrainer": "training", "TrainerDetails": "training", "TrainerUpdate": "training"}
 
 
 def __getattr__(name: str) -> Any:

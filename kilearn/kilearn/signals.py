@@ -8,9 +8,9 @@ from typing import ClassVar, Mapping, NamedTuple, Protocol
 
 import torch
 
-__all__ = ["AVOID", "Batch", "ClosedSet", "CrossEntropy", "ForwardKL", "MismatchGate", "MixedKL", "PolicyGradient",
-           "Reference", "ReferenceKL", "Signal", "Sparse", "Weighted", "check_batch", "check_finite", "check_teacher",
-           "distillation", "mismatch_summary"]
+__all__ = ["AVOID", "Batch", "ClosedSet", "CrossEntropy", "ForwardKL", "MismatchGate", "MismatchSignal", "MixedKL",
+           "PolicyGradient", "Reference", "ReferenceKL", "ReferenceSignal", "Signal", "Sparse", "TeacherSignal",
+           "Weighted", "check_batch", "check_finite", "check_teacher", "distillation", "mismatch_summary"]
 
 
 AGGREGATIONS = ("token", "constant", "sequence")
@@ -72,8 +72,8 @@ class Signal(Protocol):
     name: str  # unique within a step: weights, totals and reported losses are keyed by it
     required_fields: tuple[str, ...]  # per-token inputs, each a [B, T] tensor like the labels
     aggregation: str  # one of AGGREGATIONS: how the loop normalises this signal's loss (F3, "Aggregation")
-    # Optional `temperature`: a signal that declares one takes, as the first argument of loss(), the student's
-    # `Sparse` log-probabilities of the batch's teacher IDs at that temperature instead of the label's (F3).
+    # Optional, each read by name where the loop uses it, absent or None for none: TeacherSignal's `temperature`,
+    # ReferenceSignal's `reference` and `against`, MismatchSignal's `mismatch` and `cap`.
 
     def weight(self, batch: Batch) -> torch.Tensor:
         """Finite, nonnegative per-token weight [B, T], from the batch alone — never from the model."""
@@ -87,6 +87,29 @@ class Signal(Protocol):
         """Bool [B, T]: the positions this signal itself leaves out of its loss whatever their weight (a ratio band),
         so that the loop can report the weight it dropped. A signal that excludes nothing returns all False."""
         ...
+
+
+class TeacherSignal(Signal, Protocol):
+    """A signal whose loss() takes, as its first argument, the student's `Sparse` log-probabilities of the batch's
+    teacher IDs at `temperature` instead of the label's (F3): ForwardKL, MixedKL, ClosedSet."""
+
+    temperature: float
+
+
+class ReferenceSignal(Signal, Protocol):
+    """A signal whose loss() takes the loop's `Reference` scores instead of the label's: ReferenceKL."""
+
+    reference: str  # one of REFERENCE_FORMS; "exact" has the loop score the reference's whole vocabulary
+    against: str  # one of REFERENCE_POLICIES: the base, or the run's start (which the loop is then given)
+
+
+class MismatchSignal(Signal, Protocol):
+    """A signal that measures how far the trainer sits from the sampler at the tokens it weighs (`mismatch`), which a
+    `MismatchGate` bounds and a step reports: PolicyGradient."""
+
+    cap: float | None  # the tis weight's bound, None without one: the report counts the tokens it truncated
+
+    def mismatch(self, token_logprobs: torch.Tensor, batch: Batch, weight: torch.Tensor) -> torch.Tensor: ...
 
 
 def check_batch(batch: Batch) -> None:

@@ -10,7 +10,8 @@ reviewed change to that file, made with `--write` in the same pull request.
 What a line holds:
 - a function: `def name(signature)`;
 - a class: `class Name(bases)(constructor signature)`, then each public method, class method, static method and
-  property it defines itself, indented;
+  property it defines itself, indented, and for a Protocol each public attribute it declares itself, with its
+  annotation (`.name: 'str'`; a dataclass's fields show in its constructor's signature);
 - a module: `module kilearn.x`;
 - anything else: its type, and its value when it is a short string, number, boolean, None, or a short tuple or
   frozenset of those (a registry's contents change at run time and are left out).
@@ -96,19 +97,23 @@ def _value(obj) -> str:
 
 
 def _members(cls: type) -> list[str]:
-    lines = []
-    for attr, value in sorted(vars(cls).items()):
+    lines = {}
+    for attr, value in vars(cls).items():
         if attr.startswith("_"):
             continue
         if isinstance(value, property):
-            lines.append(f"    .{attr}: property")
+            lines[attr] = f"    .{attr}: property"
         elif isinstance(value, classmethod):
-            lines.append(f"    .{attr}{_signature(value.__func__)}: classmethod")
+            lines[attr] = f"    .{attr}{_signature(value.__func__)}: classmethod"
         elif isinstance(value, staticmethod):
-            lines.append(f"    .{attr}{_signature(value.__func__)}: staticmethod")
+            lines[attr] = f"    .{attr}{_signature(value.__func__)}: staticmethod"
         elif inspect.isfunction(value):
-            lines.append(f"    .{attr}{_signature(value)}")
-    return lines
+            lines[attr] = f"    .{attr}{_signature(value)}"
+    if getattr(cls, "_is_protocol", False):  # a Protocol's attributes are its interface too, as its methods are
+        for attr, annotation in inspect.get_annotations(cls).items():
+            if not attr.startswith("_") and attr not in lines:
+                lines[attr] = f"    .{attr}: {_clean(inspect.formatannotation(annotation))}"
+    return [lines[attr] for attr in sorted(lines)]
 
 
 def describe(name: str, obj) -> list[str]:
