@@ -267,6 +267,8 @@ def draw(metas: Sequence[Mapping], n: int, *, by: str | None = None, seed: int =
         if by not in meta:
             raise DatasetError("draw.by", f"{meta.get('id', f'example {position}')} has no {by!r} to be drawn by")
         strata.setdefault(meta[by], []).append(position)
+    if len({str(v) for v in strata}) < len(strata):  # the record names a stratum by its text
+        raise DatasetError("draw.by", f"{by!r} has values that read alike as text: {sorted(map(repr, strata))}")
     total, n = len(metas), min(max(n, 0), len(metas))
     shares = {value: n * len(members) // total for value, members in strata.items()} if total else {}
     left = n - sum(shares.values())

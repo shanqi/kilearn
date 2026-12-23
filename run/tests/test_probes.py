@@ -122,6 +122,8 @@ def test_a_stratified_draw_gives_each_subject_its_share_of_the_items_from_a_seed
     assert compiled.draw(metas, 0, by="subject")[0] == [] and compiled.draw([], 5, by="subject")[0] == []
     with pytest.raises(compiled.DatasetError, match="has no 'level' to be drawn by"):
         compiled.draw(metas, 10, by="level")
+    with pytest.raises(compiled.DatasetError, match="read alike as text"):  # one key in the record, two strata
+        compiled.draw([{"id": "a", "level": 1}, {"id": "b", "level": "1"}], 2, by="level")
 
 
 def math_set(tmp_path, word_tokenizer, sizes):
@@ -184,6 +186,7 @@ def test_a_probe_records_its_draw_and_caches_its_base_under_it(tmp_path, word_to
     from kilearn_run import cli
     from kilearn_run.hashing import sha256_json
     from kilearn_run.run.folder import RunFolder
+    from kilearn_run.sources import hendrycks_math
 
     data = math_set(tmp_path, word_tokenizer, SMALL)
     base = tmp_path / "base" / "artifact"
@@ -223,4 +226,6 @@ def test_a_probe_records_its_draw_and_caches_its_base_under_it(tmp_path, word_to
         assert len(list(cache.iterdir())) == 2 and len([p for p in loaded if "final" not in str(p)]) == 2
         assert cli.main(probe) == 0  # the first draw again: its base is read from the cache
         assert len([p for p in loaded if "final" not in str(p)]) == 2
+    with patched(hendrycks_math, STRATUM=None), pytest.raises(SystemExit, match="names no STRATUM"):
+        cli.main(probe + ["--draw-seed", "1"])  # a task without one: a seed would draw nothing other
     capsys.readouterr()

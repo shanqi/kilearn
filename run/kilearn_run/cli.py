@@ -442,6 +442,9 @@ def cmd_probe(args, settings: Settings) -> int:
 
     source = compiled.read(recipe["data"], verify_shards=False)["source"]
     task = sources.task_of(source)
+    if args.draw_seed and not getattr(task, "STRATUM", None):
+        raise SystemExit(f"--draw-seed {args.draw_seed}: {task.NAME} names no STRATUM to draw its items by, so its "
+                         "probe takes the split's first items whatever the seed")
     items, draw = probes.drawn(recipe["data"], split=args.split, n=args.items, by=getattr(task, "STRATUM", None),
                                seed=args.draw_seed)
     ids = probes.ids_of(items)
@@ -817,7 +820,7 @@ def add_commands(sub, settings: Settings = DEFAULT) -> None:
                         "written if not")
     p.add_argument("--draw-seed", type=int, default=0,
                    help="the seed of a draw stratified by the task's STRATUM (MATH: subject); a task without one "
-                        "takes the split's first items")
+                        "takes the split's first items, and refuses a seed other than 0")
     _runs(p, cmd_probe, settings)
 
     p = sub.add_parser("score", help="answers folders under a root as a table: exact match, groups, gain over base")

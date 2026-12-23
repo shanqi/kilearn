@@ -201,6 +201,10 @@ def test_a_shard_records_its_teacher_and_setting_before_its_first_row_and_a_resu
     teacher_answers.asked(folder, "train", "train-0of2", teacher=teacher, setting=dict(SETTING))  # the same: on
     teacher_answers.asked(folder, "train", "train-0of2", teacher={"digest": "a" * 64, "artifact": "/moved/a"},
                           setting=SETTING)  # the same teacher in another folder: a digest, not a path, is a teacher
+    teacher_answers.asked(folder, "train", "train-0of2", teacher=teacher, setting=SETTING | {"max_new_tokens": 768})
+    assert json.loads((folder / "asked-train-0of2.json").read_text())["setting"]["max_new_tokens"] == 768
+    teacher_answers.asked(folder, "train", "train-0of2", teacher=teacher, setting=SETTING)  # nothing answered: anew
+    (folder / "train-0of2.jsonl").write_text(json.dumps(answered(0)) + "\n")  # its first row: the record holds
     why = refused("answers.asked", folder, "train-0of2", teacher=teacher,
                   setting=SETTING | {"max_new_tokens": 768, "stage": 32})
     assert "setting.max_new_tokens 512 → 768; setting.stage absent → 32" in why and "asked-train-0of2.json" in why
@@ -216,7 +220,10 @@ def test_a_shard_records_its_teacher_and_setting_before_its_first_row_and_a_resu
     teacher_answers.asked(folder, "train", "train-1of2", teacher=teacher, setting=SETTING)
     teacher_answers.asked(folder, "test", "test-0of1", teacher=teacher, setting=SETTING | {"split": "test"})
     assert sorted(p.name for p in folder.iterdir()) == ["asked-test-0of1.json", "asked-train-0of2.json",
-                                                        "asked-train-1of2.json"]
+                                                        "asked-train-1of2.json", "train-0of2.jsonl"]
+    # a shard with no rows begins again only in agreement with the split's others
+    why = refused("answers.asked", folder, "train-1of2", teacher=teacher, setting=SETTING | {"max_new_tokens": 768})
+    assert "asked-train-0of2.json" in why
 
 
 def test_a_folder_answered_before_shards_recorded_their_teacher_is_checked_against_its_finished_shards(tmp_path):

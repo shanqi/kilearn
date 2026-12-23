@@ -14,7 +14,7 @@ An answers folder holds, per shard K of N of a split:
                                   SHA-256, written when the shard is finished
     asked-<split>-<K>of<N>.json   the teacher and the setting, written before the shard's first row (`asked`): a
                                   shard begun or resumed with another teacher or setting than any shard of the
-                                  split records is refused
+                                  split records is refused (one with no rows yet may begin again)
 
 A set compiled from it has three splits: `train` and `heldout` from the kept train rows (every `heldout_every`-th
 kept row is held out, so the held-out loss is on the same kind of target), and `test`, GSM8K's test split with the
@@ -90,23 +90,27 @@ def asked(answers_dir: str | Path, split: str, shard: str, *, teacher: Mapping, 
     difference: one shard's rows are never answered by two teachers, and a split's shards agree before they are
     answered rather than when they are compiled. A shard begun before the record existed is checked against its
     finished record; one that has rows and no record of either kind is refused, since nothing says who answered
-    them."""
+    them. A shard that has answered nothing under its own record (stopped before its first row) may begin again
+    with another teacher or setting, agreeing with the split's other shards: its record is replaced."""
     answers_dir = Path(answers_dir)
     now = json.loads(json.dumps({"teacher": dict(teacher), "setting": dict(setting)}))  # as a file reads back
     own, finished, rows = asked_path(answers_dir, shard), answers_dir / f"{shard}.json", answers_dir / f"{shard}.jsonl"
-    if not own.exists() and not finished.exists() and rows.exists() and rows.read_text(encoding="utf-8").strip():
+    answered = rows.exists() and bool(rows.read_text(encoding="utf-8").strip())
+    if not own.exists() and not finished.exists() and answered:
         raise DatasetError("answers.unrecorded", f"{rows} has rows and nothing records the teacher and setting that "
                                                  "answered them (it was begun before answers folders recorded "
                                                  "them): move it away to answer the shard again")
+    unused = own.exists() and not finished.exists() and not answered  # recorded, and nothing answered under it
     others = sorted(p for p in answers_dir.glob(f"*{split}-*of*.json")
                     if (found := ASKED.match(p.name) or SHARD.match(p.name)) and found["split"] == split)
-    for path in [p for p in (own, finished) if p.exists()] + [p for p in others if p not in (own, finished)]:
+    for path in [p for p in (own, finished) if p.exists() and not (p == own and unused)] + \
+            [p for p in others if p not in (own, finished)]:
         differences = _differences(json.loads(path.read_text(encoding="utf-8")), now)
         if differences:
             raise DatasetError("answers.asked", f"{shard} differs from what {path} records: "
                                                 f"{'; '.join(differences)}. Answer into another folder, or with the "
                                                 "recorded teacher and setting")
-    if not own.exists():
+    if not own.exists() or unused:
         answers_dir.mkdir(parents=True, exist_ok=True)
         write_json(own, now, indent=1)
 
