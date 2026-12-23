@@ -1167,12 +1167,15 @@ def lives(monkeypatch):
     """Each side's hold on its heartbeat (rd._Live) as it is made, so a test can stop one's beats, as a kill does."""
     made = []
 
+    from kilearn_run.rl import sampling, training
+
     class Recorded(rd._Live):
         def __init__(self, *args, **kw):
             super().__init__(*args, **kw)
             made.append(self)
 
-    monkeypatch.setattr(rd, "_Live", Recorded)
+    for side in (sampling, training):  # each side makes its hold where its code is
+        monkeypatch.setattr(side, "_Live", Recorded)
     return made
 
 
@@ -1420,10 +1423,26 @@ def test_the_tasks_a_curriculum_adds_and_its_state_are_kept_each_round(tmp_path,
     assert rng.getstate() == cur._rng.getstate() and rng.random() == random.Random(11).random()
 
 
-def test_the_sampling_side_imports_no_torch():
-    code = "import sys, kilearn_run.rl.rounds; print('torch' in sys.modules)"
+@pytest.mark.parametrize("module", ["rounds", "folder", "resume", "parts", "sampling", "training"])
+def test_the_rounds_modules_import_no_torch(module):
+    """Each module of the rounds, imported alone in a fresh process, loads no torch: a sampling node need not have it.
+    The training side's module is named too, as rounds.py imports it only when one of its names is asked for."""
+    code = f"import sys, kilearn_run.rl.{module}; print('torch' in sys.modules)"
     assert subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
                           check=True).stdout.strip() == "False"
+
+
+def test_a_run_records_its_publish_by_the_names_it_had_before_rounds_was_split(tmp_path):
+    """init/run.json records each side's publish by its module and name (groups.described), and a resume refuses a
+    record that differs. The default publish and peft_publisher's are recorded as kilearn_run.rl.rounds' names, as
+    they were before the module was split, so a run recorded then still resumes."""
+    from kilearn_run.rl.groups import described
+
+    ro = rd.Rollouts(rd.Folder(tmp_path / "r"), sampler=None, server=FakeServer(), name="pol",
+                     served_dir=tmp_path / "s")
+    assert ro.settings()["publish"] == "kilearn_run.rl.rounds._copy_published"
+    assert described(rd.peft_publisher()) == "kilearn_run.rl.rounds.peft_publisher.<locals>.publish"
+    assert rd.Rollouts.__module__ == "kilearn_run.rl.sampling"  # the class moved; what it records did not
 
 
 def test_serving_an_adapter_loads_no_torch(tmp_path):
