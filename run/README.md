@@ -283,9 +283,12 @@ Reinforcement learning on environments. An environment (`kilearn_run.envs`) runs
 OpenAI-compatible server, is called as often as the episode needs, and each call is recorded as the server saw it
 (`kilearn_run.serve.Call`). A step's groups (`rl.groups`) try each task the curriculum draws K times, grade the tries
 and turn the calls of the groups that count into rows (`rl.rows`); the curriculum (`rl.curriculum`) learns which tasks
-to draw from how their groups went. Each of these modules' docstrings says how. `rl.trainer` is the only RL module
-that imports torch, so the sampling side runs without a training stack. The trainer and the rows were
-`kilearn_run.stages.rollout` and `kilearn_run.stages.rows`, which still export the names they did.
+to draw from how their groups went. Each of these modules' docstrings says how. A suite whose tasks are played in
+different ways is one environment through `envs.dispatch.Dispatch`: each task is played, classified and graded on the
+environment that suits it, under the sampling and timeout its case asks for, and `describe` records the routing.
+`rl.trainer` is the only RL module that imports torch, so the sampling side runs without a training stack. The
+trainer and the rows were `kilearn_run.stages.rollout` and `kilearn_run.stages.rows`, which still export the names they
+did.
 
 A step draws its tasks in waves by default: each wave's tries all end before the next wave is drawn.
 `GroupSampler(window=True)` draws them in a sliding window instead, so the workers do not wait on a wave's slowest
