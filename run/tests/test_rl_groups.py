@@ -5,6 +5,7 @@ from __future__ import annotations
 import subprocess
 import sys
 import threading
+import time
 import types
 from dataclasses import dataclass
 
@@ -261,6 +262,71 @@ def test_on_group_sees_each_training_group_and_stop_ends_the_waves():
     out = rg.GroupSampler(env, Fixed([T("a"), T("b")]), group_size=2, groups=1, max_draws=2).collect(
         0, POLICY, stop=stop, on_group=on_group)
     assert seen == ["a"] and [g.task for g in out.groups] == ["a"]
+    assert not out.stopped  # set once the step's groups had all settled: the step is whole
+
+
+def test_a_stop_ends_the_step_where_it_is_no_try_starts_and_no_group_settles_after_it():
+    """The stop is set once a's group has settled, while b's two tries run on the pool's two workers: c's and d's
+    tries never start, b's group never settles though its tries end, and the step says it was stopped. b's first try
+    ends well before its second: a step that saw the stop only once a group's tries were all in would start c's in
+    between."""
+    env = _env(_plan({t: [True, False] for t in "abcd"}))
+    run, stop, seen = env.run, threading.Event(), []
+    a_settled, both = threading.Event(), threading.Barrier(2)
+
+    def held(task, policy, *, attempt, seed, work_dir):
+        if task.id == "b":  # both of b's tries run, then stop the step
+            assert a_settled.wait(timeout=5)
+            both.wait(timeout=5)
+            stop.set()
+            time.sleep(0.2 if attempt == 0 else 0.6)  # what has not started is cancelled meanwhile
+        return run(task, policy, attempt=attempt, seed=seed, work_dir=work_dir)
+
+    env.run = held
+
+    def on_group(g):
+        seen.append(g.task)
+        a_settled.set()
+
+    curriculum = Fixed([T(t) for t in "abcd"])
+    out = rg.GroupSampler(env, curriculum, group_size=2, groups=4, workers=2).collect(0, POLICY, stop=stop,
+                                                                                      on_group=on_group)
+    assert out.stopped and seen == ["a"] and [g.task for g in out.groups] == ["a"] and out.counts["draws"] == 4
+    assert sorted(env.runs) == [("a", 0), ("a", 1), ("b", 0), ("b", 1)]  # c's and d's never started
+    assert [task for task, *_ in curriculum.recorded] == ["a"]
+
+
+def test_a_stop_set_between_waves_or_during_retries_or_before_the_step_ends_it_there():
+    stop = threading.Event()
+
+    class Stopping(Fixed):  # a is all passes: a second wave would draw b
+        def record(self, task, signal, grades, *, step, failures):
+            stop.set()
+            return super().record(task, signal, grades, step=step, failures=failures)
+
+    env = _env(_plan({"a": [True, True], "b": [True, False]}))
+    out = rg.GroupSampler(env, Stopping([T("a"), T("b")]), group_size=2, groups=1, max_draws=2).collect(
+        0, POLICY, stop=stop)
+    assert out.stopped and [g.task for g in out.groups] == ["a"] and out.counts["draws"] == 1
+    assert sorted(env.runs) == [("a", 0), ("a", 1)]
+
+    stop.clear()
+    env = _env(_plan({"a": [["infra", True], False]}))
+    run = env.run
+
+    def stopped_in_retry(task, policy, *, attempt, seed, work_dir):
+        if env.runs.get((task.id, attempt)):  # the retry
+            stop.set()
+        return run(task, policy, attempt=attempt, seed=seed, work_dir=work_dir)
+
+    env.run = stopped_in_retry
+    out = rg.GroupSampler(env, Fixed([T("a")]), group_size=2, groups=1, infra_retries=1).collect(
+        0, POLICY, stop=stop, on_group=lambda g: pytest.fail("a group settled after the stop"))
+    assert out.stopped and out.groups == [] and env.runs[("a", 0)] == 2
+
+    env = _env(_plan({"a": [True, False]}))
+    out = rg.GroupSampler(env, Fixed([T("a")]), group_size=2, groups=1).collect(0, POLICY, stop=stop)
+    assert out.stopped and out.groups == [] and env.runs == {} and out.counts["draws"] == 0
 
 
 def test_a_group_settles_as_soon_as_its_own_tries_are_in_and_in_draw_order():

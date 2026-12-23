@@ -1076,7 +1076,7 @@ module kilearn_run.rl.groups
     .collect(self, step: 'int', policy: 'Policy', *, stop: 'threading.Event | None' = None, on_group: 'Callable[[Group], None] | None' = None) -> 'StepTries'
     .settings(self) -> 'dict[str, Any]'
   Signal: class kilearn_run.rl.groups.Signal(object)(status: 'str', rewards: 'list[float]', advantages: 'list[float]', contributes: 'bool') -> None
-  StepTries: class kilearn_run.rl.groups.StepTries(object)(step: 'int', groups: 'list[Group]' = <factory>, counts: 'dict[str, int]' = <factory>, rows_counts: 'dict[str, int]' = <factory>, corrupt: 'list[str]' = <factory>, seconds: 'float' = 0.0) -> None
+  StepTries: class kilearn_run.rl.groups.StepTries(object)(step: 'int', groups: 'list[Group]' = <factory>, counts: 'dict[str, int]' = <factory>, rows_counts: 'dict[str, int]' = <factory>, corrupt: 'list[str]' = <factory>, seconds: 'float' = 0.0, stopped: 'bool' = False) -> None
     .bump(self, key: 'str', n: 'int' = 1) -> 'None'
     .contributing(self) -> 'list[Group]'
     .rows: property
@@ -1113,7 +1113,7 @@ module kilearn_run.rl.rounds
     .wait(self, *done: 'Path') -> 'Path | None'
   Rollouts: class kilearn_run.rl.sampling.Rollouts(object)(folder: 'Folder', sampler: 'GroupSampler', server: 'Server', *, name: 'str', served_dir: 'str | Path', sampling: 'Mapping[str, Any] | None' = None, publish: 'Callable[[Path, Path], Mapping] | None' = None, probe: 'Callable[[Server, str], Any] | None' = None, reset_cache: 'bool' = False, keep: 'int' = 2, keep_episodes: 'int | None' = None, api_key: 'str | None' = None, timeout: 'float' = 600.0, log: 'Callable[[str], None]' = <built-in function print>)
     .policy(self) -> 'Policy'
-    .roll(self, r: 'int') -> 'tuple[dict[str, Any], StepTries]'
+    .roll(self, r: 'int', *, stop: 'threading.Event | None' = None) -> 'tuple[dict[str, Any], StepTries]'
     .run(self, rounds: 'int', *, resume: 'bool' = False) -> 'list[dict[str, Any]]'
     .serve(self, adapter_dir: 'Path', index: 'int') -> 'dict[str, Any]'
     .settings(self) -> 'dict[str, Any]'
@@ -1154,7 +1154,7 @@ module kilearn_run.rl.rounds
 module kilearn_run.rl.sampling
   Rollouts: class kilearn_run.rl.sampling.Rollouts(object)(folder: 'Folder', sampler: 'GroupSampler', server: 'Server', *, name: 'str', served_dir: 'str | Path', sampling: 'Mapping[str, Any] | None' = None, publish: 'Callable[[Path, Path], Mapping] | None' = None, probe: 'Callable[[Server, str], Any] | None' = None, reset_cache: 'bool' = False, keep: 'int' = 2, keep_episodes: 'int | None' = None, api_key: 'str | None' = None, timeout: 'float' = 600.0, log: 'Callable[[str], None]' = <built-in function print>)
     .policy(self) -> 'Policy'
-    .roll(self, r: 'int') -> 'tuple[dict[str, Any], StepTries]'
+    .roll(self, r: 'int', *, stop: 'threading.Event | None' = None) -> 'tuple[dict[str, Any], StepTries]'
     .run(self, rounds: 'int', *, resume: 'bool' = False) -> 'list[dict[str, Any]]'
     .serve(self, adapter_dir: 'Path', index: 'int') -> 'dict[str, Any]'
     .settings(self) -> 'dict[str, Any]'

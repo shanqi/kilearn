@@ -71,6 +71,11 @@ done.json so marks a normal end as well. The training side's STOP may show on an
 wrote does (a round's folder and the rounds folder are refreshed apart on a shared file system), so the sampling side
 waits on for a round that ENDED.training counts among those it trained.
 
+A side that sees STOP or FAILED stops at once, the sampling side in the middle of a round too. While it rolls a
+round, a thread looks for them at every poll, and for its own heartbeat taken by another process. The round then
+ends where it is (`GroupSampler.collect`'s `stop`): no try starts and no group settles after it, and the tries already
+running end first. The round is not rolled (no records, no ROLLED); a resume sets it aside and rolls it again.
+
 A run that ended before its last round (a side died, or was stopped) resumes in its folder, each side started again
 with resume=True and built as it was (the same settings, refused otherwise). The training side waits for both sides
 of the earlier run to have ended: ENDED.<side> written and the side's heartbeat gone, or its heartbeat stale (a side

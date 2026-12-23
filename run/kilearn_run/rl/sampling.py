@@ -12,9 +12,11 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterator, Mapping
 
 from kilearn_run.rl.folder import Folder, _held, _Live, _now, _read_json, _starts_empty, _write_json
 from kilearn_run.rl.groups import GroupSampler, StepTries, described
@@ -87,9 +89,12 @@ class Rollouts:
             shutil.rmtree(self._ring.pop(0), ignore_errors=True)
         return self.served
 
-    def roll(self, r: int) -> tuple[dict[str, Any], StepTries]:
+    def roll(self, r: int, *, stop: threading.Event | None = None) -> tuple[dict[str, Any], StepTries]:
         """Collect round `r` (step r + 1) against the served policy and write it (`rl.rounds`): each group that
-        trains as a part as soon as it settles, then the round's records and ROLLED."""
+        trains as a part as soon as it settles, then the round's records and ROLLED. `stop`, once set, ends the
+        round where it is (`GroupSampler.collect`: no try starts and no group settles after it; the tries running
+        are waited for): nothing more is written, no records and no ROLLED, and the record returned says
+        "stopped"."""
         d = self.folder.round(r)
         d.mkdir(parents=True, exist_ok=True)
         _write_json(d / "served.json", self.served)
@@ -99,7 +104,10 @@ class Rollouts:
             write_part(d, len(parts), group.rows)
             parts.append(group.task)
 
-        tries = self.sampler.collect(r + 1, self.policy(), stop=None, on_group=landed)
+        tries = self.sampler.collect(r + 1, self.policy(), stop=stop, on_group=landed)
+        if tries.stopped:
+            return {"round": r, "step": r + 1, "stopped": True, "groups": len(tries.groups), "parts": len(parts),
+                    "seconds": tries.seconds}, tries
         with (d / "groups.jsonl").open("w", encoding="utf-8") as f:
             for g in tries.groups:
                 line = {"task": g.task, "family": g.family, "status": g.status, "passed": g.passed,
@@ -157,7 +165,9 @@ class Rollouts:
     def run(self, rounds: int, *, resume: bool = False) -> list[dict[str, Any]]:
         """Serve round 0's adapter once the trainer has saved it, then each round: roll, wait for the update, serve
         it. Ends after `rounds`, at STOP, at FAILED (the training side died), or at a refused round. Returns each
-        round's record (the rounds this call rolled). An error that ends this side writes FAILED and STOP
+        round's record (the rounds this call rolled). At STOP or FAILED it stops at once, in the middle of a round
+        too: a thread looks for them at every poll while a round is rolled, and the round ends where it is (`roll`'s
+        `stop`), not rolled; a resume rolls it again. An error that ends this side writes FAILED and STOP
         (Folder.fail) before it goes on, so the training side stops at once; however it ends, it writes ENDED.sampling
         (Folder.mark_ended), then takes its heartbeat away. After all its rounds it STOPs the run too, so a training
         side asked for more stops at once. One asked for fewer ends first: this side then stops, as at STOP, and
@@ -168,7 +178,9 @@ class Rollouts:
         second process for the sampling side of one folder is refused (RuntimeError) while the first beats. The same
         thread looks at the training side's heartbeat. When the trainer this side runs with is lost (killed without
         a word: its heartbeat has not changed for the folder's `stale` seconds), it is marked ended, "lost", and the
-        run STOPs. This side then stops at once, as at FAILED, and done.json says "training lost"."""
+        run STOPs. This side then stops at once, as at FAILED, and done.json says "training lost". A sampling side
+        whose own heartbeat another process has taken stops at once too, in the middle of a round, and writes
+        nothing more."""
         live = _Live(self.folder, "sampling", self.log)
         try:
             resumed = None
@@ -346,7 +358,14 @@ class Rollouts:
                 if self.folder.stopped:
                     ended = self._ended()
                     break
-                rec, tries = self.roll(r)
+                with _stopping(self.folder, live) as stop:
+                    rec, tries = self.roll(r, stop=stop)
+                if tries.stopped:
+                    live.check()  # a side another process holds now writes nothing more
+                    self.log(f"round {r:03d}: stopped midway (groups settled: {rec['groups']}, parts written: "
+                             f"{rec['parts']}); not rolled")
+                    ended = self._ended()
+                    break
                 out.append(rec)
                 if tries.corrupt:
                     ended = f"round {r} corrupt"
@@ -363,3 +382,28 @@ class Rollouts:
         _write_json(self.folder.root / "done.json", {"rounds": total, "ended": ended, "served": self.served,
                                                      **({"resume": resumed["resume"]} if resumed else {})})
         return out, ended
+
+
+@contextmanager
+def _stopping(folder: Folder, live: _Live) -> Iterator[threading.Event]:
+    """An Event set once this side must stop where it is (`Rollouts.roll`'s `stop`): the run is stopped (STOP or
+    FAILED), or this side's heartbeat is no longer this process's (`_Live`). A thread of its own looks at every poll
+    of the folder while the block runs."""
+    stop, done = threading.Event(), threading.Event()
+
+    def look() -> None:
+        while not done.wait(folder.poll):
+            try:
+                if live.taken or folder.stopped:
+                    stop.set()
+                    return
+            except OSError:  # a file system that fails a look: the next one tries again
+                pass
+
+    thread = threading.Thread(target=look, name="rounds-sampling-stop", daemon=True)
+    thread.start()
+    try:
+        yield stop
+    finally:
+        done.set()
+        thread.join()

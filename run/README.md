@@ -320,6 +320,13 @@ records, `refusals`, and the `signal` and `recipe` a run's arguments are checked
   - A `STOP` after `done.json` whose "ended" is "rounds" is a normal end, not a stopped run.
   - On a shared file system the training side's `STOP` may show before the last `TRAINED` it wrote. The sampling side
     keeps waiting for a round that `ENDED.training` counts as trained, so it still serves the last adapter.
+- **A stop in the middle of a round.** A side that sees `STOP` or `FAILED` stops at once, the sampling side in the
+  middle of a round too.
+  - While it rolls a round, a thread looks for them at every poll, and for its own heartbeat taken by another process.
+  - The round ends where it is (`GroupSampler.collect(stop=)`): no try starts and no group settles after it. The tries
+    already running end first, since an environment's try cannot be cut short.
+  - The round is not rolled: no records, no `ROLLED`, and `done.json` counts the rounds before it. A resume sets it
+    aside and rolls it again.
 
 An RL run that ended before its last round (a side died, or was stopped) resumes in its rounds folder: each side is
 started again with `resume=True` (`rl.rounds.train_rounds`, `Rollouts.run`), built as it was. Each side's settings are
