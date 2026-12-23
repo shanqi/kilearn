@@ -41,7 +41,7 @@ from kilearn_run.device.passes import spread
 
 from kilearn_run.data import checks, compiled
 
-__all__ = ["PAIR_ROLE", "PairStream", "SOFT_WEIGHT", "SoftStream", "Stream", "shuffled_labels"]
+__all__ = ["PAIR_ROLE", "PairStream", "SOFT_WEIGHT", "SoftStream", "Stream", "collate", "shuffled_labels"]
 
 
 PAIR_ROLE = "pair_role"  # batch field: +1 at one position of a chosen row, -1 at one of a rejected row, else 0

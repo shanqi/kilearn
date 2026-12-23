@@ -162,6 +162,7 @@ module kilearn.manifest
   canonical_json: def kilearn.manifest.canonical_json(obj: 'Any') -> 'bytes'
   diff: def kilearn.manifest.diff(expected: 'Mapping[str, Any]', actual: 'Mapping[str, Any]') -> 'list[Mismatch]'
   digest: def kilearn.manifest.digest(manifest: 'Mapping[str, Any]') -> 'str'
+  file_entry: def kilearn.manifest.file_entry(path: 'str | Path') -> 'dict'
   read: def kilearn.manifest.read(artifact_dir: 'str | Path') -> 'dict'
   sha256_bytes: def kilearn.manifest.sha256_bytes(data: 'bytes') -> 'str'
 
@@ -732,6 +733,7 @@ module kilearn_run.data.stream
     .fixed_order(self, n: 'int', *, positions: 'int | None' = None) -> 'list[int]'
     .row(self, row: 'int') -> 'tuple[list[int], list[bool], dict]'
     .step(self, micro_batches: 'int', *, positions: 'int | None' = None, passes: 'int' = 1) -> 'list[Batch]'
+  collate: def kilearn_run.data.stream.collate(rows: 'list[tuple[list[int], list[bool]]]', *, seq_len: 'int | None' = None) -> 'Batch'
   shuffled_labels: def kilearn_run.data.stream.shuffled_labels(batch: 'Batch', *, seed: 'int', step: 'int') -> 'Batch'
 
 module kilearn_run.device
@@ -1091,6 +1093,7 @@ module kilearn_run.rl.groups
   GroupSampler: class kilearn_run.rl.groups.GroupSampler(object)(env: 'Environment', curriculum: 'Curriculum', *, group_size: 'int', groups: 'int', max_draws: 'int | None' = None, infra_retries: 'int' = 2, workers: 'int' = 8, seed: 'int' = 0, signal: 'Callable[[Any, Sequence[Grade]], Signal]' = <function drgrpo>, max_len: 'int' = 24576, routing: 'bool' = False, routing_left_out: 'float' = 0.0, work_dir: 'str | Path' = '.', policy_failure_reward: 'bool' = False)
     .collect(self, step: 'int', policy: 'Policy', *, stop: 'threading.Event | None' = None, on_group: 'Callable[[Group], None] | None' = None) -> 'StepTries'
     .settings(self) -> 'dict[str, Any]'
+  SKIPPED: tuple = ('skipped_infra', 'skipped_grade_error', 'corrupt')
   Signal: class kilearn_run.rl.groups.Signal(object)(status: 'str', rewards: 'list[float]', advantages: 'list[float]', contributes: 'bool') -> None
   StepTries: class kilearn_run.rl.groups.StepTries(object)(step: 'int', groups: 'list[Group]' = <factory>, counts: 'dict[str, int]' = <factory>, rows_counts: 'dict[str, int]' = <factory>, corrupt: 'list[str]' = <factory>, seconds: 'float' = 0.0, stopped: 'bool' = False) -> None
     .bump(self, key: 'str', n: 'int' = 1) -> 'None'

@@ -53,8 +53,8 @@ from kilearn_run.envs import Environment, Episode, Grade
 from kilearn_run.rl.rows import Row, episode_rows
 from kilearn_run.serve import Policy
 
-__all__ = ["Curriculum", "Group", "GroupSampler", "Signal", "StepTries", "Try", "attempt", "described", "drgrpo",
-           "failing_reward", "failure_sample", "task_seed"]
+__all__ = ["Curriculum", "Group", "GroupSampler", "SKIPPED", "Signal", "StepTries", "Try", "attempt", "described",
+           "drgrpo", "failing_reward", "failure_sample", "task_seed"]
 
 KINDS = ("ok", "policy_failure", "infra")  # what an environment's `outcome` may say; "grade_error" is the sampler's
 SKIPPED = ("skipped_infra", "skipped_grade_error", "corrupt")  # group statuses that never train

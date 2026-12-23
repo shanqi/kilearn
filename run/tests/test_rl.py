@@ -50,6 +50,9 @@ def test_pack_respects_the_positions_budget_and_drops_rows_without_signal():
     assert sum(b.input_ids.shape[0] for b in batches) == 3
     assert all(b.input_ids.numel() <= 20 for b in batches)
     assert sum(b.input_ids.shape[0] for b in rl.pack(rows, positions=20, drop_zero=False)) == 4
+    for bad in (None, True, 20.0):  # a recipe's null batch.positions among them: named, not a TypeError mid-pack
+        with pytest.raises(ValueError, match=r"a whole number \(a recipe's batch.positions\)"):
+            rl.pack(rows, positions=bad)
 
 
 def own_logprobs(trainer, ids, sampled):
