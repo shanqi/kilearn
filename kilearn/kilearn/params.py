@@ -83,7 +83,7 @@ class Contract:
 # is its own contract, with its own support record, so nothing measured under `bf16` changes meaning.
 #
 # The `w2` contracts are `fp32` with the weights of the architecture's declared linears (onboard.W2_LINEARS) held on
-# the two-bit grid in every forward (kilearn/w2/__init__.py): fp32 masters and scales, FP16 scales in the forward, fp32 matmuls.
+# the two-bit grid in every forward (kilearn/w2/): fp32 masters and scales, FP16 scales in the forward, fp32 matmuls.
 # The input basis is part of the contract — `w2-fp32` leaves the input as it is, `w2-h32-fp32` rotates it by a
 # signed Hadamard block of 32 with each linear's own signs — because a model trained in one basis is another model
 # in the other. `v4` holds the two vocabulary tables — the input embedding and the output head — on the

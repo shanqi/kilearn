@@ -181,12 +181,12 @@ def test_the_weights_are_written_unrounded_unless_a_rounding_is_asked_for(saved)
     assert not (root / "x").exists()
 
 
-def test_an_export_that_is_not_the_students_function_is_refused(saved, pretrained, monkeypatch):
+def test_an_export_that_is_not_the_students_function_is_refused(saved, pretrained, monkeypatch, patch_w2):
     _, _, root = saved
     with pytest.raises(ValueError, match="tolerance 0"):
         export.plain(root / "student", root / "refused", tolerance=0.0)
     with monkeypatch.context() as patch:  # the weight left in the rotated basis
-        patch.setattr(w2, "signed_fwht_inverse", lambda y, signs, block: y)
+        patch_w2("signed_fwht_inverse", lambda y, signs, block: y, using=patch)
         with pytest.raises(ValueError, match="did not give back the student's function"):
             export.plain(root / "student", root / "refused")
     assert not (root / "refused").exists()

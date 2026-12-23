@@ -420,23 +420,23 @@ module kilearn.testing
 module kilearn.w2
   ANGLES: dict
   DENSE_BLOCK: int = 1024
-  Grid: class kilearn.w2.Grid(object)(name: 'str', group: 'int', inner: 'int', outer: 'int') -> None
+  Grid: class kilearn.w2.grid.Grid(object)(name: 'str', group: 'int', inner: 'int', outer: 'int') -> None
     .bits: property
     .codes: property
-  GridEmbedding: class kilearn.w2.GridEmbedding(kilearn.w2.W2Linear)(base: 'nn.Embedding', scheme: 'Scheme', *, fit: 'bool' = True, frozen: 'bool' = False)
+  GridEmbedding: class kilearn.w2.convert.GridEmbedding(kilearn.w2.layer.W2Linear)(base: 'nn.Embedding', scheme: 'Scheme', *, fit: 'bool' = True, frozen: 'bool' = False)
     .forward(self, ids: 'torch.Tensor') -> 'torch.Tensor'
   OFFSETS: dict
-  Scheme: class kilearn.w2.Scheme(object)(grid: 'str' = 'w2', transform: 'str' = 'identity', shared_signs: 'bool' = False, offset_bits: 'int' = 0, dense_block: 'int | None' = None) -> None
+  Scheme: class kilearn.w2.grid.Scheme(object)(grid: 'str' = 'w2', transform: 'str' = 'identity', shared_signs: 'bool' = False, offset_bits: 'int' = 0, dense_block: 'int | None' = None) -> None
     .block: property
     .layout(self, in_features: 'int') -> 'tuple[int, int | None]'
     .products_to: property
-  SharedAngles: class kilearn.w2.SharedAngles(torch.nn.modules.module.Module)(reading: 'str')
+  SharedAngles: class kilearn.w2.training.SharedAngles(torch.nn.modules.module.Module)(reading: 'str')
     .add(self, width: 'int', start: 'torch.Tensor') -> 'None'
     .angles(self, width: 'int') -> 'nn.Parameter'
-  TiedEmbedding: class kilearn.w2.TiedEmbedding(torch.nn.modules.module.Module)(base: 'nn.Embedding', head: 'W2Linear')
+  TiedEmbedding: class kilearn.w2.convert.TiedEmbedding(torch.nn.modules.module.Module)(base: 'nn.Embedding', head: 'W2Linear')
     .forward(self, ids: 'torch.Tensor') -> 'torch.Tensor'
   V4: Scheme
-  W2Linear: class kilearn.w2.W2Linear(torch.nn.modules.module.Module)(base: 'nn.Linear', scheme: 'Scheme', signs: 'torch.Tensor | None' = None, *, fit: 'bool' = True, frozen: 'bool' = False, offsets: 'str' = 'zero')
+  W2Linear: class kilearn.w2.layer.W2Linear(torch.nn.modules.module.Module)(base: 'nn.Linear', scheme: 'Scheme', signs: 'torch.Tensor | None' = None, *, fit: 'bool' = True, frozen: 'bool' = False, offsets: 'str' = 'zero')
     .angles(self) -> 'torch.Tensor | None'
     .codes(self) -> 'torch.Tensor'
     .extra_repr(self) -> 'str'
@@ -454,39 +454,43 @@ module kilearn.w2
     .thaw_part(self, weight: 'torch.Tensor', rho: 'torch.Tensor', rows: 'slice') -> 'None'
     .trained_angles(self) -> 'tuple[nn.Parameter | None, str | None]'
     .weight_in_basis(self) -> 'torch.Tensor'
-  angle_names: def kilearn.w2.angle_names(model: 'nn.Module') -> 'tuple[str, ...]'
-  angle_shape: def kilearn.w2.angle_shape(block: 'int') -> 'tuple[int, int]'
-  butterfly: def kilearn.w2.butterfly(angles: 'torch.Tensor', block: 'int') -> 'torch.Tensor'
-  check_shared_signs: def kilearn.w2.check_shared_signs(model: 'nn.Module') -> 'None'
-  decode: def kilearn.w2.decode(packed: 'Packed') -> 'torch.Tensor'
-  dense_weight: def kilearn.w2.dense_weight(module: 'W2Linear') -> 'torch.Tensor'
-  export: def kilearn.w2.export(module: 'W2Linear') -> 'Packed'
-  fix_rotation: def kilearn.w2.fix_rotation(model: 'nn.Module') -> 'int'
-  fix_signs: def kilearn.w2.fix_signs(model: 'nn.Module') -> 'int'
-  hold_rotation: def kilearn.w2.hold_rotation(model: 'nn.Module', product: 'str' = 'fp32') -> 'int'
-  install: def kilearn.w2.install(model: 'nn.Module', names: 'Sequence[str]', scheme: 'Scheme', *, seed: 'int' = 0, signs: 'Mapping[int, torch.Tensor] | None' = None, offsets: 'str' = 'zero') -> 'tuple[str, ...]'
-  latent_names: def kilearn.w2.latent_names(model: 'nn.Module') -> 'tuple[str, ...]'
-  levels: def kilearn.w2.levels(w: 'torch.Tensor', s: 'torch.Tensor', grid: 'Grid') -> 'torch.Tensor'
-  linears: def kilearn.w2.linears(model: 'nn.Module') -> 'dict[str, W2Linear]'
-  offset_names: def kilearn.w2.offset_names(model: 'nn.Module') -> 'tuple[str, ...]'
-  offset_value: def kilearn.w2.offset_value(latent: 'torch.Tensor', spec: 'tuple[int, int, int]') -> 'torch.Tensor'
-  offsets_in_use: def kilearn.w2.offsets_in_use(model: 'nn.Module') -> 'tuple[float, float]'
-  quantize: def kilearn.w2.quantize(groups: 'torch.Tensor', scales: 'torch.Tensor', grid: 'Grid' = Grid(name='w2', group=32, inner=1, outer=3)) -> 'torch.Tensor'
-  rebuild: def kilearn.w2.rebuild(model: 'nn.Module', names: 'Sequence[str]', scheme: 'Scheme', *, frozen: 'Sequence[str]' = ()) -> 'tuple[str, ...]'
-  rotation_moved: def kilearn.w2.rotation_moved(model: 'nn.Module') -> 'tuple[float, float]'
-  round_to_fp16: def kilearn.w2.round_to_fp16(x: 'torch.Tensor') -> 'torch.Tensor'
-  scale_names: def kilearn.w2.scale_names(model: 'nn.Module') -> 'tuple[str, ...]'
-  seeded_signs: def kilearn.w2.seeded_signs(width: 'int', seed: 'int') -> 'torch.Tensor'
-  sign_latent_names: def kilearn.w2.sign_latent_names(model: 'nn.Module') -> 'tuple[str, ...]'
-  signed_fwht: def kilearn.w2.signed_fwht(x: 'torch.Tensor', signs: 'torch.Tensor', block: 'int' = 32) -> 'torch.Tensor'
-  signs_flipped: def kilearn.w2.signs_flipped(model: 'nn.Module') -> 'tuple[int, int]'
-  table_latent_names: def kilearn.w2.table_latent_names(model: 'nn.Module') -> 'tuple[str, ...]'
-  table_scale_names: def kilearn.w2.table_scale_names(model: 'nn.Module') -> 'tuple[str, ...]'
-  tables: def kilearn.w2.tables(model: 'nn.Module') -> 'dict[str, W2Linear]'
-  to_bytes: def kilearn.w2.to_bytes(packed: 'Packed') -> 'bytes'
-  to_plain: def kilearn.w2.to_plain(model: 'nn.Module') -> 'tuple[str, ...]'
-  train_rotation: def kilearn.w2.train_rotation(model: 'nn.Module', reading: 'str' = 'basis') -> 'tuple[str, ...]'
-  train_signs: def kilearn.w2.train_signs(model: 'nn.Module') -> 'tuple[str, ...]'
+  angle_names: def kilearn.w2.training.angle_names(model: 'nn.Module') -> 'tuple[str, ...]'
+  angle_shape: def kilearn.w2.rotation.angle_shape(block: 'int') -> 'tuple[int, int]'
+  butterfly: def kilearn.w2.rotation.butterfly(angles: 'torch.Tensor', block: 'int') -> 'torch.Tensor'
+  check_shared_signs: def kilearn.w2.training.check_shared_signs(model: 'nn.Module') -> 'None'
+  decode: def kilearn.w2.codec.decode(packed: 'Packed') -> 'torch.Tensor'
+  dense_weight: def kilearn.w2.convert.dense_weight(module: 'W2Linear') -> 'torch.Tensor'
+  export: def kilearn.w2.convert.export(module: 'W2Linear') -> 'Packed'
+  fix_rotation: def kilearn.w2.training.fix_rotation(model: 'nn.Module') -> 'int'
+  fix_signs: def kilearn.w2.training.fix_signs(model: 'nn.Module') -> 'int'
+  hold_rotation: def kilearn.w2.training.hold_rotation(model: 'nn.Module', product: 'str' = 'fp32') -> 'int'
+  install: def kilearn.w2.convert.install(model: 'nn.Module', names: 'Sequence[str]', scheme: 'Scheme', *, seed: 'int' = 0, signs: 'Mapping[int, torch.Tensor] | None' = None, offsets: 'str' = 'zero') -> 'tuple[str, ...]'
+  latent_names: def kilearn.w2.training.latent_names(model: 'nn.Module') -> 'tuple[str, ...]'
+  levels: def kilearn.w2.hard.levels(w: 'torch.Tensor', s: 'torch.Tensor', grid: 'Grid') -> 'torch.Tensor'
+  linears: def kilearn.w2.training.linears(model: 'nn.Module') -> 'dict[str, W2Linear]'
+  offset_names: def kilearn.w2.training.offset_names(model: 'nn.Module') -> 'tuple[str, ...]'
+  offset_value: def kilearn.w2.hard.offset_value(latent: 'torch.Tensor', spec: 'tuple[int, int, int]') -> 'torch.Tensor'
+  offsets_in_use: def kilearn.w2.training.offsets_in_use(model: 'nn.Module') -> 'tuple[float, float]'
+  quantize: def kilearn.w2.codec.quantize(groups: 'torch.Tensor', scales: 'torch.Tensor', grid: 'Grid' = Grid(name='w2', group=32, inner=1, outer=3)) -> 'torch.Tensor'
+  rebuild: def kilearn.w2.convert.rebuild(model: 'nn.Module', names: 'Sequence[str]', scheme: 'Scheme', *, frozen: 'Sequence[str]' = ()) -> 'tuple[str, ...]'
+  rotation_moved: def kilearn.w2.training.rotation_moved(model: 'nn.Module') -> 'tuple[float, float]'
+  round_to_fp16: def kilearn.w2.codec.round_to_fp16(x: 'torch.Tensor') -> 'torch.Tensor'
+  scale_names: def kilearn.w2.training.scale_names(model: 'nn.Module') -> 'tuple[str, ...]'
+  seeded_signs: def kilearn.w2.codec.seeded_signs(width: 'int', seed: 'int') -> 'torch.Tensor'
+  sign_latent_names: def kilearn.w2.training.sign_latent_names(model: 'nn.Module') -> 'tuple[str, ...]'
+  signed_fwht: def kilearn.w2.codec.signed_fwht(x: 'torch.Tensor', signs: 'torch.Tensor', block: 'int' = 32) -> 'torch.Tensor'
+  signs_flipped: def kilearn.w2.training.signs_flipped(model: 'nn.Module') -> 'tuple[int, int]'
+  table_latent_names: def kilearn.w2.training.table_latent_names(model: 'nn.Module') -> 'tuple[str, ...]'
+  table_scale_names: def kilearn.w2.training.table_scale_names(model: 'nn.Module') -> 'tuple[str, ...]'
+  tables: def kilearn.w2.training.tables(model: 'nn.Module') -> 'dict[str, W2Linear]'
+  to_bytes: def kilearn.w2.codec.to_bytes(packed: 'Packed') -> 'bytes'
+  to_plain: def kilearn.w2.convert.to_plain(model: 'nn.Module') -> 'tuple[str, ...]'
+  train_rotation: def kilearn.w2.training.train_rotation(model: 'nn.Module', reading: 'str' = 'basis') -> 'tuple[str, ...]'
+  train_signs: def kilearn.w2.training.train_signs(model: 'nn.Module') -> 'tuple[str, ...]'
+
+module kilearn.w2.codec
+
+module kilearn.w2.convert
 
 module kilearn.w2.distill
   CODES_FILE: str = 'codes.safetensors'
@@ -530,6 +534,12 @@ module kilearn.w2.distill
   teacher_slice: def kilearn.w2.distill.teacher_slice(teacher: 'ks.Teacher | kt.Stored', index: 'torch.Tensor', device) -> 'ks.Teacher'
   write_gathered: def kilearn.w2.distill.write_gathered(folder: 'str | Path', state: 'dict[str, torch.Tensor]', recorded: 'dict') -> 'None'
 
+module kilearn.w2.grid
+
+module kilearn.w2.hard
+
+module kilearn.w2.layer
+
 module kilearn.w2.packed
   load: def kilearn.w2.packed.load(directory: 'str | Path') -> 'tuple[nn.Module, dict]'
   save: def kilearn.w2.packed.save(model: 'nn.Module', out_dir: 'str | Path', *, precision: 'str', student: 'Mapping | None' = None) -> 'dict'
@@ -561,6 +571,10 @@ module kilearn.w2.policy
   write: def kilearn.w2.policy.write(args, reward: 'Reward | None' = None) -> 'list[dict]'
   write_step: def kilearn.w2.policy.write_step(path: 'str | Path', groups: 'Sequence[ks.Batch]', seen: 'dict', header: 'dict') -> 'None'
 
+module kilearn.w2.reference
+
+module kilearn.w2.rotation
+
 module kilearn.w2.sft
   ChatRows: class kilearn.w2.sft.ChatRows(object)(rows: 'torch.Tensor', trained: 'torch.Tensor', length: 'torch.Tensor', part: 'torch.Tensor', parts: 'tuple[str, ...]') -> None
   SCHEMA: str = 'kiln.chat_rows/1'
@@ -572,6 +586,8 @@ module kilearn.w2.sft
   read_chat: def kilearn.w2.sft.read_chat(rows_path: 'str | Path', mask_path: 'str | Path') -> 'ChatRows'
   train: def kilearn.w2.sft.train(args) -> 'list[dict]'
   write_mask: def kilearn.w2.sft.write_mask(path: 'str | Path', rows: 'torch.Tensor', trained: 'torch.Tensor', length: 'torch.Tensor', part: 'torch.Tensor', parts: 'tuple[str, ...]') -> 'dict'
+
+module kilearn.w2.training
 
 module kilearn.w2.vq
   Affine: class kilearn.w2.vq.Affine(object)(bits: 'int', group: 'int') -> None

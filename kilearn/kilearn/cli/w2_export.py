@@ -4,7 +4,7 @@
     python -m kilearn.cli.w2_export packed --student <two-bit checkpoint> --out <directory>
 
 `plain` writes the plain model that computes what the student computes: every two-bit linear replaced by one
-nn.Linear whose weight is the hard weight taken back to the original input basis (kilearn/w2/__init__.py, `to_plain`). The
+nn.Linear whose weight is the hard weight taken back to the original input basis (kilearn/w2/convert.py, `to_plain`). The
 result is an ordinary kilearn checkpoint under `fp32` — config.json and model.safetensors with Hugging Face's
 parameter names, like the 16-bit teacher's — so whatever converts or scores the teacher converts or scores it.
 
