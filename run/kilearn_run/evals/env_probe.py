@@ -13,9 +13,14 @@ suite's result under `out_dir/<label>`:
   tries.jsonl    every try in task and slot order: its grade, kind, retries and, unless `keep_episodes` is off, its
                  episode
 
-A summary of the same suite (every try, none failed for infrastructure) is reused rather than scored again. `record`
-writes the result as a probe event in a run folder, its items the tasks and its scores their pass rates, so the
-verdict's C4 pairs a before and an after on the same tasks.
+A summary saved there is reused rather than scored again only when it is this run's: the same environment, adapter
+(its weights file's sha256) or served model, seed, sample count and sampling, the same tasks (by id and by content,
+`env.task_key`) and the same `identity`, a mapping the caller names for whatever else decides how a try plays (the
+environment's own version or settings, say); with every try, none failed for infrastructure, and, when episodes are
+kept, tries that kept them. The summary records these (`_run`, `keep_episodes`). A summary of another run, one that
+does not record them (written before it did), or one that kept no episodes when they are asked for, is refused: never
+reused, never overwritten. `record` writes the result as a probe event in a run folder, its items the tasks and its
+scores their pass rates, so the verdict's C4 pairs a before and an after on the same tasks.
 """
 
 from __future__ import annotations
@@ -80,11 +85,50 @@ def _details(tries: Sequence[Try]) -> dict[str, Any]:
     return {"means": {k: sums[k] / counts[k] for k in sorted(sums)}, "counts": dict(sorted(flags.items()))}
 
 
-def _cached(out: Path, expected: int, keep_episodes: bool) -> dict | None:
+def _run(env: Environment, tasks: Sequence[Any], *, sha: str | None, model: str | None, seed: int, samples: int,
+         sampling: Mapping[str, Any] | None, identity: Mapping[str, Any] | None) -> dict[str, Any]:
+    """What decides how this run's tries play, as its summary records it: a saved summary is reused only when it holds
+    all of it (`_cached`). The tasks are named by id and content (`env.task_key`), in no order, by one digest."""
+    pairs = sorted([str(t.id), str(env.task_key(t))] for t in tasks)
+    run = {"environment": env.NAME, "sha256": sha, "seed": seed, "samples": samples, "sampling": dict(sampling or {}),
+           "task_keys": hashlib.sha256(json.dumps(pairs, separators=(",", ":")).encode("utf-8")).hexdigest(),
+           "identity": None if identity is None else dict(identity)}
+    if model is not None:
+        run["served_as"] = model
+    return json.loads(json.dumps(run))  # as summary.json holds it, so a saved one compares equal
+
+
+def _differ(summary: Mapping[str, Any], run: Mapping[str, Any]) -> list[str]:
+    """What of `run` the saved `summary` holds otherwise: a field by name, a field it does not hold as unrecorded, and
+    an identity by the names in it that differ."""
+    differ = []
+    for name, want in run.items():
+        if name not in summary:
+            differ.append(f"{name} (unrecorded)")
+        elif name == "identity" and isinstance(want, dict) and isinstance(summary[name], dict):
+            unset = object()
+            differ += [f"identity {k}" for k in sorted(set(want) | set(summary[name]))
+                       if want.get(k, unset) != summary[name].get(k, unset)]
+        elif summary[name] != want:
+            differ.append(name)
+    return differ
+
+
+def _cached(out: Path, expected: int, keep_episodes: bool, run: Mapping[str, Any]) -> dict | None:
+    """The summary saved in `out` when it is this run's (`run`) and finished; None when there is none, or one of this
+    run not finished (scored again). One of another run, or that kept no episodes when they are asked for, is
+    refused."""
     path = out / "summary.json"
     if not path.is_file():
         return None
     summary = json.loads(path.read_text(encoding="utf-8"))
+    differ = _differ(summary, run)
+    if differ:
+        raise RuntimeError(f"{path} is the summary of another run ({', '.join(differ)} differ): this run would be "
+                           "given its numbers; move it aside or score under another label")
+    if keep_episodes and summary.get("keep_episodes") is not True:
+        raise RuntimeError(f"{path} kept no episodes: score with keep_episodes off to reuse it, or move it aside or "
+                           "score under another label to keep them")
     if summary.get("total") == expected and summary.get("infra_errors", 0) == 0 and \
             (not keep_episodes or (out / "tries.jsonl").is_file()):
         return summary
@@ -95,12 +139,13 @@ def score(env: Environment, tasks: Sequence[Any], server, adapter_dir: str | Pat
           out_dir: str | Path, model: str | None = None, samples: int = 3, seed: int = 0,
           sampling: Mapping[str, Any] | None = None,
           workers: int = 24, retries: int = 2, subsets: Mapping[str, set[str]] | None = None,
-          require: Sequence[str] = (), keep_episodes: bool = True, resamples: int = 10_000,
-          interval_seed: int = INTERVAL_SEED, work_dir: str | Path = ".", api_key: str | None = None,
-          timeout: float = 600.0, log: Callable[[str], None] = print) -> dict[str, Any]:
+          require: Sequence[str] = (), keep_episodes: bool = True, identity: Mapping[str, Any] | None = None,
+          resamples: int = 10_000, interval_seed: int = INTERVAL_SEED, work_dir: str | Path = ".",
+          api_key: str | None = None, timeout: float = 600.0, log: Callable[[str], None] = print) -> dict[str, Any]:
     """Score `tasks` of `env` on the adapter in `adapter_dir`, or on the served `model` (one of the two; module
     docstring). `server` is a kilearn_run.serve.vllm.Server (for a served model, any server with `base_url` and
-    `models()`); `require` names other models the environment calls, which must be served too.
+    `models()`); `require` names other models the environment calls, which must be served too. `identity` (JSON)
+    names what else decides how a try plays, for reuse to compare (module docstring); None: nothing else.
     Every try of task t in slot s runs under `seed` (the environment derives the try's sampling seed from it and s).
     Returns the summary."""
     if samples < 1 or retries < 0:
@@ -110,17 +155,18 @@ def score(env: Environment, tasks: Sequence[Any], server, adapter_dir: str | Pat
     if (adapter_dir is None) == (model is None):
         raise ValueError("score an adapter (adapter_dir) or a served model (model), one of the two")
     out = Path(out_dir) / label
-    cached = _cached(out, len(tasks) * samples, keep_episodes)
+    sha = None if model is not None else _sha256(Path(adapter_dir) / "adapter_model.safetensors")
+    run = _run(env, tasks, sha=sha, model=model, seed=seed, samples=samples, sampling=sampling, identity=identity)
+    cached = _cached(out, len(tasks) * samples, keep_episodes, run)
     if cached is not None:
         log(f"[{label}] reused {cached['passed']}/{cached['total']}")
         return cached
     if model is not None:
-        sha = digest = None
+        digest = None
         alias, version = model, model
     else:
         adapter_dir = Path(adapter_dir)
         weights = adapter_dir / "adapter_model.safetensors"
-        sha = _sha256(weights)
         from kilearn import peft
 
         digest = peft.digest(weights)
@@ -171,9 +217,8 @@ def score(env: Environment, tasks: Sequence[Any], server, adapter_dir: str | Pat
                           "infra_errors": sum(t.kind == "infra" for t in rows),
                           "policy_failures": sum(t.kind == "policy_failure" for t in rows)}
     summary = {
-        "environment": env.NAME, "label": label, "adapter": None if adapter_dir is None else str(adapter_dir),
-        "sha256": sha, "tensor_sha256": digest,
-        "served_as": alias, "seed": seed, "samples": samples, "sampling": dict(sampling or {}),
+        "label": label, "adapter": None if adapter_dir is None else str(adapter_dir), "tensor_sha256": digest,
+        "served_as": alias, **run, "keep_episodes": keep_episodes,
         **_metrics(tries, resamples=resamples, seed=interval_seed),
         "mean_reward": sum(t.grade.reward for t in graded) / len(tries) if tries else 0.0,
         "infra_errors": sum(t.kind == "infra" for t in tries), "retries": sum(len(t.retried) for t in tries),

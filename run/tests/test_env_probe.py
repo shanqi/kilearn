@@ -194,3 +194,103 @@ def test_a_suite_on_the_tiny_models_server(tmp_path, word_tokenizer, tiny_base, 
     assert {q["model"] for q in local.requests} == {s["served_as"], base["served_as"]}
     assert s["served_as"] not in served and s["by_task"] == base["by_task"]
     assert ka.adapter_state(trainer.loaded.model)  # the trainer's own adapter is untouched
+
+
+CLEAN = {"a": [True] * 2, "b": [False] * 2, "c": [True, False]}
+
+
+def _other_adapter(tmp_path):
+    from kilearn import peft
+    import torch
+
+    tensors = {"base_model.model.m.lora_A.weight": torch.zeros(2, 3),
+               "base_model.model.m.lora_B.weight": torch.ones(3, 2)}
+    peft.save(tensors, {"peft_type": "LORA", "r": 2, "lora_alpha": 4}, tmp_path / "other")
+    return tmp_path / "other"
+
+
+def _env_named(name):
+    env = env_of(CLEAN)
+    env.NAME = name
+    return env
+
+
+def _env_keyed(prefix):
+    env = env_of(CLEAN)
+    env.task_key = lambda t: f"{prefix}-{t.id}"
+    return env
+
+
+@pytest.mark.parametrize("change, named", [
+    (lambda tmp: {"adapter_dir": _other_adapter(tmp)}, "sha256"),
+    (lambda tmp: {"seed": 1}, "seed"),
+    (lambda tmp: {"samples": 3}, "samples"),
+    (lambda tmp: {"sampling": {"temperature": 0.7}}, "sampling"),
+    (lambda tmp: {"tasks": TASKS[:2]}, "task_keys"),
+    (lambda tmp: {"env": _env_keyed("edited")}, "task_keys"),  # the same ids, other content
+    (lambda tmp: {"env": _env_named("other")}, "environment"),
+    (lambda tmp: {"identity": {"runtime": "r2", "contracts": "v1"}}, "identity runtime"),
+    (lambda tmp: {"identity": {"runtime": "r1"}}, "identity contracts"),  # a name it no longer holds
+    (lambda tmp: {"identity": None}, "identity"),
+])
+def test_a_saved_summary_is_reused_only_by_its_own_run(adapter, tmp_path, change, named):
+    """What decides how a try plays is recorded in the summary, and a summary of another run, under the same label
+    and with the same number of tries, is refused, not reused and not overwritten."""
+    base = {"env": env_of(CLEAN), "tasks": TASKS, "adapter_dir": adapter, "seed": 0, "samples": 2, "sampling": None,
+            "identity": {"runtime": "r1", "contracts": "v1"}}
+
+    def score(**kw):
+        a = {**base, **kw}
+        return ep.score(a["env"], a["tasks"], FakeServer(), a["adapter_dir"], label="c", out_dir=tmp_path,
+                        samples=a["samples"], seed=a["seed"], sampling=a["sampling"], identity=a["identity"],
+                        log=lambda _: None)
+
+    first = score()
+    assert first["identity"] == {"runtime": "r1", "contracts": "v1"} and first["keep_episodes"] is True
+    assert score() == json.loads(json.dumps(first)) and sum(base["env"].runs.values()) == 6  # its own run: reused
+    saved = (tmp_path / "c" / "summary.json").read_bytes()
+    kw = change(tmp_path)
+    env = kw.get("env", base["env"])
+    before = sum(env.runs.values())
+    with pytest.raises(RuntimeError, match=f"another run \\({named}[ ,)]"):
+        score(**kw)
+    assert sum(env.runs.values()) == before and (tmp_path / "c" / "summary.json").read_bytes() == saved
+
+
+def test_a_summary_that_does_not_record_its_run_is_refused(adapter, tmp_path):
+    env = env_of(CLEAN)
+    ep.score(env, TASKS, FakeServer(), adapter, label="c", out_dir=tmp_path, samples=2, log=lambda _: None)
+    path = tmp_path / "c" / "summary.json"
+    old = json.loads(path.read_text(encoding="utf-8"))
+    for name in ("task_keys", "identity", "keep_episodes"):
+        del old[name]
+    path.write_text(json.dumps(old), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="task_keys \\(unrecorded\\), identity \\(unrecorded\\) differ"):
+        ep.score(env, TASKS, FakeServer(), adapter, label="c", out_dir=tmp_path, samples=2, log=lambda _: None)
+    assert sum(env.runs.values()) == 6
+
+
+def test_a_summary_that_kept_no_episodes_is_reused_only_without_them(adapter, tmp_path):
+    env = env_of(CLEAN)
+    lean = ep.score(env, TASKS, FakeServer(), adapter, label="c", out_dir=tmp_path, samples=2, keep_episodes=False,
+                    log=lambda _: None)
+    assert lean["keep_episodes"] is False
+    with pytest.raises(RuntimeError, match="kept no episodes"):
+        ep.score(env, TASKS, FakeServer(), adapter, label="c", out_dir=tmp_path, samples=2, log=lambda _: None)
+    again = ep.score(env, TASKS, FakeServer(), adapter, label="c", out_dir=tmp_path, samples=2, keep_episodes=False,
+                     log=lambda _: None)
+    assert again == json.loads(json.dumps(lean)) and sum(env.runs.values()) == 6
+    full = ep.score(env, TASKS, FakeServer(), adapter, label="d", out_dir=tmp_path, samples=2, log=lambda _: None)
+    lean_of_full = ep.score(env, TASKS, FakeServer(), adapter, label="d", out_dir=tmp_path, samples=2,
+                            keep_episodes=False, log=lambda _: None)
+    assert lean_of_full == json.loads(json.dumps(full)) and sum(env.runs.values()) == 12  # episodes kept: reused
+
+
+def test_a_served_models_summary_is_reused_only_for_that_model(tmp_path):
+    server, env = FakeServer(also=("cand", "other")), env_of(CLEAN)
+    s = ep.score(env, TASKS, server, label="m", out_dir=tmp_path, model="cand", samples=2, log=lambda _: None)
+    assert ep.score(env, TASKS, server, label="m", out_dir=tmp_path, model="cand", samples=2,
+                    log=lambda _: None) == json.loads(json.dumps(s))
+    with pytest.raises(RuntimeError, match="another run \\(served_as differ\\)"):
+        ep.score(env, TASKS, server, label="m", out_dir=tmp_path, model="other", samples=2, log=lambda _: None)
+    assert sum(env.runs.values()) == 6
