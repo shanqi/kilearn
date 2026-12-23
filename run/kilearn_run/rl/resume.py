@@ -159,14 +159,16 @@ def _last_trained(folder: Folder) -> int:
 
 
 def _wait_trained(folder: Folder, r: int) -> Path | None:
-    """Round r's TRAINED or REFUSED, as `Folder.wait`: None when the run stops first. A stop ends the wait only where
-    round r is not among the rounds the training side trained, as it recorded them when it ended (ENDED.training's
-    "trained"). Round r's TRAINED is there when it is; it may show on this host after the STOP that side wrote at its
-    end (a round's folder and the rounds folder are refreshed apart on a shared file system), so the wait goes on for
-    it. TimeoutError after the folder's timeout."""
+    """Round r's adapter, as `Folder.wait`: its SAVED marker (written once the adapter is saved, before the
+    trainer's state and the round's record are), its TRAINED (a run whose training side writes no SAVED), or REFUSED;
+    None when the run stops first. A stop ends the wait only where round r is not among the rounds the training side
+    trained, as it recorded them when it ended (ENDED.training's "trained"). Round r's markers are there once it is
+    trained; they may show on this host after the STOP that side wrote at its end (a round's folder and the rounds
+    folder are refreshed apart on a shared file system), so the wait goes on for them. TimeoutError after the
+    folder's timeout."""
     d, t0 = folder.round(r), time.monotonic()
     while True:
-        got = folder.wait(d / "TRAINED", d / "REFUSED")
+        got = folder.wait(d / "SAVED", d / "TRAINED", d / "REFUSED")
         if got is not None or int((folder.ended("training") or {}).get("trained") or 0) <= r:
             return got
         if time.monotonic() - t0 > folder.timeout:

@@ -296,8 +296,9 @@ class Rollouts:
         under the name and from the served copy recorded then (round r's next.json; init's served.json), its digest
         checked against the record's, in place of whatever the server holds under that name (a server that kept
         running has it; one started again has the start adapter, which goes, as it went when round 0's was served).
-        Where the earlier run ended before it recorded that, it is served as `serve` would have served it, and
-        recorded."""
+        A server that kept running may also hold round r + 1's adapter, served at its SAVED marker by a run that ended
+        before it was trained (the resume set it aside): its name goes too. Where the earlier run ended before it
+        recorded serving round r's, it is served as `serve` would have served it, and recorded."""
         d = self.folder.init if r < 0 else self.folder.round(r)
         recorded = d / ("served.json" if r < 0 else "next.json")
         if recorded.exists():
@@ -324,8 +325,10 @@ class Rollouts:
         t0 = time.monotonic()
         self.server.swap(record["name"], info["dir"], previous=None, reset_cache=self.reset_cache)
         unload = getattr(self.server, "unload", None)
-        if callable(unload):  # what a server that kept running may still hold: the start, the policy served before
-            for name in sorted({self.name, *([unchanged["name"]] if unchanged is not None else [])} - {record["name"]}):
+        if callable(unload):  # what a server that kept running may still hold: the start, the policy served before,
+            # and the next round's adapter, served at its SAVED marker before the run ended with it untrained
+            held = {self.name, step_name(self.name, r + 2), *([unchanged["name"]] if unchanged is not None else [])}
+            for name in sorted(held - {record["name"]}):
                 unload(name)
         self.served = {**record, "dir": info["dir"], "swap_s": round(time.monotonic() - t0, 3)}
         self._ring = [Path(info["dir"])]

@@ -371,6 +371,8 @@ def _train_rounds(folder: Folder, trainer: RoundTrainer, settings: Mapping[str, 
         applied.append("skipped" not in rec)
         rec["updates"] = sum(applied)
         trainer.save(d / "adapter")  # the same adapter when the round moved nothing
+        (d / "SAVED").touch()  # the sampling side serves it now, while the state is saved and the round recorded
+        # (not "ADAPTER": a file system that ignores case, as macOS's does by default, takes that for the folder)
         kept = _save_state(trainer, d, folder)
         if kept:
             rec["train_state"] = kept
@@ -416,8 +418,10 @@ def _set_aside(folder: Folder, r: int, to: Path) -> tuple[list[str], bool]:
     """Move what the run left after its last trained round `r` into `to` (their paths kept): how it ended (STOP,
     FAILED, done.json, ENDED.<side>), a soup, the training side's records of round r + 1 (it never finished it), and
     round r + 1 itself unless it was rolled whole (ROLLED, not REFUSED: its rows were sampled from round r's adapter
-    and train as they are). Rounds after it cannot have started; any that did go too. Returns the paths moved and
-    whether round r + 1 was kept."""
+    and train as they are). The sampling side may have served round r + 1's adapter already (it is SAVED before its
+    state is): the record of serving it (next.json) goes with it, and so does round r + 2, which may have started
+    from it. Rounds after that cannot have started; any that did go too. Returns the paths moved and whether round
+    r + 1 was kept."""
     moved: list[str] = []
 
     def move(path: Path) -> None:
@@ -432,7 +436,8 @@ def _set_aside(folder: Folder, r: int, to: Path) -> tuple[list[str], bool]:
     nxt = folder.round(r + 1)
     kept = (nxt / "ROLLED").exists() and not (nxt / "REFUSED").exists()
     if kept:
-        for name in ("adapter", "step.json", "train_state.pt", "train_state.pt.tmp", "TRAINED"):
+        for name in ("SAVED", "next.json", "adapter", "step.json", "train_state.pt", "train_state.pt.tmp",
+                     "TRAINED"):  # the marker first: it never stands without what it marks
             move(nxt / name)
     later = sorted(int(p.name) for p in folder.root.iterdir() if p.is_dir() and p.name.isdigit())
     for n in later:

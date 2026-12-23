@@ -893,6 +893,126 @@ def test_a_window_that_draws_no_task_ahead_gives_the_rounds_of_waves(tmp_path):
     assert {**first, "rollout.json": {**first["rollout.json"], "draws": 2}} == windowless(waves[2])[0]
 
 
+@pytest.mark.parametrize("marker", ["SAVED", "TRAINED"])
+def test_the_sampling_side_serves_a_rounds_adapter_at_its_adapter_marker_or_at_trained_where_it_has_none(tmp_path,
+                                                                                                        marker):
+    """A training side played by hand marks each round's adapter with `marker` alone. The sampling side serves it at
+    SAVED, though the round is never TRAINED, and at TRAINED, as from a training side that writes no SAVED (one
+    from before it): each round's adapter, served as the next round's policy."""
+    folder = rd.Folder(tmp_path / "r", poll=0.01, timeout=5)
+    server, errors = FakeServer(), []
+    ro = rd.Rollouts(folder, mixed_sampler(), server, name="pol", served_dir=tmp_path / "s", log=lambda _: None)
+
+    def run():
+        try:
+            ro.run(2)
+        except Exception as exc:  # noqa: BLE001 - read below
+            errors.append(exc)
+
+    fake_adapter(folder.init / "adapter", b"w0")
+    (folder.init / "TRAINED").touch()
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    for r in range(2):
+        assert folder.wait(folder.round(r) / "ROLLED") is not None
+        fake_adapter(folder.round(r) / "adapter", f"w{r + 1}".encode())
+        (folder.round(r) / marker).touch()
+    thread.join(timeout=10)
+    assert not thread.is_alive() and errors == []
+    assert [name for name, _, _ in server.swaps] == ["pol-s0000", "pol-s0001", "pol-s0002"]
+    nexts = [json.loads((folder.round(r) / "next.json").read_text(encoding="utf-8")) for r in range(2)]
+    assert [(n["name"], n["from"]) for n in nexts] == [(f"pol-s{r + 1:04d}", str(folder.round(r) / "adapter"))
+                                                      for r in range(2)]
+    other = {"SAVED": "TRAINED", "TRAINED": "SAVED"}[marker]
+    assert not any((folder.round(r) / other).exists() for r in range(2))
+    assert json.loads((folder.root / "done.json").read_text(encoding="utf-8"))["ended"] == "rounds"
+
+
+class Unhurried(Keeping):
+    """A Keeping trainer whose state for a round saves only once the sampling side has served the round's adapter (its
+    next.json is there), or after `wait` seconds: a sampling side that waited for TRAINED would make it wait them out.
+    It records, for each state it saves, whether the adapter beside it was served first."""
+
+    def __init__(self, wait=5.0):
+        super().__init__()
+        self.wait, self.served_first = wait, []
+
+    def save_state(self, path, *, run):
+        d = Path(path).parent
+        served = d / ("served.json" if d.name == "init" else "next.json")
+        t0 = time.monotonic()
+        while d.name != "init" and not served.exists() and time.monotonic() - t0 < self.wait:
+            time.sleep(0.01)
+        self.served_first.append(served.exists())
+        return super().save_state(path, run=run)
+
+
+def test_the_sampling_side_serves_a_rounds_adapter_while_the_trainers_state_is_saved(tmp_path):
+    """The training side marks each round's adapter (SAVED) as soon as it is saved, and the sampling side serves it
+    then, while the trainer's state is saved and before the round is TRAINED. Round 0's start adapter is served at
+    init/TRAINED, after its state, as before. The run's records are those of a run whose trainer saves at once. No two
+    names in a round's folder differ in case only: on a file system that ignores case (macOS's, by default) such a
+    marker would be its namesake, and a marker named ADAPTER would be there as soon as the adapter's folder is."""
+    rounds = 3
+    whole, _, errors = both_sides(tmp_path / "whole", Keeping(), rounds=rounds)
+    assert errors == []
+    trainer = Unhurried()
+    folder, trained, errors = both_sides(tmp_path / "early", trainer, rounds=rounds)
+    assert errors == [] and len(trained) == rounds and ended_after_their_rounds(folder)
+    assert trainer.served_first == [False] + [True] * rounds
+    for d in [folder.init] + [folder.round(r) for r in range(rounds)]:
+        names = [p.name for p in d.iterdir()]
+        assert len({n.casefold() for n in names}) == len(names), d
+        assert {"adapter", "TRAINED"} <= set(names) and ("SAVED" in names) is (d != folder.init), d
+    assert records(folder, rounds, tmp_path / "early") == records(whole, rounds, tmp_path / "whole")
+
+
+class DiesSaving(Resuming):
+    """A Resuming trainer that dies saving round `at`'s state: its adapter saved and marked (SAVED), once the
+    sampling side has started the next round from it (that round's served.json is there)."""
+
+    def __init__(self, at):
+        super().__init__()
+        self.at = at
+
+    def save_state(self, path, *, run):
+        d = Path(path).parent
+        if d.name == f"{self.at:03d}":
+            started = d.parent / f"{self.at + 1:03d}" / "served.json"
+            t0 = time.monotonic()
+            while not started.exists() and time.monotonic() - t0 < 10:
+                time.sleep(0.01)
+            raise RuntimeError("no space left on the device")
+        return super().save_state(path, run=run)
+
+
+def test_a_run_that_died_saving_a_served_rounds_state_resumes_after_the_round_before_and_sets_aside_what_was_served(
+        tmp_path):
+    """The training side dies saving round 2's state: the sampling side had served round 2's adapter at its SAVED marker
+    (002/next.json) and started round 3 from it. Round 2 is not TRAINED, so the run resumes after round 1: round 2,
+    rolled whole, trains again, and the resume sets aside its adapter and marker, the record of serving it, and round
+    3. Every round's records are then those of the run that never stopped."""
+    rounds = 5
+    whole, _, errors = both_sides(tmp_path / "whole", Resuming(), rounds=rounds)
+    assert errors == []
+    halves, trained, errors = both_sides(tmp_path / "halves", DiesSaving(2), rounds=rounds)
+    assert isinstance(trained, RuntimeError) and errors == [] and halves.failed.startswith("training")
+    served = halves.round(2)
+    assert (served / "SAVED").exists() and (served / "next.json").exists() and not (served / "TRAINED").exists()
+    assert (halves.round(3) / "served.json").exists() and rd._last_trained(halves) == 1
+
+    trainer = Resuming()
+    again, trained, errors = both_sides(tmp_path / "halves", trainer, rounds=rounds, resume=True)
+    assert errors == [] and ended_after_their_rounds(again)
+    assert trainer.resumed == ("001", 2) and [rec["round"] for rec in trained] == [2, 3, 4]
+    resumed = json.loads((again.root / "resumes" / "001" / "resume.json").read_text(encoding="utf-8"))
+    assert resumed["round"] == 2 and resumed["rolled"] is True
+    early = ["002/SAVED", "002/next.json", "002/adapter", "003"]
+    assert set(early) <= set(resumed["set_aside"])
+    assert all((again.root / "resumes" / "001" / "set_aside" / p).exists() for p in early)
+    assert records(again, rounds, tmp_path / "halves") == records(whole, rounds, tmp_path / "whole")
+
+
 @pytest.mark.parametrize("recorded", [True, False])
 def test_each_side_records_what_it_ran_on_and_a_resume_on_other_software_records_its_own(tmp_path, monkeypatch,
                                                                                         recorded):
@@ -1128,8 +1248,9 @@ class Unloading(FakeServer):
 
 def test_a_resumed_sampling_side_serves_what_the_run_served_and_unloads_what_a_running_server_kept(tmp_path):
     """Serving again after round 1 where the run had not recorded it (no 001/next.json), and round 0's adapter where
-    it had not recorded serving it (no init/served.json): under the names the run gave them, the start and the policy
-    served before unloaded, and the record written."""
+    it had not recorded serving it (no init/served.json): under the names the run gave them, the start, the policy
+    served before and the name the next round's adapter is served under (a run that served it once it was SAVED and
+    ended before it was trained left it on the server) unloaded, and the record written."""
     folder, _, _ = both_sides(tmp_path, Resuming(die_at=2), rounds=5)
     keys = ("name", "version", "digest", "index")
     for r, recorded in ((1, folder.round(1) / "next.json"), (-1, folder.init / "served.json")):
@@ -1144,7 +1265,7 @@ def test_a_resumed_sampling_side_serves_what_the_run_served_and_unloads_what_a_r
         again = json.loads(recorded.read_text(encoding="utf-8"))
         assert {k: again[k] for k in keys} == {k: held[k] for k in keys} and ro.served["name"] == held["name"], r
         assert server.swaps == [(held["name"], None, ro.reset_cache)]
-        assert server.unloads == sorted({"pol", before} - {None, held["name"]}), r
+        assert server.unloads == sorted({"pol", before, f"pol-s{r + 2:04d}"} - {None, held["name"]}), r
 
 
 class Unrecordable(Resuming):
