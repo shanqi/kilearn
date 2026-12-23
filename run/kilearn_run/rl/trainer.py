@@ -1,10 +1,12 @@
-"""One policy step on rollouts (run/README.md, "Rollouts"): rows of sampled tokens with the sampler's log-probabilities
+"""One policy step on rollouts (run/README.md, "RL"): rows of sampled tokens with the sampler's log-probabilities
 and a reward each, collated and packed into kilearn batches, and a trainer that keeps the base loaded, one LoRA adapter
 and its optimizer state across rounds, and makes one update a round, or a few on the same rows.
 
 A row is a prompt and what a model sampled after it (`sampled` marks the sampled tokens, which carry loss), with the
 sampler's log-probability of each sampled token and the advantage of its episode. Rows and how an episode's recorded
-calls become them are `kilearn_run.stages.rows` (no torch); this module starts from `Row`s.
+calls become them are `kilearn_run.rl.rows` (no torch); this module starts from `Row`s. It is the only module of
+`kilearn_run.rl` that imports torch. The adapter a trainer starts or resumes from is loaded by
+`kilearn_run.run.state.load_init_adapter`, which the SFT runner's resume shares; it is re-exported here.
 """
 
 from __future__ import annotations

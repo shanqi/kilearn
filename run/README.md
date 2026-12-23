@@ -232,7 +232,7 @@ the same data compiled elsewhere has the same digest. `read()` verifies the dige
 - **Connectors:** `sources.register_connector(name, connect, by=)`, a named function from a project's export to kilearn
   records, for a command line to call by name.
 
-## The runner (`kilearn_run.run.runner`) and rollouts (`kilearn_run.stages.rollout`)
+## The runner (`kilearn_run.run.runner`)
 
 `Runner(recipe, out_root, backend=, records_dir=)` runs one recipe on one backend into one run folder (schema
 `kiln.run/1`): the manifest before step 0, a metrics line per step, evaluations and checkpoints as events, the
@@ -273,7 +273,20 @@ the backend is built, and say so to the runner (`Runner(global_rng=)`, `Runner.c
 `Runner.resume(global_rng=)`). The manifest of a run they train (a control, for `conclude`) records that, and from
 what (`global_rng`); two runs of one recipe then save the same RNG state.
 
-`stages.rollout` is one policy step on rollouts: `Row` (ids, the sampled positions, the sampler's log-probabilities,
+`kilearn_run.testing` holds the helpers kilearn-run's own tests share (a valid recipe and its variants, the copy task, a
+bf16 base, an admission through gated support records); it is part of the package, as `kilearn.testing` is of kilearn's.
+
+## RL (`kilearn_run.rl`)
+
+Reinforcement learning on environments. An environment (`kilearn_run.envs`) runs an episode: the policy, served by an
+OpenAI-compatible server, is called as often as the episode needs, and each call is recorded as the server saw it
+(`kilearn_run.serve.Call`). A step's groups (`rl.groups`) try each task the curriculum draws K times, grade the tries
+and turn the calls of the groups that count into rows (`rl.rows`); the curriculum (`rl.curriculum`) learns which tasks
+to draw from how their groups went. Each of these modules' docstrings says how. `rl.trainer` is the only RL module
+that imports torch, so the sampling side runs without a training stack. The trainer and the rows were
+`kilearn_run.stages.rollout` and `kilearn_run.stages.rows`, which still export the names they did.
+
+`rl.trainer` is one policy step on rollouts: `Row` (ids, the sampled positions, the sampler's log-probabilities,
 a reward and an advantage), `collate` and `pack` into kilearn batches, and `RLTrainer`, which keeps the base loaded and one
 LoRA adapter with its optimizer across rounds. Turning a rollout system's own records into rows is the caller's. Its
 `pg_form` picks the policy gradient's form ("masked", "ppo" with `pg_band`, "tis" with `pg_cap`), and `gate` (a
@@ -359,8 +372,6 @@ evolver keeps its own state with `state` and `restore`) and serves the last adap
 The resumed run then makes the steps the run would have made, to the bit, where the server samples the same for the
 same request (`test_rl_rounds.py`).
 
-`kilearn_run.testing` holds the helpers kilearn-run's own tests share (a valid recipe and its variants, the copy task, a
-bf16 base, an admission through gated support records); it is part of the package, as `kilearn.testing` is of kilearn's.
 `kilearn_run.testing.rl` holds the RL tests' harness:
 - `WordsRun`: both sides of a whole run on the tiny model, built as a run's processes build them, on `words_recipe`'s
   recipe. kilearn's trainer runs on the CPU, on a device, or on replicas, and a vLLM stand-in (`LocalServer`) serves

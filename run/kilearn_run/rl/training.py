@@ -36,7 +36,7 @@ SOUP_WEIGHTS = (0.50, 0.35, 0.15)  # late, mid, early
 
 
 class TrainerUpdate(Protocol):
-    """One round's update as a trainer's `begin` makes it (kilearn_run.stages.rollout's RoundUpdate and WholeRound):
+    """One round's update as a trainer's `begin` makes it (kilearn_run.rl.trainer's RoundUpdate and WholeRound):
     `train_rounds` adds each part's rows as it comes, then finishes the update at the round's rate, or discards it
     when the round is not rolled (refused, stopped)."""
 
@@ -53,7 +53,7 @@ class TrainerUpdate(Protocol):
 
 
 class RoundTrainer(Protocol):
-    """What `train_rounds` calls on every trainer: kilearn_run.stages.rollout.RLTrainer is one, and
+    """What `train_rounds` calls on every trainer: kilearn_run.rl.trainer.RLTrainer is one, and
     kilearn_run.testing.rl.FakeTrainer another. It passes what comes before a `/` by position and what follows a `*`
     by name. The members it reads only where a trainer has them are `StatefulTrainer`'s and `TrainerDetails`'."""
 
@@ -159,7 +159,7 @@ def train_rounds(folder: Folder, trainer: RoundTrainer, *, rounds: int, lr: floa
                  refused: tuple[type[BaseException], ...] | None = None, overlap: bool = True, updates: int = 1,
                  resume: bool = False, keep_train_states: bool = False,
                  log: Callable[[str], None] = print) -> list[dict]:
-    """The training side (`rl.rounds`). `trainer` is a `RoundTrainer`, such as kilearn_run.stages.rollout.RLTrainer;
+    """The training side (`rl.rounds`). `trainer` is a `RoundTrainer`, such as kilearn_run.rl.trainer.RLTrainer;
     what is read of it only where it has it is `StatefulTrainer`'s and `TrainerDetails`'. Each round's update is made
     a part at a time (`RoundTrainer.begin`, a `TrainerUpdate`; RLTrainer's is RoundUpdate): with `overlap`, each
     part's forward and backward passes as soon as it is written, while the round is still sampled; without, once the

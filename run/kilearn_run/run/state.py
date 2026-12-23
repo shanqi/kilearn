@@ -9,7 +9,9 @@ artifact, masters included; kilearn-run keeps it beside instead, so a checkpoint
 serves and nothing more, and the resume state (with the KL reference and the gate of an RL trainer) is one format for
 both trainers. A backend's `save` refuses a train state for an adapter rather than dropping it.
 
-Kept apart from the runner so that the RL trainer (kilearn_run.stages.rollout) imports this, not the SFT runner.
+Kept apart from the runner so that the RL trainer (kilearn_run.rl.trainer) imports this, not the SFT runner. The
+adapter both trainers start or resume from is loaded here too (`load_init_adapter`), so the runner imports nothing
+of RL.
 """
 
 from __future__ import annotations
@@ -35,7 +37,7 @@ def train_state(session: Session, *, step: int, run: str | Path, data_position: 
     """What resumes a session's training beside its weights: the optimizer's state, where its data had got to, the
     step, the partitions quarantined, and the run's folder. A full checkpoint's save keeps it inside the artifact; an
     adapter's is written beside it (`save_train_state`), by the runner and by the RL trainer
-    (kilearn_run.stages.rollout.RLTrainer.save_state) alike, each adding what it needs to resume (the masters)."""
+    (kilearn_run.rl.trainer.RLTrainer.save_state) alike, each adding what it needs to resume (the masters)."""
     return {"optimizer": session.optimizer.state_dict(), "data_position": data_position, "step": step,
             "quarantined": sorted(session.run.quarantined), "run": str(run)}
 
