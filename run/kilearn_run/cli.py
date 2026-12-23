@@ -299,18 +299,14 @@ def cmd_answers(args, settings: Settings) -> int:
 def cmd_plan(args, settings: Settings) -> int:
     from kilearn_run import recipe as rc
     from kilearn_run.data import compiled
+    from kilearn_run.run.runner import plan
 
     recipe = rc.load(args.recipe)
     dataset = compiled.read(recipe.data, verify_shards=False)
-    from kilearn_run.run.runner import Runner
-
-    runner = Runner.__new__(Runner)
-    runner.recipe = recipe
-    plan = runner._plan(dataset)
     print(json.dumps({"recipe": recipe.name, "digest": recipe.digest, "backend": recipe.backend,
                       "params": recipe.params.kind,
                       "precision": recipe.precision, "base_dtype": recipe.base_dtype, "data_digest": dataset["digest"],
-                      "plan": plan}, indent=1))
+                      "plan": plan(recipe, dataset)}, indent=1))
     return 0
 
 
@@ -333,55 +329,57 @@ def _seed_process(seed: int, by: str) -> dict:
             "python": seed, "numpy": seed % 2**32, "torch": seed % 2**64}
 
 
-def cmd_train(args, settings: Settings) -> int:
-    from kilearn_run import recipe as rc
-    from kilearn_run.run.runner import Runner, stream_class
+def _seed_process_for(run_dir, by: str) -> dict:
+    """`_seed_process` from the seed of the recipe a run's manifest records: a command that goes on with a run in a
+    process of its own (`conclude`, `resume`) seeds it as `train` seeded the run's, before the backend is built."""
+    from kilearn_run.recipe import from_record
+    from kilearn_run.run.folder import RunFolder
 
-    recipe = rc.load(args.recipe)
-    # this command owns its process: its global generators are seeded from the recipe before the backend is built
-    seeded = _seed_process(recipe.seed, f"{settings.prog} train")
-    runner = Runner(recipe, args.out, name=args.name)
-    runner._global_rng = seeded  # recorded in the run's manifest, and its control's
-    # refused before it is announced: a run folder there already, a compiled set missing or wrong, a set the recipe's
-    # signals do not train on (the run takes the same refusals again, reading the set once)
-    stream_class(recipe, runner._ready()[1])
-    print(f"run {runner.name}: {recipe.steps} steps on {recipe.backend}, writing {Path(args.out) / runner.name}")
-    folder = runner.run()
+    return _seed_process(from_record(RunFolder(run_dir).manifest["recipe"]).seed, by)
+
+
+def _concluded(folder, *, control_run: bool = False) -> int:
+    """A concluded run's summary printed, and the exit status: 0 if it is CONVERGING, else 2."""
     summary = folder.summary
     print(summary["text"])
     print(f"final checkpoint: {summary['final_checkpoint']}")
+    if control_run:
+        print(f"control run: {summary['control_run']}")
     return 0 if summary["verdict"]["verdict"] in ("CONVERGING",) else 2
 
 
+def cmd_train(args, settings: Settings) -> int:
+    from kilearn_run import recipe as rc
+    from kilearn_run.run.runner import Runner
+
+    recipe = rc.load(args.recipe)
+    # this command owns its process: its global generators are seeded from the recipe before the backend is built,
+    # and the run's manifest records it, and its control's
+    seeded = _seed_process(recipe.seed, f"{settings.prog} train")
+    runner = Runner(recipe, args.out, name=args.name, global_rng=seeded)
+    # refused before it is announced: a run folder there already, a compiled set missing or wrong, a set the recipe's
+    # signals do not train on (the run takes the same refusals again, reading the set once)
+    runner.check()
+    print(f"run {runner.name}: {recipe.steps} steps on {recipe.backend}, writing {Path(args.out) / runner.name}")
+    return _concluded(runner.run())
+
+
 def cmd_conclude(args, settings: Settings) -> int:
-    from kilearn_run.recipe import from_record
-    from kilearn_run.run.folder import RunFolder
     from kilearn_run.run.runner import Runner
 
     # this command owns its process and may train a control: its global generators are seeded from the run's recipe,
     # as `train` seeds them, before the backend is built; the control's manifest records it
-    seeded = _seed_process(from_record(RunFolder(args.run).manifest["recipe"]).seed, f"{settings.prog} conclude")
-    folder = Runner._concluding(args.run, global_rng=seeded)
-    summary = folder.summary
-    print(summary["text"])
-    print(f"final checkpoint: {summary['final_checkpoint']}")
-    print(f"control run: {summary['control_run']}")
-    return 0 if summary["verdict"]["verdict"] in ("CONVERGING",) else 2
+    seeded = _seed_process_for(args.run, f"{settings.prog} conclude")
+    return _concluded(Runner.conclude(args.run, global_rng=seeded), control_run=True)
 
 
 def cmd_resume(args, settings: Settings) -> int:
-    from kilearn_run.recipe import from_record
-    from kilearn_run.run.folder import RunFolder
     from kilearn_run.run.runner import Runner
 
     # this command owns its process: its global generators are seeded from the run's recipe, as `train` seeds them,
     # before the backend is built (the resume then takes back those the checkpoint captured); a control records it
-    seeded = _seed_process(from_record(RunFolder(args.run).manifest["recipe"]).seed, f"{settings.prog} resume")
-    folder = Runner._resuming(args.run, gone=args.gone, global_rng=seeded)
-    summary = folder.summary
-    print(summary["text"])
-    print(f"final checkpoint: {summary['final_checkpoint']}")
-    return 0 if summary["verdict"]["verdict"] in ("CONVERGING",) else 2
+    seeded = _seed_process_for(args.run, f"{settings.prog} resume")
+    return _concluded(Runner.resume(args.run, gone=args.gone, global_rng=seeded))
 
 
 def cmd_probe(args, settings: Settings) -> int:

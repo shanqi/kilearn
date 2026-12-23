@@ -335,24 +335,18 @@ class RLTrainer:
 
     def save_state(self, path: str | Path, *, run: str | Path) -> dict:
         """What resumes this trainer beside a saved adapter (`resume`), in the sidecar the runner writes beside an
-        adapter checkpoint (kilearn_run.run.runner.train_state, save_train_state): the optimizer's state,
+        adapter checkpoint (kilearn_run.run.state.train_state, save_train_state): the optimizer's state,
         "data_position" None (rows come from rounds, not a stream), "step" the optimizer steps made (`steps`: every
         update, a round's later ones too), the quarantined partitions, and `run`; then what the adapter alone does not
         hold: "next_step" (kilearn's count of steps, a warm start's `sft` steps too), "masters" (each A and B that
         trains in a wider dtype than the adapter is written in: on a base held in bf16, the fp32 masters, exactly;
         none on an fp32 base), "reference_start" (the KL reference against "start", or None) and "gate" (the gate as
         it is now, calibrated or not; None without one). Its file, sha256 and byte count."""
-        from kilearn import adapters as ka
+        from kilearn_run.run.state import adapter_masters, save_train_state, train_state
 
-        from kilearn_run.run.runner import save_train_state, train_state
-
-        model = self.loaded.model
-        masters = {f"{name}.{ab}.weight": getattr(m, ab).weight.detach().cpu().clone()
-                   for name, m in ka.adapted_modules(model).items() for ab in ("lora_A", "lora_B")
-                   if getattr(m, ab).weight.dtype != m.weight.dtype}
         reference = self.session.run.reference_start
         state = {**train_state(self.session, step=self.steps, run=run), "next_step": self.session.run.next_step,
-                 "masters": masters,
+                 "masters": adapter_masters(self.loaded.model),
                  "reference_start": None if reference is None else {n: t.detach().cpu().clone()
                                                                    for n, t in reference.items()},
                  "gate": None if self.gate is None else dataclasses.asdict(self.gate)}

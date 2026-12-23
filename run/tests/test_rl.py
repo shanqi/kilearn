@@ -765,3 +765,21 @@ def test_on_two_replicas_a_refused_round_and_a_replica_that_fails_midway_move_no
         assert out["streamed"] and backend.fingerprints(trainer.session) != start
     finally:
         backend.close()
+
+
+def test_a_stage_builds_on_the_train_state_not_on_the_sft_runner():
+    """The RL trainer writes the train state the runner writes (kilearn_run.run.state) and imports nothing of the SFT
+    runner that drives a recipe (kilearn_run.run.runner), at its top or inside a function."""
+    import ast
+
+    import kilearn_run.stages
+
+    for path in sorted(Path(kilearn_run.stages.__file__).parent.glob("*.py")):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.ImportFrom):
+                named = [node.module or ""] + [f"{node.module}.{a.name}" for a in node.names]
+            elif isinstance(node, ast.Import):
+                named = [a.name for a in node.names]
+            else:
+                continue
+            assert "kilearn_run.run.runner" not in named, f"{path.name} imports the runner"
