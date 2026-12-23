@@ -11,6 +11,10 @@ tests may use them too; nothing at run time does.
 - `admit` and `admitter`: admission through kilearn's `onboard.require` and a folder of support records, under a
   recipe's policy; what a site's `admission` gives a backend (a partial of a module-level function, which pickles
   for replicas).
+
+`kilearn_run.testing.rl` holds the RL tests' harness. `WordsRun` runs both sides of a whole run on the tiny model
+(kilearn's trainer on the CPU, a device or replicas; a vLLM stand-in; the toy `words_env`). Fakes of a run's parts
+(`FakeTrainer`, `FakeServer`, `both_sides` on a scripted environment) let a test run the rounds without a model.
 """
 
 from __future__ import annotations
