@@ -69,7 +69,8 @@ def gate(candidate: torch.Tensor, reference: torch.Tensor, *, effect: float, mar
             raise ValueError("losses must be nonempty one-dimensional real tensors")
     if candidate.shape != reference.shape:
         raise ValueError("candidate and reference must contain the same paired items, with equal shapes")
-    candidate, reference = (value.detach().to(device="cpu", dtype=torch.float64, copy=True)
+    # moved, then cast: one move and cast to float64 of a tensor on MPS gives wrong values (torch 2.14)
+    candidate, reference = (value.detach().to("cpu", copy=True).to(torch.float64)
                             for value in (candidate, reference))
     if not torch.isfinite(candidate).all() or not torch.isfinite(reference).all():
         raise ValueError("paired losses must be finite")

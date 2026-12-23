@@ -5,7 +5,8 @@ made plain scores what it scored. A frozen-code weight (affine and codebook grid
 table per block of rows, stacked experts) decodes on the device as on the CPU, in fp32 and narrowed to bf16, and its
 trained parts get the CPU's gradients; a model held on such grids exports to plain weights that compute what it did.
 
-Each layer is built and fitted on the CPU and moved to the device, so the CPU side never runs linear attention."""
+Each layer is built and fitted on the CPU and moved to the device (or, to check its fit, built on the device
+from a moved nn.Linear), so the CPU side never runs linear attention."""
 
 from __future__ import annotations
 
@@ -30,21 +31,6 @@ pytestmark = pytest.mark.t1
 # The accelerator gate's bounds for a gradient against the CPU (kilearn/fixtures/accelerator/mps_tiny_fp32.json), and
 # for one tensor computed two ways on the same device: rtol 1e-5, atol 1e-6.
 GATE_RTOL, GATE_ATOL, SAME_RTOL, SAME_ATOL = 1e-3, 1e-5, 1e-5, 1e-6
-
-# torch on MPS (2.14) returns wrong values from one `.to("cpu", torch.float64)` of an MPS tensor (some come back 0;
-# `.cpu()` then `.double()` is right, and so is every other dtype). kilearn makes that cast where it fits a two-bit
-# linear's scales (w2.fit_scales and fit_offsets, w2/codec.py) and takes a transformed hard weight back to a plain one
-# (w2.dense_weight, w2/convert.py, which w2.to_plain calls; without a transform it casts nothing): an expected failure
-# on MPS until #43 lands, and once it lands the marks come off.
-FLOAT64_ON_MPS = ("torch on MPS returns wrong values from one .to('cpu', torch.float64) of an MPS tensor; kilearn "
-                  "makes that cast in w2.fit_scales, fit_offsets and dense_weight: fixed by pull request #43, "
-                  "after which this case passes")
-
-
-def _float64_on_mps(request, device, casts: bool = True) -> None:
-    if device.type == "mps" and casts:
-        request.applymarker(pytest.mark.xfail(reason=FLOAT64_ON_MPS, strict=True))
-
 
 def _w(*shape, seed=0) -> torch.Tensor:
     return torch.randn(*shape, generator=torch.Generator().manual_seed(seed))
@@ -98,10 +84,9 @@ def test_a_two_bit_linear_computes_on_the_device_what_it_computes_on_the_cpu(dev
 
 
 @pytest.mark.parametrize("name", list(LINEARS))
-def test_a_two_bit_linear_built_on_the_device_fits_the_scales_the_cpu_fits(device, name, request):
+def test_a_two_bit_linear_built_on_the_device_fits_the_scales_the_cpu_fits(device, name):
     """A two-bit linear built from an nn.Linear already on the device fits its scales on the host from the master it
     holds there (in float64): the CPU's scales to the bit wherever the two masters are the same to the bit."""
-    _float64_on_mps(request, device)
     cpu, dev = _linear(name), _linear(name, device)
     want, got = cpu.state_dict(), {k: v.cpu() for k, v in dev.state_dict().items()}
     assert want.keys() == got.keys() and all(v.device.type == device.type for v in dev.state_dict().values())
@@ -112,11 +97,10 @@ def test_a_two_bit_linear_built_on_the_device_fits_the_scales_the_cpu_fits(devic
 
 
 @pytest.mark.parametrize("name", list(LINEARS))
-def test_a_two_bit_linears_dense_weight_on_the_device_is_the_plain_linear_of_its_forward(device, name, request,
+def test_a_two_bit_linears_dense_weight_on_the_device_is_the_plain_linear_of_its_forward(device, name,
                                                                                         record_property):
     """On the device, `w2.dense_weight` is the CPU's to the bit (both take the same hard weight back on the host, in
     float64), on the device, and the plain linear of the forward there (within 2e-6, test_w2_export)."""
-    _float64_on_mps(request, device, casts=LINEARS[name][2] is not None)
     module = _linear(name)
     on_device = copy.deepcopy(module).to(device)
     x = _w(7, LINEARS[name][1], seed=2).to(device)
@@ -167,10 +151,9 @@ def test_a_two_bit_student_trained_on_the_device_exports_packed_as_its_weights(d
 
 
 @pytest.mark.parametrize("precision", ["w2-fp32", "w2-h32-fp32"])
-def test_a_two_bit_student_trained_on_the_device_made_plain_there_scores_what_it_scored(device, precision, request):
+def test_a_two_bit_student_trained_on_the_device_made_plain_there_scores_what_it_scored(device, precision):
     """The student made plain on the device (w2.to_plain): no two-bit linear left, and under fp32 it scores what the
     student scored under its contract, within 1e-5 (test_w2_export)."""
-    _float64_on_mps(request, device, casts=precision != "w2-fp32")  # w2-fp32: no transform
     model, batch = _student(device, precision)
     with torch.no_grad():
         student = loop.token_logprobs(model, batch, precision=precision)

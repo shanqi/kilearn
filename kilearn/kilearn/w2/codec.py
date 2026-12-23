@@ -148,6 +148,13 @@ def round_to_fp16(x: torch.Tensor) -> torch.Tensor:
 _SHRINK = torch.linspace(1.0, 0.5, 11, dtype=torch.float64)
 
 
+def _host_float64(t: torch.Tensor) -> torch.Tensor:
+    """`t` on the host in float64: moved first, then cast there. One `.to("cpu", torch.float64)` of a tensor on MPS
+    returns wrong values in torch 2.14 (some of them 0, no error), where the move and then the cast are right; and
+    MPS holds no float64, so the cast cannot come first either."""
+    return t.cpu().to(torch.float64)
+
+
 def _many_level_candidates(x: torch.Tensor, alive: torch.Tensor, grid: Grid) -> torch.Tensor:
     """[n, 11] candidate scales for a grid of many levels, in float64. With sixteen levels the split "k weights on
     the outer level" no longer lists the candidates, so they are found by descent: start with the largest
@@ -174,7 +181,7 @@ def fit_scales(groups: torch.Tensor, live: torch.Tensor | None = None, *, grid: 
     group, inner, outer = grid.group, grid.inner, grid.outer
     if groups.ndim != 2 or groups.shape[1] != group:
         raise ValueError(f"expected groups [N, {group}]")
-    w = groups.detach().to("cpu", torch.float64)
+    w = _host_float64(groups.detach())
     if not bool(torch.isfinite(w).all()):
         raise ValueError("expected finite weights")
     live = torch.full((len(w),), group) if live is None else live.to("cpu", torch.int64)
@@ -219,7 +226,7 @@ def fit_offsets(groups: torch.Tensor, scales: torch.Tensor, spec: tuple[int, int
     fraction, low, high = spec
     out_scale, out_offset = scales.detach().to("cpu", torch.float32).clone(), torch.zeros(len(groups))
     for start in range(0, len(groups), chunk):
-        w = groups[start:start + chunk].detach().to("cpu", torch.float64)
+        w = _host_float64(groups[start:start + chunk].detach())
         s0 = out_scale[start:start + chunk].double()[:, None]
         live = s0 > 0
         s, o = torch.where(live, s0, 1.0), torch.zeros_like(s0)

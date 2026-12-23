@@ -280,7 +280,7 @@ def rotation_moved(model: nn.Module) -> tuple[float, float]:
     one input width share counted once. (0.0, 0.0) with none."""
     angles = {(module.width if module.scheme.shared_signs else name): module.angles()
               for name, module in linears(model).items() if module.block is not None}
-    angles = [a.detach().flatten().double().cpu() for a in angles.values() if a is not None]
+    angles = [a.detach().flatten().cpu().double() for a in angles.values() if a is not None]  # MPS holds no float64
     if not angles:
         return 0.0, 0.0
     every = torch.cat(angles)
