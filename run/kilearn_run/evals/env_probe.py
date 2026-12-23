@@ -116,8 +116,8 @@ def _differ(summary: Mapping[str, Any], run: Mapping[str, Any]) -> list[str]:
 
 def _cached(out: Path, expected: int, keep_episodes: bool, run: Mapping[str, Any]) -> dict | None:
     """The summary saved in `out` when it is this run's (`run`) and finished; None when there is none, or one of this
-    run not finished (scored again). One of another run, or that kept no episodes when they are asked for, is
-    refused."""
+    run not finished (scored again in full, whether it kept episodes or not). One of another run, or a finished one
+    that kept no episodes when they are asked for, is refused."""
     path = out / "summary.json"
     if not path.is_file():
         return None
@@ -126,13 +126,12 @@ def _cached(out: Path, expected: int, keep_episodes: bool, run: Mapping[str, Any
     if differ:
         raise RuntimeError(f"{path} is the summary of another run ({', '.join(differ)} differ): this run would be "
                            "given its numbers; move it aside or score under another label")
+    if summary.get("total") != expected or summary.get("infra_errors", 0) != 0:
+        return None  # this run's, not finished: scored again in full, whatever it kept
     if keep_episodes and summary.get("keep_episodes") is not True:
         raise RuntimeError(f"{path} kept no episodes: score with keep_episodes off to reuse it, or move it aside or "
                            "score under another label to keep them")
-    if summary.get("total") == expected and summary.get("infra_errors", 0) == 0 and \
-            (not keep_episodes or (out / "tries.jsonl").is_file()):
-        return summary
-    return None
+    return summary if not keep_episodes or (out / "tries.jsonl").is_file() else None
 
 
 def score(env: Environment, tasks: Sequence[Any], server, adapter_dir: str | Path | None = None, *, label: str,
