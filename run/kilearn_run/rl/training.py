@@ -2,6 +2,9 @@
 the sampling side writes and saves the adapter it serves next, on a schedule (`cosine_lr`), and soups the run's
 late, mid and early checkpoints when asked (`checkpoint_rounds`, `soup_picks`). A resumed run's training side takes
 the trainer's state back and sets aside what the run left after its last trained round.
+
+What it asks of a trainer is `RoundTrainer` (each round's update a `TrainerUpdate`); what it reads of one only where
+the trainer has it is `StatefulTrainer` and `TrainerDetails`.
 """
 
 from __future__ import annotations
@@ -10,7 +13,7 @@ import math
 import os
 import time
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Protocol, Sequence
 
 from kilearn_run.hashing import sha256_file
 from kilearn_run.rl.folder import Folder, _held, _Live, _now, _read_json, _starts_empty, _write_json
@@ -21,10 +24,91 @@ from kilearn_run.rl.resume import (RUN_SCHEMA, _differ, _last_trained, _plain, _
 from kilearn_run.rl.rounds import peft_publisher
 from kilearn_run.stages.rows import RoundRows, Row
 
-__all__ = ["SOUP_WEIGHTS", "checkpoint_rounds", "cosine_lr", "soup_picks", "train_rounds"]
+if TYPE_CHECKING:  # hints only: both import torch, which this side's module does not
+    from kilearn.signals import PolicyGradient
+    from kilearn_run.recipe import Recipe
+
+__all__ = ["SOUP_WEIGHTS", "RoundTrainer", "StatefulTrainer", "TrainerDetails", "TrainerUpdate", "checkpoint_rounds",
+           "cosine_lr", "soup_picks", "train_rounds"]
 
 
 SOUP_WEIGHTS = (0.50, 0.35, 0.15)  # late, mid, early
+
+
+class TrainerUpdate(Protocol):
+    """One round's update as a trainer's `begin` makes it (kilearn_run.stages.rollout's RoundUpdate and WholeRound):
+    `train_rounds` adds each part's rows as it comes, then finishes the update at the round's rate, or discards it
+    when the round is not rolled (refused, stopped)."""
+
+    rows: int  # the rows added so far: step.json's "rows"
+
+    def add(self, rows: Sequence[Row], /) -> Any: ...
+
+    def finish(self, *, lr: float, counts: Mapping[str, Any] | None = None) -> Mapping[str, Any]:
+        """The update, once the last part is in: its record, which step.json holds ("skipped" in it when nothing
+        moved). Raises one of the trainer's refusals when it refuses the round, before anything moves."""
+        ...
+
+    def discard(self) -> None: ...
+
+
+class RoundTrainer(Protocol):
+    """What `train_rounds` calls on every trainer: kilearn_run.stages.rollout.RLTrainer is one, and
+    kilearn_run.testing.rl.FakeTrainer another. It passes what comes before a `/` by position and what follows a `*`
+    by name. The members it reads only where a trainer has them are `StatefulTrainer`'s and `TrainerDetails`'."""
+
+    def begin(self, *, drop_zero: bool, gated: bool = True) -> TrainerUpdate:
+        """A round's update, made a part at a time. `drop_zero` False (a null run) keeps the rows whose advantage is
+        zero; `gated` False (a round's later updates) makes it without the trainer's gate."""
+        ...
+
+    def gap(self, rows: RoundRows, /) -> Mapping[str, Any]:
+        """The trainer against the server on the round's sampled tokens, before its update: step.json's "gap" (round
+        0's, and every round's in a null run)."""
+        ...
+
+    def save(self, out_dir: Path, /) -> Any:
+        """The adapter as it is now, into `out_dir`: the one the sampling side serves next."""
+        ...
+
+    def soup(self, sources: Sequence[Path], weights: Sequence[float], out_dir: Path, /, *,
+             form: str) -> Mapping[str, Any]:
+        """One adapter from the `sources` (`soup_form` "exact" or "factors"): soup.json takes its record's "digest"
+        and its "adapter"'s "rank"."""
+        ...
+
+
+class StatefulTrainer(Protocol):
+    """A trainer that keeps its state beside each adapter and takes it back (RLTrainer). `train_rounds` reads each
+    member by name, where the trainer has it. With `save_state`, train_state.pt is written beside each adapter and
+    recorded, and a resume needs it, unchanged. Without `resume`, a run cannot be resumed (TypeError)."""
+
+    def save_state(self, path: Path, /, *, run: Path) -> Mapping[str, Any]:
+        """The trainer's state at `path`, for the run in `run`: its record's "sha256" and "bytes"."""
+        ...
+
+    def resume(self, adapter_dir: Path, state_path: Path | None, /) -> Mapping[str, Any]:
+        """The last trained round's adapter taken back, and its state (None from a trainer without `save_state`:
+        the adapter only). Its record is resume.json's "trainer"."""
+        ...
+
+
+class TrainerDetails(Protocol):
+    """What `train_rounds` reads of a trainer where it has it, each member on its own, by name (RLTrainer has all):
+    - `settings()`: what it was built with, as plain data: init/run.json's "trainer", which a resume must match;
+    - `seconds` and `init`: what loading it took, and the adapter it started from: init/load.json's;
+    - `refusals`: the exceptions with which it refuses a round (`train_rounds(refused=None)`; none without it);
+    - `signal`: its policy gradient, whose `form` "tis" refuses `updates` > 1;
+    - `recipe`: its recipe, whose `optimizer.weight_decay` other than 0 refuses a null run.
+    Without `signal` or `recipe`, that check is not made."""
+
+    refusals: tuple[type[BaseException], ...]
+    seconds: Mapping[str, float]
+    init: Mapping[str, Any] | None
+    signal: PolicyGradient
+    recipe: Recipe
+
+    def settings(self) -> Any: ...
 
 
 def cosine_lr(step: int, steps: int, lr: float, *, warmup: int = 0, floor: float = 0.0) -> float:
@@ -64,16 +148,17 @@ def soup_picks(saved: Sequence) -> tuple:
     return saved[n - 1], saved[mid], saved[early]
 
 
-def train_rounds(folder: Folder, trainer, *, rounds: int, lr: float, schedule: Mapping[str, Any] | None = None,
-                 null: bool = False, soup_every: int | None = None, soup_form: str = "exact",
-                 publish: Callable[[Path, Path], Mapping] | None = None,
+def train_rounds(folder: Folder, trainer: RoundTrainer, *, rounds: int, lr: float,
+                 schedule: Mapping[str, Any] | None = None, null: bool = False, soup_every: int | None = None,
+                 soup_form: str = "exact", publish: Callable[[Path, Path], Mapping] | None = None,
                  refused: tuple[type[BaseException], ...] | None = None, overlap: bool = True, updates: int = 1,
                  resume: bool = False, keep_train_states: bool = False,
                  log: Callable[[str], None] = print) -> list[dict]:
-    """The training side (`rl.rounds`). `trainer` is a kilearn_run.stages.rollout.RLTrainer (or one with its
-    begin, gap, save and soup). Each round's update is made a part at a time (`RLTrainer.begin`, RoundUpdate): with
-    `overlap`, each part's forward and backward passes as soon as it is written, while the round is still sampled;
-    without, once the round is rolled. The two give the same bytes. Each round's step.json adds "parts", "waited"
+    """The training side (`rl.rounds`). `trainer` is a `RoundTrainer`, such as kilearn_run.stages.rollout.RLTrainer;
+    what is read of it only where it has it is `StatefulTrainer`'s and `TrainerDetails`'. Each round's update is made
+    a part at a time (`RoundTrainer.begin`, a `TrainerUpdate`; RLTrainer's is RoundUpdate): with `overlap`, each
+    part's forward and backward passes as soon as it is written, while the round is still sampled; without, once the
+    round is rolled. The two give the same bytes. Each round's step.json adds "parts", "waited"
     (seconds spent waiting for the sampler) and "after_rolled" (seconds from seeing the round rolled to its adapter
     saved: what the overlap leaves of training). `schedule` ({"warmup", "floor", "rounds"}): round n trains at
     cosine_lr(made, rounds, lr, ...), `made` the updates before it, over the schedule's "rounds" when given, else the
@@ -172,7 +257,7 @@ def train_rounds(folder: Folder, trainer, *, rounds: int, lr: float, schedule: M
         live.close()
 
 
-def _save_state(trainer, d: Path, folder: Folder) -> dict | None:
+def _save_state(trainer: RoundTrainer, d: Path, folder: Folder) -> dict | None:
     """The trainer's optimizer state beside the adapter it just saved in `d` (d/train_state.pt), where it keeps one
     (`save_state`); its record: the file's name in `d`, sha256 and bytes."""
     save = getattr(trainer, "save_state", None)
@@ -189,7 +274,7 @@ def _drop_state(earlier: Path | None, keep: bool) -> None:
         (earlier / "train_state.pt").unlink(missing_ok=True)
 
 
-def _train_rounds(folder: Folder, trainer, settings: Mapping[str, Any], *, rounds: int, lr: float,
+def _train_rounds(folder: Folder, trainer: RoundTrainer, settings: Mapping[str, Any], *, rounds: int, lr: float,
                   schedule: Mapping[str, Any] | None, null: bool, soup_every: int | None, soup_form: str,
                   publish: Callable[[Path, Path], Mapping] | None, refusals: tuple[type[BaseException], ...],
                   marked: list[BaseException], overlap: bool, updates: int, keep_train_states: bool,
@@ -339,7 +424,7 @@ def _set_aside(folder: Folder, r: int, to: Path) -> tuple[list[str], bool]:
     return moved, kept
 
 
-def _resume_training(folder: Folder, trainer, settings: Mapping[str, Any], *, live: _Live,
+def _resume_training(folder: Folder, trainer: RoundTrainer, settings: Mapping[str, Any], *, live: _Live,
                      log: Callable[[str], None]) -> dict:
     """Resume the training side of the run in `folder` (`train_rounds(resume=True)`): checked first, nothing written
     until every check passed but this side's heartbeat, which it holds once both sides of the earlier run have ended

@@ -1334,6 +1334,79 @@ def test_serving_an_adapter_loads_no_torch(tmp_path):
     assert copied == served == rd.tensor_digest(tmp_path / "a") and torch_loaded is False
 
 
+# ----------------------------------------------------------------------------------------------------- the trainers
+
+
+def lacks(obj, protocol) -> list[str]:
+    """What `obj` lacks of `protocol` (one of rl.rounds' trainer protocols, none of which derives from another): each
+    attribute the protocol declares and `obj` does not have, and each method it does not have or whose signature
+    refuses a call the protocol allows. The protocol's parameters before a `/` are passed by position, those after a
+    `*` by name; each method is called with every parameter, then with the required ones only."""
+    found = [f"no {name}" for name in inspect.get_annotations(protocol) if not hasattr(obj, name)]
+    for name, member in sorted(vars(protocol).items()):
+        if name.startswith("_") or not inspect.isfunction(member):
+            continue
+        method = getattr(obj, name, None)
+        if not callable(method):
+            found.append(f"no {name}()")
+            continue
+        params = list(inspect.signature(member).parameters.values())[1:]  # without self
+        assert all(p.kind in (p.POSITIONAL_ONLY, p.KEYWORD_ONLY) for p in params), f"{protocol.__name__}.{name}"
+        for given in (params, [p for p in params if p.default is p.empty]):
+            try:
+                inspect.signature(method).bind(*[None for p in given if p.kind is p.POSITIONAL_ONLY],
+                                               **{p.name: None for p in given if p.kind is p.KEYWORD_ONLY})
+            except TypeError as error:
+                found.append(f"{name}{inspect.signature(method)}: {error}")
+                break
+    return found
+
+
+def test_negative_control_a_trainer_without_what_train_rounds_calls_is_named():
+    class Wrong:
+        def begin(self, *, drop_zero):  # no gated: train_rounds passes gated=False to a round's later updates
+            return None
+
+        def gap(self, *, rr):  # by name only: train_rounds passes the rows by position
+            return {}
+
+        def save(self, out_dir, codec):  # a second argument train_rounds never passes
+            return None
+
+    update = types.SimpleNamespace(add=lambda rows: None, finish=lambda lr: {}, discard=lambda: None)
+    assert lacks(Wrong(), rd.RoundTrainer) == [
+        "begin(*, drop_zero): got an unexpected keyword argument 'gated'",
+        "gap(*, rr): too many positional arguments",
+        "save(out_dir, codec): missing a required argument: 'codec'",
+        "no soup()"]
+    assert lacks(update, rd.TrainerUpdate) == ["no rows", "finish(lr): got an unexpected keyword argument 'counts'"]
+
+
+def test_every_trainer_the_tests_run_has_what_train_rounds_calls(pg_kind, tmp_path, word_tokenizer, tiny_base,
+                                                                 tiny_records):
+    """`train_rounds` calls RoundTrainer's members on its trainer, and TrainerUpdate's on what the trainer's `begin`
+    returns, as the protocols write those calls. kilearn's trainer has them all: RLTrainer, which WordsRun runs, and
+    its two updates, RoundUpdate (made a part at a time) and WholeRound. So does the fake that the tests without a
+    model run: FakeTrainer and its FakeUpdate. RLTrainer also has every member read only where a trainer has it
+    (StatefulTrainer, TrainerDetails); FakeTrainer has none, so the runs on it take the paths without them."""
+    from kilearn_run.device import backend_for
+    from kilearn_run.stages.rollout import RLTrainer, RoundUpdate, WholeRound
+
+    trainer = RLTrainer(words_recipe(tmp_path, word_tokenizer, base=tiny_base), backend_for("torch:cpu"),
+                        records_dir=tiny_records)
+    streamed, fake = trainer.begin(drop_zero=True), FakeTrainer()
+    try:
+        assert type(streamed) is RoundUpdate
+        for t, updates in ((trainer, [streamed, WholeRound(trainer)]), (fake, [fake.begin(drop_zero=True)])):
+            assert lacks(t, rd.RoundTrainer) == []
+            assert [lacks(u, rd.TrainerUpdate) for u in updates] == [[] for _ in updates]
+        assert lacks(trainer, rd.StatefulTrainer) == lacks(trainer, rd.TrainerDetails) == []
+        optional = [*vars(rd.StatefulTrainer), *vars(rd.TrainerDetails), *inspect.get_annotations(rd.TrainerDetails)]
+        assert [name for name in optional if not name.startswith("_") and hasattr(fake, name)] == []
+    finally:
+        streamed.discard()
+
+
 # ------------------------------------------------------------------------------------------------ a whole run on CPU
 
 
