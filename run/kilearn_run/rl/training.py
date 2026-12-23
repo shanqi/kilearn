@@ -70,7 +70,7 @@ def train_rounds(folder: Folder, trainer, *, rounds: int, lr: float, schedule: M
                  refused: tuple[type[BaseException], ...] | None = None, overlap: bool = True, updates: int = 1,
                  resume: bool = False, keep_train_states: bool = False,
                  log: Callable[[str], None] = print) -> list[dict]:
-    """The training side (module docstring). `trainer` is a kilearn_run.stages.rollout.RLTrainer (or one with its
+    """The training side (`rl.rounds`). `trainer` is a kilearn_run.stages.rollout.RLTrainer (or one with its
     begin, gap, save and soup). Each round's update is made a part at a time (`RLTrainer.begin`, RoundUpdate): with
     `overlap`, each part's forward and backward passes as soon as it is written, while the round is still sampled;
     without, once the round is rolled. The two give the same bytes. Each round's step.json adds "parts", "waited"
@@ -93,7 +93,7 @@ def train_rounds(folder: Folder, trainer, *, rounds: int, lr: float, schedule: M
     lost (killed without a word: its heartbeat has not changed for the folder's `stale` seconds), it is marked ended,
     "lost", and the run STOPs: this side stops waiting at once and returns the rounds it trained.
     A folder that holds training records already is refused, unless `resume`: then the run in it resumes after its
-    last trained round (module docstring), with the trainer's `resume`, and this returns the rounds trained since.
+    last trained round (`rl.rounds`), with the trainer's `resume`, and this returns the rounds trained since.
     The resume waits for both sides of the earlier run to have ended, and counts a side whose heartbeat went stale as
     ended, "lost", with no marking by hand. A side of it that still beats in a run that is not stopped is running:
     refused (RuntimeError). The training settings (these and the trainer's `settings()`) go into init/run.json before

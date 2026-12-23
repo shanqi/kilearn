@@ -292,7 +292,8 @@ weighted mean of saved adapters' updates, such as the run's own rounds, as one a
 the model it holds, which then trains on as it was.
 
 The two sides of an RL run (`rl.rounds`: the sampling side, `Rollouts.run`, and the training side, `train_rounds`) each
-run in a process of their own and share only a rounds folder.
+run in a process of their own and share only a rounds folder. Their code is in `rl.sampling` and `rl.training`, and
+the folder's protocol in `rl.folder`, `rl.resume` and `rl.parts`; every name stays importable from `rl.rounds`.
 
 - **Heartbeats.** Each side holds a heartbeat there while it runs: `ALIVE.<side>`, with its process (a token, pid,
   host and start time) and its last beat.

@@ -29,7 +29,7 @@ __all__ = ["Rollouts"]
 
 
 class Rollouts:
-    """The sampling side (module docstring). `server` serves the policy; it was started with the start adapter as
+    """The sampling side (`rl.rounds`). `server` serves the policy; it was started with the start adapter as
     `name`, and each round's adapter is served as `step_name(name, index)`. `publish(adapter_dir, out_dir)` turns the
     trainer's adapter into what the server loads (its tensor names, dtype, format) and returns at least {"dir",
     "digest"}; the default copies it. `sampling` is the policy's sampling settings (what a training call sends and its
@@ -88,7 +88,7 @@ class Rollouts:
         return self.served
 
     def roll(self, r: int) -> tuple[dict[str, Any], StepTries]:
-        """Collect round `r` (step r + 1) against the served policy and write it (module docstring): each group that
+        """Collect round `r` (step r + 1) against the served policy and write it (`rl.rounds`): each group that
         trains as a part as soon as it settles, then the round's records and ROLLED."""
         d = self.folder.round(r)
         d.mkdir(parents=True, exist_ok=True)
@@ -162,7 +162,7 @@ class Rollouts:
         (Folder.mark_ended), then takes its heartbeat away. After all its rounds it STOPs the run too, so a training
         side asked for more stops at once. One asked for fewer ends first: this side then stops, as at STOP, and
         done.json says "training ended". A folder that holds sampling records already is refused,
-        unless `resume` (module docstring): then this side waits for the training side's resume and goes on from it.
+        unless `resume` (`rl.rounds`): then this side waits for the training side's resume and goes on from it.
         The sampling settings go into init/run.json once round 0's adapter is there.
         Before it writes anything this side holds its heartbeat, ALIVE.sampling, beaten from a thread (Folder): a
         second process for the sampling side of one folder is refused (RuntimeError) while the first beats. The same
