@@ -1,11 +1,14 @@
 """What both sides of an RL run read and write to record the run and resume it (`kilearn_run.rl.rounds`): the run's
 settings (init/run.json), the resumes recorded under resumes/, the rounds trained, and the wait for each side of an
 earlier run to have ended. The training side's own part of a resume (taking the trainer's state back, setting aside
-what the run left) is in `kilearn_run.rl.training`. Nothing here imports torch.
+what the run left) is in `kilearn_run.rl.training`. Nothing here imports torch; comparing a side's settings with the
+record's imports only a module the record names, where a callable or class it names differs from today's as text.
 """
 
 from __future__ import annotations
 
+import importlib
+import inspect
 import json
 import time
 from pathlib import Path
@@ -42,8 +45,79 @@ def _plain(settings: Mapping[str, Any]) -> dict:
     return json.loads(json.dumps(dict(settings), sort_keys=True, default=float))
 
 
-def _differ(held: Mapping[str, Any], settings: Mapping[str, Any]) -> list[str]:
-    return sorted(k for k in set(held) | set(settings) if held.get(k) != settings.get(k))
+# Where each side's settings name a callable or a class as `groups.described` writes it ("module.qualname"; a
+# functools.partial as {"function", "args", "keywords"}), by key path. The sampling side's are its publish step and
+# probe (`Rollouts.settings`), its sampler's signal and curriculum (`GroupSampler.settings`: the curriculum's class,
+# where it has no settings of its own) and that curriculum's evolver's class (`Curriculum.settings`); the training
+# side's are its publish step and its refusals' classes (`train_rounds`).
+_NAMED = {
+    "sampling": {("publish",), ("probe",), ("sampler", "signal"), ("sampler", "curriculum"),
+                 ("sampler", "curriculum", "evolver")},
+    "training": {("publish",), ("refused",)},
+}
+_NOWHERE = object()
+
+
+def _found(name: str) -> Any:
+    """What a "module.qualname" `described` wrote is today: its packages and module imported in turn, then its
+    qualname walked, a submodule imported only where its package does not have the name yet. _NOWHERE where it names
+    a function's local ("<locals>", "<lambda>"), which no walk reaches, or a module fails to import, or the walk
+    finds nothing."""
+    if "<" in name:
+        return _NOWHERE
+    parts = name.split(".")
+    try:
+        found = importlib.import_module(parts[0])
+        for i in range(1, len(parts)):
+            if inspect.ismodule(found) and not hasattr(found, parts[i]):
+                importlib.import_module(".".join(parts[: i + 1]))
+            found = getattr(found, parts[i])
+    except Exception:  # noqa: BLE001 - a name that does not import, or raises as it does, names nothing here
+        return _NOWHERE
+    return found
+
+
+def _same_object(a: Any, b: Any) -> bool:
+    if inspect.ismethod(a) and inspect.ismethod(b):  # a classmethod is bound anew each time it is looked up
+        return a.__func__ is b.__func__ and a.__self__ is b.__self__
+    return a is b
+
+
+def _same_named(held: Any, today: Any) -> bool:
+    """Whether two callables or classes as `described` wrote them are the same: the same text, or two names that are
+    today one object (`_found`), so one moved behind a re-export at its old name still is. A partial's function is
+    compared so and its arguments as they are; a list of them (the refusals) one by one."""
+    if held == today:
+        return True
+    if isinstance(held, str) and isinstance(today, str):
+        now = _found(today)  # first: today's module is imported already, as the run's callable lives there
+        return now is not _NOWHERE and _same_object(_found(held), now)
+    if isinstance(held, dict) and isinstance(today, dict) and set(held) == set(today) == {"function", "args",
+                                                                                         "keywords"}:
+        return (held["args"] == today["args"] and held["keywords"] == today["keywords"]
+                and _same_named(held["function"], today["function"]))
+    if isinstance(held, list) and isinstance(today, list) and len(held) == len(today):
+        return all(_same_named(a, b) for a, b in zip(held, today))
+    return False
+
+
+def _same(held: Any, today: Any, at: tuple[str, ...], named: set[tuple[str, ...]]) -> bool:
+    if held == today:
+        return True
+    if at in named and _same_named(held, today):
+        return True
+    if (isinstance(held, Mapping) and isinstance(today, Mapping) and set(held) == set(today)
+            and any(path[: len(at)] == at for path in named if len(path) > len(at))):
+        return all(_same(held[k], today[k], (*at, k), named) for k in held)
+    return False
+
+
+def _differ(held: Mapping[str, Any], settings: Mapping[str, Any], side: str) -> list[str]:
+    """The keys of `side`'s settings that differ from those init/run.json holds: by plain equality, but a callable or
+    a class the side names (`_NAMED`) is the same where its recorded name is today the same object (`_same_named`).
+    A name is imported only where the two differ as text, and only in those places."""
+    named = _NAMED[side]
+    return sorted(k for k in set(held) | set(settings) if not _same(held.get(k), settings.get(k), (k,), named))
 
 
 def _resume_dir(folder: Folder, k: int) -> Path:

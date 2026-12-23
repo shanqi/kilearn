@@ -462,23 +462,29 @@ def scripted_env(calls_for) -> types.ModuleType:
     return env
 
 
-def scripted_rollouts(root, folder, curriculum=None):
+def scripted_rollouts(root, folder, curriculum=None, *, sampler_kw=None, rollouts_kw=None):
     """both_sides' sampling side: Rollouts in `folder` on the scripted environment (each try one call of one token,
-    each group of two mixed, two groups a round, seed 4), over `curriculum` (by default an adaptive one of five
-    ScriptedTasks, seed 7), serving on a FakeServer from `root`/s."""
+    each group of two mixed, two groups a round, seed 4; `sampler_kw` adds to or changes the GroupSampler's), over
+    `curriculum` (by default an adaptive one of five ScriptedTasks, seed 7), serving on a FakeServer from `root`/s,
+    with `rollouts_kw` (a publish, a probe) beside."""
     def calls(policy, attempt):
         return [Call(prompt_ids=[1], completion_ids=[2], logprobs=[-0.1], model=policy.model, version=policy.version)]
 
     curriculum = curriculum or Curriculum([ScriptedTask(i) for i in range(5)], adaptive=True, seed=7)
-    sampler = GroupSampler(scripted_env(calls), curriculum, group_size=2, groups=2, seed=4)
-    return rd.Rollouts(folder, sampler, FakeServer(), name="pol", served_dir=root / "s", log=lambda _: None)
+    sampler = GroupSampler(scripted_env(calls), curriculum, **{"group_size": 2, "groups": 2, "seed": 4,
+                                                               **(sampler_kw or {})})
+    return rd.Rollouts(folder, sampler, FakeServer(), name="pol", served_dir=root / "s", log=lambda _: None,
+                       **(rollouts_kw or {}))
 
 
-def both_sides(root, trainer, *, rounds, resume=False, die_drawing=None, timeout=20, stale=None):
+def both_sides(root, trainer, *, rounds, resume=False, die_drawing=None, timeout=20, stale=None, sampler_kw=None,
+               rollouts_kw=None, train_kw=None):
     """One run in root/r on the scripted environment (every group mixed) with an adaptive curriculum, so each step's
     draws depend on everything before it: the sampling side on a thread, the training side here, as two processes
-    run them. `die_drawing`: the curriculum's draw raises at that step; `stale`: the folder's. Returns the folder, what
-    the training side returned or raised, and what the sampling side raised."""
+    run them. `die_drawing`: the curriculum's draw raises at that step; `stale`: the folder's; `sampler_kw` and
+    `rollouts_kw`: the sampling side's (`scripted_rollouts`); `train_kw`: what `train_rounds` is given beside (a
+    publish, refusals). Returns the folder, what the training side returned or raised, and what the sampling side
+    raised."""
     curriculum = Curriculum([ScriptedTask(i) for i in range(5)], adaptive=True, seed=7)
     if die_drawing is not None:
         real = curriculum.draw
@@ -490,7 +496,7 @@ def both_sides(root, trainer, *, rounds, resume=False, die_drawing=None, timeout
 
         curriculum.draw = draw
     folder = rd.Folder(root / "r", poll=0.01, timeout=timeout, stale=stale)
-    ro = scripted_rollouts(root, folder, curriculum)
+    ro = scripted_rollouts(root, folder, curriculum, sampler_kw=sampler_kw, rollouts_kw=rollouts_kw)
     errors = []
 
     def run():
@@ -503,7 +509,7 @@ def both_sides(root, trainer, *, rounds, resume=False, die_drawing=None, timeout
     thread.start()
     try:
         trained = rd.train_rounds(folder, trainer, rounds=rounds, lr=0.1, schedule={"warmup": 1}, resume=resume,
-                                  keep_train_states=True, log=lambda _: None)
+                                  keep_train_states=True, log=lambda _: None, **(train_kw or {}))
     except RuntimeError as exc:
         trained = exc
     thread.join(timeout=timeout)

@@ -3,6 +3,7 @@ model served by a vLLM stand-in, the toy words environment, kilearn's trainer) t
 
 from __future__ import annotations
 
+import importlib
 import inspect
 import json
 import os
@@ -1310,6 +1311,180 @@ def test_a_run_records_its_publish_by_the_names_it_had_before_rounds_was_split(t
     assert ro.settings()["publish"] == "kilearn_run.rl.rounds._copy_published"
     assert described(rd.peft_publisher()) == "kilearn_run.rl.rounds.peft_publisher.<locals>.publish"
     assert rd.Rollouts.__module__ == "kilearn_run.rl.sampling"  # the class moved; what it records did not
+
+
+# The callables and classes a run names in init/run.json (`groups.described`), as a project's code holds them: the
+# sampling side's publish, probe and signal, the training side's publish and refusals; an evolver's class.
+TOY = '''\
+from kilearn_run.rl import rounds as rd
+from kilearn_run.rl.groups import drgrpo
+
+
+def publish(adapter_dir, out_dir):
+    return rd._copy_published(adapter_dir, out_dir)
+
+
+def probe(server, name):
+    return {"probed": name}
+
+
+def signal(task, grades, *, floor=None):
+    return drgrpo(task, grades, floor=floor)
+
+
+class Refusal(RuntimeError):
+    failures = ["refused"]
+
+
+class Evolver:
+    @classmethod
+    def made(cls):
+        return cls()
+'''
+MOVED = "from toyproj.new import Evolver, Refusal, probe, publish, signal\n"  # toyproj.old, once its code moved
+
+
+@pytest.fixture
+def toy_code(tmp_path, monkeypatch):
+    """Code of the test's own, in a package `toyproj` on sys.path: `toy_code(old=text, new=None)` writes
+    toyproj/old.py, removes toyproj/new.py, and forgets every toyproj module imported before, as a process started
+    after the edit never had them. They are forgotten again after the test."""
+    code = tmp_path / "code"
+    (code / "toyproj").mkdir(parents=True)
+    (code / "toyproj" / "__init__.py").write_text("", encoding="utf-8")
+    monkeypatch.syspath_prepend(str(code))
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)  # each edit is read from its source
+
+    def forget():
+        for name in [n for n in sys.modules if n.split(".")[0] == "toyproj"]:
+            del sys.modules[name]
+        importlib.invalidate_caches()
+
+    def write(**modules):
+        for name, text in modules.items():
+            path = code / "toyproj" / f"{name}.py"
+            if text is None:
+                path.unlink()
+            else:
+                path.write_text(text, encoding="utf-8")
+        forget()
+
+    yield write
+    forget()
+
+
+def test_a_run_resumes_after_the_callables_it_names_moved_where_their_old_names_still_import(tmp_path, toy_code):
+    """init/run.json names a run's callables and classes by module and name (`groups.described`). A resume takes a
+    name that differs as the same where both import to one object today, as a function moved behind a re-export at
+    its old name does, a partial's function too; the record keeps the names it had. A name whose module is gone, or
+    one that is another function, is still refused, before anything is written."""
+    from functools import partial
+
+    def named(code):  # what a run names, taken from `code`
+        return {"sampler_kw": {"signal": partial(code.signal, floor=0.0)},
+                "rollouts_kw": {"publish": code.publish, "probe": code.probe},
+                "train_kw": {"publish": code.publish, "refused": (Refused, code.Refusal)}}
+
+    def train(**kw):
+        return rd.train_rounds(folder, Resuming(), rounds=4, lr=0.1, schedule={"warmup": 1}, keep_train_states=True,
+                               resume=True, log=lambda _: None, **kw)
+
+    def sample(sampler_kw, rollouts_kw):
+        return scripted_rollouts(tmp_path, folder, sampler_kw=sampler_kw, rollouts_kw=rollouts_kw).run(4, resume=True)
+
+    toy_code(old=TOY)
+    old = importlib.import_module("toyproj.old")
+    folder, trained, errors = both_sides(tmp_path, Resuming(), rounds=4, die_drawing=3, **named(old))
+    assert [rec["round"] for rec in trained] == [0, 1] and isinstance(errors[0], KeyError)
+    run = json.loads((folder.init / "run.json").read_text(encoding="utf-8"))
+    assert run["sampling"]["publish"] == "toyproj.old.publish" and run["sampling"]["probe"] == "toyproj.old.probe"
+    assert run["sampling"]["sampler"]["signal"] == {"function": "toyproj.old.signal", "args": [],
+                                                    "keywords": {"floor": 0.0}}
+    assert run["training"]["publish"] == "toyproj.old.publish"
+    assert run["training"]["refused"] == ["kilearn_run.testing.rl.Refused", "toyproj.old.Refusal"]
+    before = listing(folder)
+
+    toy_code(new=TOY, old=None)  # the code moved, and nothing is left at its old name
+    now = named(importlib.import_module("toyproj.new"))
+    with pytest.raises(ValueError, match=r"training settings differ from init/run.json's: \['publish', 'refused'\]"):
+        train(**now["train_kw"])
+    with pytest.raises(ValueError, match=r"sampling settings differ .*: \['probe', 'publish', 'sampler'\]"):
+        sample(now["sampler_kw"], now["rollouts_kw"])
+
+    toy_code(old=MOVED)  # its old name imports it again
+    new = importlib.import_module("toyproj.new")
+    now = named(new)
+    with pytest.raises(ValueError, match=r"training settings differ from init/run.json's: \['publish'\]"):
+        train(**{**now["train_kw"], "publish": rd._copy_published})  # what the toy's publish calls, not it
+    with pytest.raises(ValueError, match=r"sampling settings differ from init/run.json's: \['probe'\]"):
+        sample(now["sampler_kw"], {**now["rollouts_kw"], "probe": new.publish})
+    with pytest.raises(ValueError, match=r"sampling settings differ from init/run.json's: \['sampler'\]"):
+        sample({"signal": partial(new.signal, floor=0.5)}, now["rollouts_kw"])  # the moved function, another floor
+    assert listing(folder) == before  # a refused resume writes nothing
+
+    again, trained, errors = both_sides(tmp_path, Resuming(), rounds=4, resume=True, **now)
+    assert errors == [] and ended_after_their_rounds(again) and [rec["round"] for rec in trained] == [2, 3]
+    assert json.loads((again.init / "run.json").read_text(encoding="utf-8")) == run  # the names it had
+
+
+def test_a_resume_imports_a_name_only_where_one_is_named_and_the_two_differ_as_text(toy_code):
+    """Each side's settings name callables and classes in some places only (`resume._NAMED`). There, two names that
+    differ are the same where both import to one object today: a class (a curriculum's, an evolver's, a refusal's),
+    a classmethod, a partial's function (its arguments compared as they are). A function's local (its qualname
+    "<locals>") never imports, so its name stays the same only as text; nor does a module that is gone or raises as it
+    imports. Anywhere else a name is text, never imported: a string that names a module is not code to run."""
+    from kilearn_run.rl.resume import _differ
+
+    toy_code(new=TOY, old=MOVED, watched="raise RuntimeError('imported')\n")
+    importlib.import_module("toyproj.new")
+
+    def sampling(held, today):
+        return _differ(held, today, "sampling")
+
+    def curriculum(named, mode="adaptive"):  # a curriculum's settings that name its evolver's class
+        return {"sampler": {"curriculum": {"evolver": named, "mode": mode}}}
+
+    assert "toyproj.old" not in sys.modules
+    assert sampling({"publish": "toyproj.old.publish"}, {"publish": "toyproj.new.publish"}) == []
+    assert "toyproj.old" in sys.modules  # imported to see what its name is: the run's own code, as recorded
+    assert sampling({"sampler": {"curriculum": "toyproj.old.Evolver"}},
+                    {"sampler": {"curriculum": "toyproj.new.Evolver"}}) == []  # a curriculum without settings
+    assert sampling(curriculum("toyproj.old.Evolver"), curriculum("toyproj.new.Evolver")) == []
+    assert sampling(curriculum("toyproj.old.Evolver"), curriculum("toyproj.new.Evolver", "round_robin")) == [
+        "sampler"]
+    assert sampling({"probe": "toyproj.old.Evolver.made"}, {"probe": "toyproj.new.Evolver.made"}) == []
+
+    def signal(name, *args, **keywords):
+        return {"sampler": {"signal": {"function": name, "args": list(args), "keywords": keywords}}}
+
+    assert sampling(signal("toyproj.old.signal", 1, floor=0.0), signal("toyproj.new.signal", 1, floor=0.0)) == []
+    for today in (signal("toyproj.new.signal", 2, floor=0.0), signal("toyproj.new.signal", 1, floor=0.5),
+                  signal("toyproj.new.publish", 1, floor=0.0)):
+        assert sampling(signal("toyproj.old.signal", 1, floor=0.0), today) == ["sampler"], today
+    refused = ["kilearn_run.testing.rl.Refused", "toyproj.old.Refusal"]
+    assert _differ({"refused": refused}, {"refused": ["kilearn_run.testing.rl.Refused", "toyproj.new.Refusal"]},
+                   "training") == []
+    assert _differ({"refused": refused[1:]}, {"refused": ["toyproj.new.Refusal", "toyproj.new.Refusal"]},
+                   "training") == ["refused"]
+
+    local = "toyproj.new.publish.<locals>.inner"
+    assert sampling({"publish": local}, {"publish": local}) == []
+    assert sampling({"publish": local}, {"publish": "toyproj.new.signal.<locals>.inner"}) == ["publish"]
+    for gone in ("toyproj.gone.publish", "toyproj.new.Evolver.gone", "toyproj.watched.publish.<locals>.inner",
+                 "toyproj.watched.publish"):
+        assert sampling({"publish": gone}, {"publish": "toyproj.new.publish"}) == ["publish"], gone
+    assert "toyproj.gone" not in sys.modules and "toyproj.watched" not in sys.modules  # raised as it imported
+
+    toy_code(watched="SEEN = True\n\n\ndef publish(a, b):\n    pass\n")
+    importlib.import_module("toyproj.new")
+    assert sampling({"publish": "toyproj.watched.publish.<locals>.inner"}, {"publish": "toyproj.new.publish"}) == [
+        "publish"]
+    assert sampling({"publish": "toyproj.watched.publish"}, {"publish": "toyproj.watched.publish"}) == []
+    assert sampling({"name": "toyproj.watched.publish"}, {"name": "toyproj.new.publish"}) == ["name"]
+    assert "toyproj.watched" not in sys.modules  # a local, the same text, a place no name is in: nothing imported
+    # One object under two names, in a place no name is: the sampling side's "name", a probe on the training side.
+    assert sampling({"name": "toyproj.old.publish"}, {"name": "toyproj.new.publish"}) == ["name"]
+    assert _differ({"probe": "toyproj.old.publish"}, {"probe": "toyproj.new.publish"}, "training") == ["probe"]
 
 
 def test_serving_an_adapter_loads_no_torch(tmp_path):

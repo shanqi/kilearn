@@ -208,7 +208,7 @@ class Rollouts:
         except FileNotFoundError:
             held = None
         if held is not None:
-            differ = _differ(held, _plain({**self.settings(), "rounds": rounds}))
+            differ = _differ(held, _plain({**self.settings(), "rounds": rounds}), "sampling")
             if differ:
                 raise ValueError(f"a resumed run is the run it was: these sampling settings differ from "
                                  f"init/run.json's: {differ}")

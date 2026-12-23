@@ -440,7 +440,7 @@ def _resume_training(folder: Folder, trainer: RoundTrainer, settings: Mapping[st
     if run.get("schema") != RUN_SCHEMA or held is None:
         raise ValueError(f"{folder.root}/init/run.json is not a {RUN_SCHEMA} record with training settings")
     want = _plain(settings)
-    differ = _differ(held, want)
+    differ = _differ(held, want, "training")
     if differ:
         raise ValueError(f"a resumed run is the run it was: these training settings differ from init/run.json's: "
                          f"{differ}")
