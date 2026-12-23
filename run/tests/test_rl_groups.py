@@ -657,28 +657,59 @@ def test_a_task_the_curriculum_adds_as_a_group_settles_is_drawn_later_in_the_ste
 
 def test_a_window_keeps_its_workers_busy_where_waves_leave_them_waiting():
     """The 12-22 measurement as a test: a step of 16 groups of 6 tries, from at most 48 tasks, on 24 workers, each try
-    sleeping a lognormal time (median 50 ms, sigma 0.8, fixed by the try) and each task passing at one of LEVELS. Waves
-    wait for each wave's slowest try before the next starts, so the workers are busy well under half the step; the
-    window keeps them busy at least 70% of it, over four steps (the time its dropped tries ran counted as busy), and
-    keeps the groups waves keep."""
+    sleeping a lognormal time (median 50 ms, sigma 0.8, fixed by the try) and each task passing at one of LEVELS. Four
+    steps, each sampled in waves and then in a window, so that a loaded machine slows the two alike:
+    - waves draw more tasks only once every try they started has ended; the window draws a task as each group
+      settles, while the tries of the others run. Which of the two a sampler does is no matter of timing: once the
+      first tasks are drawn, a waved draw finds no try running, a windowed one some;
+    - so the window keeps its workers busier: over the four steps at least 1.5 times as busy as waves (1.9 times on an
+      idle Mac and under load; 1.2 for a window that draws no task ahead), the time its dropped tries ran counted as
+      busy. Waves keep them busy well under half the time;
+    - each step keeps the groups waves keep, and the window counts the tries it dropped.
+    Use is compared within the test, never against a fixed floor: a loaded runner lowers both. The tries sleep, as a
+    sampler's wait on its server: where they compute instead (threads that hold the GIL), the window's extra tries cost
+    more than the barrier, and it has no edge."""
     def lognormal(task_id, slot, seed):
         return 0.05 * math.exp(0.8 * statistics.NormalDist().inv_cdf(_u(task_id, slot, "duration")))
 
     def step(seed, mode):
-        ran = []
-        tasks = [T(f"s{seed}-t{i:02d}") for i in range(48)]
-        sampler = rg.GroupSampler(_seeded_env(sleep=lognormal, ran=ran), Fixed(tasks), group_size=6, groups=16,
-                                  max_draws=48, workers=24, seed=seed, **mode)
+        env, curriculum = _seeded_env(sleep=lognormal), Fixed([T(f"s{seed}-t{i:02d}") for i in range(48)])
+        run, draw, lock = env.run, curriculum.draw, threading.Lock()
+        running, busy, draws = [0], [0.0], []  # the tries running at each draw
+
+        def timed(task, policy, *, attempt, seed, work_dir):
+            with lock:
+                running[0] += 1
+            t0 = time.monotonic()
+            try:
+                return run(task, policy, attempt=attempt, seed=seed, work_dir=work_dir)
+            finally:
+                with lock:
+                    running[0] -= 1
+                    busy[0] += time.monotonic() - t0
+
+        def counted(n, *, exclude, step):
+            with lock:
+                draws.append(running[0])
+            return draw(n, exclude=exclude, step=step)
+
+        env.run, curriculum.draw = timed, counted
+        sampler = rg.GroupSampler(env, curriculum, group_size=6, groups=16, max_draws=48, workers=24, seed=seed, **mode)
         t0 = time.monotonic()
         out = sampler.collect(1, POLICY)
-        return sum(ran) / (24 * (time.monotonic() - t0)), out
+        return {"busy": busy[0], "wall": time.monotonic() - t0, "draws": draws, "out": out}
 
-    use, waved = step(0, WAVES)
-    assert use < 0.55 and waved.counts["groups_mixed"] == 16
-    steps = [step(seed, WINDOW) for seed in range(4)]
-    assert _kept(steps[0][1]) == _kept(waved)
-    assert statistics.mean(u for u, _ in steps) >= 0.70, [round(u, 2) for u, _ in steps]
-    dropped = [(out.counts["dropped_tries"], out.counts["dropped_groups"]) for _, out in steps]
+    waved, windowed = zip(*[(step(seed, WAVES), step(seed, WINDOW)) for seed in range(4)])
+
+    def use(steps):
+        return sum(s["busy"] for s in steps) / sum(24 * s["wall"] for s in steps)
+
+    assert all(len(s["draws"]) > 1 and not any(s["draws"][1:]) for s in waved), [s["draws"] for s in waved]
+    assert all(any(s["draws"][1:]) for s in windowed), [s["draws"] for s in windowed]
+    assert use(waved) < 0.55 and use(windowed) >= 1.5 * use(waved), (round(use(waved), 2), round(use(windowed), 2))
+    assert [_kept(s["out"]) for s in windowed] == [_kept(s["out"]) for s in waved]
+    assert waved[0]["out"].counts["groups_mixed"] == 16
+    dropped = [(s["out"].counts["dropped_tries"], s["out"].counts["dropped_groups"]) for s in windowed]
     assert all(tries <= 6 * groups for tries, groups in dropped) and sum(tries for tries, _ in dropped) > 0
 
 
