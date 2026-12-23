@@ -769,10 +769,10 @@ def probe_offsets(model: nn.Module, precision: str, rows: torch.Tensor, targets:
             model.zero_grad(set_to_none=True)
             loop.step_loss(model, batches, signals, params, precision)  # the mean gradient over the set
             if mesh is None:
-                sums[part] = {n: m.w2_offset.grad.detach().double().cpu().clone() for n, m in sites.items()}
+                sums[part] = {n: m.w2_offset.grad.detach().cpu().double().clone() for n, m in sites.items()}
             else:  # this rank's rows of each gradient, and which rows they are (None where another rank counts it)
                 sums[part] = {n: _own_rows(m.w2_offset.grad.detach(), mesh) for n, m in sites.items()}
-                sums[part] = {n: (None if g is None else g.double().cpu().clone(), at) for n, (g, at) in sums[part].items()}
+                sums[part] = {n: (None if g is None else g.cpu().double().clone(), at) for n, (g, at) in sums[part].items()}
     finally:
         for n, p in model.named_parameters():
             p.grad = grads[n]

@@ -12,7 +12,7 @@ import torch
 from torch import nn
 
 from kilearn.w2.grid import GROUP, Scheme, V4, W2
-from kilearn.w2.codec import Packed, _value, pack_codes, seeded_signs, signed_fwht_inverse
+from kilearn.w2.codec import Packed, _host_float64, _value, pack_codes, seeded_signs, signed_fwht_inverse
 from kilearn.w2.rotation import _butterfly, _staged, _turned
 from kilearn.w2.hard import _levels, _scale
 from kilearn.w2.layer import W2Linear
@@ -177,14 +177,14 @@ def dense_weight(module: W2Linear) -> torch.Tensor:
     is taken back by its own rotation, `(ŵ·Bᵀ)·D`."""
     hard = module.fast_weight()
     if module.block is not None:
-        wide, signs, angles = hard.to("cpu", torch.float64), module.signs().cpu(), module.angles()
+        wide, signs, angles = _host_float64(hard), module.signs().cpu(), module.angles()
         if angles is None:
             wide = signed_fwht_inverse(wide, signs, module.block)
         elif module.block <= module.scheme.products_to:  # `(ŵ·Bᵀ)·D`: the inverse of a rotation is its transpose
-            matrix = _butterfly(angles.detach().to("cpu", torch.float64), module.block)
+            matrix = _butterfly(_host_float64(angles.detach()), module.block)
             wide = _turned(wide, matrix.T, module.block) * signs
         else:  # the same, stage by stage
-            wide = _staged(wide, angles.detach().to("cpu", torch.float64), module.block, reverse=True, owned=True) * signs
+            wide = _staged(wide, _host_float64(angles.detach()), module.block, reverse=True, owned=True) * signs
         hard = wide.to(hard.device, torch.float32)
     return hard[:, :module.in_features].contiguous()
 
