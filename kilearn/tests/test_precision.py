@@ -11,7 +11,7 @@ from kilearn import onboard
 from kilearn import params as kp
 from kilearn import signals as ks
 
-from kilearn.testing import sequences, tiny_config
+from kilearn.testing import kilearn_records, sequences, tiny_config
 
 pytestmark = pytest.mark.t0
 
@@ -111,13 +111,12 @@ def test_under_autocast_the_recurrence_reports_fp32_but_computes_in_bf16():
     assert torch.equal(island, reference)
 
 
-def test_train_under_bf16_needs_its_own_record(model, tmp_path, monkeypatch):
+def test_train_under_bf16_needs_its_own_record(model, tmp_path):
     fp32_only = tmp_path / "records"
     fp32_only.mkdir()
     fp32_record = onboard.record_path("Qwen3_5ForCausalLM", "fp32")
     (fp32_only / fp32_record.name).write_text(fp32_record.read_text(encoding="utf-8"), encoding="utf-8")
-    monkeypatch.setattr(onboard, "RECORDS", fp32_only)
-    with pytest.raises(onboard.NotOnboarded, match="not onboarded for 'bf16'"):
+    with kilearn_records(fp32_only), pytest.raises(onboard.NotOnboarded, match="not onboarded for 'bf16'"):
         loop.train(model, kp.Full(), iter([]), [ks.CrossEntropy()], "bf16",
                    optimizer=torch.optim.AdamW(model.parameters(), lr=1e-3), steps=1)
 

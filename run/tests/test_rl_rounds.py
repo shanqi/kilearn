@@ -1902,15 +1902,11 @@ def test_every_trainer_the_tests_run_has_what_train_rounds_calls(pg_kind, tmp_pa
 @pytest.fixture
 def pg_kind():
     from kilearn_run import recipe as rc
+    from kilearn_run.testing import isolated_signal_kinds
 
-    held, held_on = rc.signal_kinds(), dict(rc._TRAINS_ON)
-    rc.register_signal_kind("pg", by="kilearn-run-tests")
-    yield
-    rc._SIGNAL_KINDS.clear()
-    rc._SIGNAL_KINDS.update(held)
-    rc.SIGNAL_KINDS = tuple(held)
-    rc._TRAINS_ON.clear()
-    rc._TRAINS_ON.update(held_on)
+    with isolated_signal_kinds():
+        rc.register_signal_kind("pg", by="kilearn-run-tests")
+        yield
 
 
 def run_on_cpu(tmp_path, word_tokenizer, tiny_base, tiny_records, *, rounds, lr, null=False, publish=None,

@@ -19,7 +19,7 @@ from transformers import AutoModelForCausalLM
 
 from kilearn import model as km
 from kilearn import onboard
-from kilearn.testing import tiny_config
+from kilearn.testing import isolated_onboarding, tiny_config
 
 pytestmark = pytest.mark.t0
 
@@ -31,11 +31,10 @@ REVIEW = "example.declarations/2026-12-05"
 
 
 @pytest.fixture(autouse=True)
-def tables(monkeypatch):
-    """Each test declares into copies of kilearn's tables, so nothing it registers outlives it."""
-    monkeypatch.setattr(onboard, "DECLARATIONS", dict(onboard.DECLARATIONS))
-    monkeypatch.setattr(onboard, "RELEASES", dict(onboard.RELEASES))
-    monkeypatch.setattr(onboard, "REGISTERED", {"declarations": {}, "releases": {}, "extensions": {}})
+def tables():
+    """Each test declares into kilearn's tables, and nothing it registers or changes there outlives it."""
+    with isolated_onboarding():
+        yield
 
 
 def _checkpoint(path: Path, edit=None) -> Path:

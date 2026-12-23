@@ -17,7 +17,7 @@ from kilearn import onboard
 from kilearn import params as kp
 from kilearn import signals as ks
 
-from kilearn.testing import sequences, tiny_config
+from kilearn.testing import kilearn_records, sequences, tiny_config
 
 pytestmark = pytest.mark.t0
 
@@ -176,12 +176,11 @@ def test_train_refuses_an_architecture_that_was_never_onboarded():
         _one_step(llama)
 
 
-def test_train_refuses_a_failed_record(model, tmp_path, monkeypatch):
+def test_train_refuses_a_failed_record(model, tmp_path):
     record = json.loads(onboard.record_path(QWEN, "fp32").read_text(encoding="utf-8"))
     next(iter(record["evidence"].values()))["gates"]["G1"]["passed"] = False
     onboard.record_path(QWEN, "fp32", tmp_path).write_text(json.dumps(record), encoding="utf-8")
-    monkeypatch.setattr(onboard, "RECORDS", tmp_path)
-    with pytest.raises(onboard.NotOnboarded, match="failed onboarding gates"):
+    with kilearn_records(tmp_path), pytest.raises(onboard.NotOnboarded, match="failed onboarding gates"):
         _one_step(model)
 
 

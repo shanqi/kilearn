@@ -16,7 +16,7 @@ from transformers import AutoModelForCausalLM
 from kilearn import model as km
 from kilearn import onboard
 from kilearn import params as kp
-from kilearn.testing import tiny_config
+from kilearn.testing import isolated_contracts, tiny_config
 
 pytestmark = pytest.mark.t0
 
@@ -26,10 +26,10 @@ EXAMPLE = kp.Contract(torch.float32, torch.bfloat16)
 
 
 @pytest.fixture(autouse=True)
-def tables(monkeypatch):
-    """Each test defines into copies of kilearn's tables, so nothing it registers outlives it."""
-    monkeypatch.setattr(kp, "CONTRACTS", dict(kp.CONTRACTS))
-    monkeypatch.setattr(kp, "REGISTERED_CONTRACTS", {})
+def tables():
+    """Each test defines into kilearn's tables, and nothing it registers or changes there outlives it."""
+    with isolated_contracts():
+        yield
 
 
 def _checkpoint(path):

@@ -1,17 +1,23 @@
-"""Deterministic tiny-model helpers shared by tests and the onboarding CLI."""
+"""Deterministic tiny-model helpers shared by tests and the onboarding CLI, and the seams through which tests change
+kilearn's hooks and registries."""
 
+import contextlib
 import struct
+import sys
 import threading
+from pathlib import Path
 
 import torch
 from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
 
 from kilearn import loop
 from kilearn import model as km
+from kilearn import onboard
+from kilearn import params as kp
 from kilearn import w2
 
-__all__ = ["WORD_LEVEL_WORDS", "finish_shared", "tiny_config", "two_bit_start", "word_level_tokenizer",
-           "write_ternary_gguf"]
+__all__ = ["WORD_LEVEL_WORDS", "finish_shared", "isolated_contracts", "isolated_onboarding", "kilearn_records",
+           "patched", "restored", "tiny_config", "two_bit_start", "word_level_tokenizer", "write_ternary_gguf"]
 
 
 VOCAB = 256
@@ -288,3 +294,77 @@ def finish_shared(steps, *, only: int | None = None, timeout: float = 120.0) -> 
     for t in threads:
         t.join(timeout)
     return out
+
+
+# --- seams: what a test changes, changed where the code that reads it lives ---------------------------------------
+# A test that rebinds a module's global (`monkeypatch.setattr(onboard, "RECORDS", ...)`) reaches only the code that reads
+# it in that module: once that code moves, the patch reaches nothing, and the test fails, sleeps, or passes without
+# checking anything. These change a hook or a registry wherever its readers are.
+
+@contextlib.contextmanager
+def patched(package, /, **values):
+    """Each name in `values` set to its value inside the block, on `package` and on every loaded module under it that
+    binds the same object, and put back after. A module that imports a name holds a binding of its own (`kilearn.w2`'s
+    `_fwht` is bound in four modules), so a patch of the package alone reaches none of the code that reads it, and a
+    test that breaks a hook or counts its calls would check nothing. A module that binds another object under the name
+    is left as it is. A name no module binds is refused, and so is a name the package does not bind that its modules
+    bind to more than one object. Yields the modules patched, by name, for each name."""
+    found = {}
+    for name, value in values.items():
+        modules = [m for m in _package_modules(package) if name in vars(m)]
+        if not modules:
+            raise LookupError(f"no module of {package.__name__} binds {name!r}")
+        held = vars(modules[0])[name]  # the package's own, when it binds the name
+        if name not in vars(package) and any(vars(m)[name] is not held for m in modules):
+            raise LookupError(f"the modules of {package.__name__} bind {name!r} to different objects: patch one module")
+        found[name] = (held, value, [m for m in modules if vars(m)[name] is held])
+    try:
+        for name, (_, value, modules) in found.items():
+            for module in modules:
+                setattr(module, name, value)
+        yield {name: [m.__name__ for m in modules] for name, (_, _, modules) in found.items()}
+    finally:
+        for name, (held, _, modules) in found.items():
+            for module in modules:
+                setattr(module, name, held)
+
+
+def _package_modules(package) -> list:
+    """`package`, then the modules under it that are loaded, by name."""
+    prefix = package.__name__ + "."
+    return [package, *(m for k, m in sorted(sys.modules.copy().items()) if k.startswith(prefix) and m is not None)]
+
+
+@contextlib.contextmanager
+def restored(*tables: dict):
+    """Each table as it is now, put back in place after the block, so what the block registers into it lasts for the
+    block. In place: every module that binds a table, wherever it lives, reads the same object throughout. Nested dicts
+    are copied, since a registration writes into them; every other value is kept as itself."""
+    kept = [_copied(table) for table in tables]
+    try:
+        yield
+    finally:
+        for table, before in zip(tables, kept):
+            table.clear()
+            table.update(before)
+
+
+def _copied(value):
+    return {k: _copied(v) for k, v in value.items()} if type(value) is dict else value
+
+
+def kilearn_records(folder):
+    """kilearn's own support records (`onboard.RECORDS`) are the ones in `folder` inside the block."""
+    return patched(onboard, RECORDS=Path(folder))
+
+
+def isolated_onboarding():
+    """onboard's tables, `DECLARATIONS`, `RELEASES` and who registered or extended which (`REGISTERED`), as they are
+    now, back after the block: what the block registers or extends lasts for the block."""
+    return restored(onboard.DECLARATIONS, onboard.RELEASES, onboard.REGISTERED)
+
+
+def isolated_contracts():
+    """The precision contracts (`params.CONTRACTS`) and who registered which (`REGISTERED_CONTRACTS`), as they are now,
+    back after the block: a contract the block registers or defines anew lasts for the block."""
+    return restored(kp.CONTRACTS, kp.REGISTERED_CONTRACTS)

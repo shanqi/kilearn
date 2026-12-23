@@ -25,7 +25,7 @@ from kilearn.w2 import distill
 from kilearn.cli import onboard as onboard_cli
 from kilearn.cli import w2_pilot as pilot
 
-from kilearn.testing import tiny_config, two_bit_start, write_ternary_gguf
+from kilearn.testing import kilearn_records, tiny_config, two_bit_start, write_ternary_gguf
 
 pytestmark = [pytest.mark.t0, pytest.mark.usefixtures("two_bit_shapes")]  # the study shapes (conftest.py)
 
@@ -63,25 +63,25 @@ def ternary(tmp_path, monkeypatch):
     that block width with support records gated into a records folder of this test's own."""
     records = tmp_path / "support"
     shutil.copytree(onboard.RECORDS, records)
-    monkeypatch.setattr(onboard, "RECORDS", records)
-    checkpoint = onboard_cli.write_tiny(tmp_path / "tiny")
-    for name, grid in (("w2-h128s-fp32", "w2"), ("t128-h128s-fp32", "t128"), ("w2-h128s-v4-fp32", "w2"), ("w2-h128s-bf16", "w2")):
-        bf16 = name.endswith("bf16")
-        monkeypatch.setitem(kp.CONTRACTS, name, kp.Contract(torch.float32, torch.bfloat16 if bf16 else None, narrow=bf16,
-                                                            w2=w2.Scheme(grid, "signed-fwht128", True),
-                                                            tables=w2.V4 if "-v4-" in name else None))
-        assert onboard.gate(checkpoint, name, source=onboard_cli.TINY_SOURCE, records=records)["passed"]
-    config = Qwen3_5TextConfig(vocab_size=64, hidden_size=128, intermediate_size=256, num_hidden_layers=4,
-                               num_attention_heads=4, num_key_value_heads=2, head_dim=32, linear_key_head_dim=32,
-                               linear_value_head_dim=32, linear_num_key_heads=2, linear_num_value_heads=4)
-    teacher = _teacher(tmp_path / "teacher", config, steps=10)
-    write_ternary_gguf(tmp_path / "ternary.gguf", teacher)
-    paths = {"teacher": tmp_path / "teacher", "gguf": tmp_path / "ternary.gguf",
-             "rows": _rows(tmp_path / "train.safetensors", 16, 64, 1), "held_out": _rows(tmp_path / "held.safetensors", 8, 64, 2)}
-    for name in ("rows", "held_out"):
-        paths[f"{name}_targets"] = tmp_path / f"{name}.teacher.safetensors"
-        distill.take_targets(paths["teacher"], paths[name], paths[f"{name}_targets"], k=16)
-    return paths
+    with kilearn_records(records):
+        checkpoint = onboard_cli.write_tiny(tmp_path / "tiny")
+        for name, grid in (("w2-h128s-fp32", "w2"), ("t128-h128s-fp32", "t128"), ("w2-h128s-v4-fp32", "w2"), ("w2-h128s-bf16", "w2")):
+            bf16 = name.endswith("bf16")
+            monkeypatch.setitem(kp.CONTRACTS, name, kp.Contract(torch.float32, torch.bfloat16 if bf16 else None, narrow=bf16,
+                                                                w2=w2.Scheme(grid, "signed-fwht128", True),
+                                                                tables=w2.V4 if "-v4-" in name else None))
+            assert onboard.gate(checkpoint, name, source=onboard_cli.TINY_SOURCE, records=records)["passed"]
+        config = Qwen3_5TextConfig(vocab_size=64, hidden_size=128, intermediate_size=256, num_hidden_layers=4,
+                                   num_attention_heads=4, num_key_value_heads=2, head_dim=32, linear_key_head_dim=32,
+                                   linear_value_head_dim=32, linear_num_key_heads=2, linear_num_value_heads=4)
+        teacher = _teacher(tmp_path / "teacher", config, steps=10)
+        write_ternary_gguf(tmp_path / "ternary.gguf", teacher)
+        paths = {"teacher": tmp_path / "teacher", "gguf": tmp_path / "ternary.gguf",
+                 "rows": _rows(tmp_path / "train.safetensors", 16, 64, 1), "held_out": _rows(tmp_path / "held.safetensors", 8, 64, 2)}
+        for name in ("rows", "held_out"):
+            paths[f"{name}_targets"] = tmp_path / f"{name}.teacher.safetensors"
+            distill.take_targets(paths["teacher"], paths[name], paths[f"{name}_targets"], k=16)
+        yield paths
 
 
 def test_the_offsets_drift_and_adams_push_are_measured_as_their_definitions_say():

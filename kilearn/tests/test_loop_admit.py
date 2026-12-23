@@ -26,7 +26,7 @@ from kilearn import model as km
 from kilearn import onboard
 from kilearn import params as kp
 from kilearn import signals as ks
-from kilearn.testing import sequences
+from kilearn.testing import kilearn_records, sequences
 
 pytestmark = pytest.mark.t0
 
@@ -148,8 +148,7 @@ def test_an_injected_policy_cannot_widen_packing_without_a_certifying_record():
 
 @pytest.mark.parametrize("head_chunk", [None, 4])
 @pytest.mark.parametrize("reference", [False, True])
-def test_a_run_admitted_from_another_records_directory_packs_by_its_admission_alone(tmp_path, monkeypatch, head_chunk,
-                                                                                     reference):
+def test_a_run_admitted_from_another_records_directory_packs_by_its_admission_alone(tmp_path, head_chunk, reference):
     """A caller's own records directory admits the run and certifies its packing; kilearn's own directory has no
     record for the architecture. Every step's scorer (plain, with a reference, chunked) takes the run's admission;
     a public scorer called outside the run still asks kilearn's own records."""
@@ -159,16 +158,16 @@ def test_a_run_admitted_from_another_records_directory_packs_by_its_admission_al
     mine.mkdir()
     empty.mkdir()
     shutil.copy(own, mine / own.name)
-    monkeypatch.setattr(onboard, "RECORDS", empty)
-    params = ka.Bank(TARGETS, SLOTS)
-    run = _started(model, params, packing=True, head_chunk=head_chunk,
-                   admit=lambda m, p: onboard.require(m, p, records=mine))
-    assert run.packing is True
-    signals = [ks.CrossEntropy()] + ([ks.ReferenceKL("k3")] if reference else [])
-    metrics = loop.step(model, run, [_packed(1)], signals, _sgd(model))
-    assert metrics.weight["ce"] > 0 and math.isfinite(metrics.loss["ce"])
-    with pytest.raises(onboard.NotOnboarded, match="no support record"):  # negative control: outside the run
-        loop.token_logprobs(model, _packed(2), params=params)
+    with kilearn_records(empty):
+        params = ka.Bank(TARGETS, SLOTS)
+        run = _started(model, params, packing=True, head_chunk=head_chunk,
+                       admit=lambda m, p: onboard.require(m, p, records=mine))
+        assert run.packing is True
+        signals = [ks.CrossEntropy()] + ([ks.ReferenceKL("k3")] if reference else [])
+        metrics = loop.step(model, run, [_packed(1)], signals, _sgd(model))
+        assert metrics.weight["ce"] > 0 and math.isfinite(metrics.loss["ce"])
+        with pytest.raises(onboard.NotOnboarded, match="no support record"):  # negative control: outside the run
+            loop.token_logprobs(model, _packed(2), params=params)
 
 
 @pytest.mark.parametrize("packing", ["yes", 1, 0])

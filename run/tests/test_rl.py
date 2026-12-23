@@ -14,7 +14,7 @@ import torch
 from kilearn_run import recipe as rc
 from kilearn_run.device import backend_for
 from kilearn_run.rl import trainer as rl
-from kilearn_run.testing import adapter_recipe
+from kilearn_run.testing import adapter_recipe, isolated_signal_kinds
 
 pytestmark = pytest.mark.t0
 
@@ -23,14 +23,9 @@ pytestmark = pytest.mark.t0
 def pg_kind():
     """The `pg` signal kind, registered for each test as a project that trains it through its own loop registers it
     (the trainer steps kilearn's PolicyGradient whatever the recipe names); the registry as it was afterwards."""
-    held, held_on = rc.signal_kinds(), dict(rc._TRAINS_ON)
-    rc.register_signal_kind("pg", by="kilearn-run-tests")
-    yield
-    rc._SIGNAL_KINDS.clear()
-    rc._SIGNAL_KINDS.update(held)
-    rc.SIGNAL_KINDS = tuple(held)
-    rc._TRAINS_ON.clear()
-    rc._TRAINS_ON.update(held_on)
+    with isolated_signal_kinds():
+        rc.register_signal_kind("pg", by="kilearn-run-tests")
+        yield
 
 
 def test_collate_puts_each_sampled_token_at_the_position_that_predicts_it():

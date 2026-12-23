@@ -17,7 +17,7 @@ from kilearn import model as km
 from kilearn import params as kp
 from kilearn import signals as ks
 from kilearn.cli import w2_export as export
-from kilearn.testing import sequences, tiny_config
+from kilearn.testing import patched, sequences, tiny_config
 
 pytestmark = [pytest.mark.t0, pytest.mark.usefixtures("two_bit_shapes")]  # the study shapes (conftest.py)
 
@@ -181,12 +181,11 @@ def test_the_weights_are_written_unrounded_unless_a_rounding_is_asked_for(saved)
     assert not (root / "x").exists()
 
 
-def test_an_export_that_is_not_the_students_function_is_refused(saved, pretrained, monkeypatch, patch_w2):
+def test_an_export_that_is_not_the_students_function_is_refused(saved, pretrained):
     _, _, root = saved
     with pytest.raises(ValueError, match="tolerance 0"):
         export.plain(root / "student", root / "refused", tolerance=0.0)
-    with monkeypatch.context() as patch:  # the weight left in the rotated basis
-        patch_w2("signed_fwht_inverse", lambda y, signs, block: y, using=patch)
+    with patched(w2, signed_fwht_inverse=lambda y, signs, block: y):  # the weight left in the rotated basis
         with pytest.raises(ValueError, match="did not give back the student's function"):
             export.plain(root / "student", root / "refused")
     assert not (root / "refused").exists()

@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import os
 import shutil
-import sys
 
 import pytest
 import torch
@@ -22,7 +21,7 @@ torch.set_num_threads(1)
 # decides how a sum is shared out, so a process on more threads than this one rounds apart from it.
 os.environ["OMP_NUM_THREADS"] = os.environ["MKL_NUM_THREADS"] = "1"
 
-from kilearn.testing import tiny_config
+from kilearn.testing import kilearn_records, tiny_config
 
 
 @pytest.fixture
@@ -33,29 +32,6 @@ def config() -> Qwen3_5TextConfig:
 @pytest.fixture
 def model(config):
     return km.build(config, dtype=torch.float32, seed=0)
-
-
-@pytest.fixture
-def patch_w2(monkeypatch):
-    """`patch_w2(name, value)`: a name of `kilearn.w2` patched where its code reads it. That code lives in the
-    package's modules (grid, codec, rotation, hard, ...), each binding what it reads of the others, so one function
-    is bound in several of them: `_fwht` in four. A patch of the package alone would reach none of its readers, and
-    a test that patches a hook to break it or count its calls would check nothing. So the name is patched on every
-    module of `kilearn.w2` that binds the same object, and a name that no module binds fails. `using` is the
-    MonkeyPatch to patch with, a `monkeypatch.context()` for a patch that ends before the test does; the test's
-    own by default. Returns the modules patched, by name."""
-    def patch(name: str, value, using: pytest.MonkeyPatch | None = None) -> list[str]:
-        modules = [module for key, module in sorted(sys.modules.items())
-                   if (key == w2.__name__ or key.startswith(f"{w2.__name__}.")) and module is not None
-                   and name in vars(module)]
-        assert modules, f"no module of {w2.__name__} binds {name!r}"
-        original = vars(w2)[name] if name in vars(w2) else vars(modules[0])[name]
-        patched = [module for module in modules if vars(module)[name] is original]
-        for module in patched:
-            (using or monkeypatch).setattr(module, name, value)
-        return [module.__name__ for module in patched]
-
-    return patch
 
 
 def pytest_configure(config):
@@ -155,10 +131,9 @@ def _shape_records(tmp_path_factory):
 def two_bit_shapes(_shape_records):
     """The study shapes defined for this test as kilearn defined them, and `onboard.RECORDS` the session's folder, which
     holds their records beside kilearn's own. Its own patches: a test that undoes its monkeypatch keeps the shapes."""
-    with pytest.MonkeyPatch.context() as patch:
+    with pytest.MonkeyPatch.context() as patch, kilearn_records(_shape_records[0]):
         for name, contract in TWO_BIT_SHAPES.items():
             patch.setitem(kp.CONTRACTS, name, contract)
-        patch.setattr(onboard, "RECORDS", _shape_records[0])
         yield _shape_records[0]
 
 

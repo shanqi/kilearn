@@ -21,7 +21,7 @@ from kilearn import teacher as kt
 from kilearn.w2 import distill
 from kilearn.w2 import policy
 
-from kilearn.testing import tiny_config, two_bit_start
+from kilearn.testing import patched, tiny_config, two_bit_start
 
 pytestmark = [pytest.mark.t0, pytest.mark.usefixtures("two_bit_shapes")]  # the study shapes (conftest.py)
 
@@ -399,7 +399,7 @@ def test_staged_decode_skips_only_tokens_past_every_limit_in_the_batch(files, mo
 
 @pytest.mark.parametrize("block,width,moved", [(32, 64, 0.3), (128, 256, 0.3), (1024, 2048, 0.3), (32, 64, 0.0), (1024, 2048, 0.0)],
                          ids=["matrix", "staged", "wide", "hadamard", "wide-hadamard"])
-def test_a_readers_held_rotation_is_the_forwards_own_in_one_product(block, width, moved, monkeypatch, patch_w2):
+def test_a_readers_held_rotation_is_the_forwards_own_in_one_product(block, width, moved):
     """`w2.hold_rotation`: a two-bit linear that only reads turns its input by one product with its block's matrix.
     Where a trained rotation is a matrix product already (a narrow block) the output is the forward's to the bit;
     for a wide block and for the fixed Hadamard rotation it is the staged rotation's to fp32 rounding, with the
@@ -435,15 +435,14 @@ def test_a_readers_held_rotation_is_the_forwards_own_in_one_product(block, width
     def never(*args, **kwargs):
         raise AssertionError("a stage of the transform ran in a held rotation's forward")
 
-    with torch.no_grad(), policy.held_weights(model):  # as a writer reads: the weight made once, in its basis
-        for name in ("_staged", "_fwht", "_butterfly", "_mix_stage"):
-            patch_w2(name, never)
+    stages = dict.fromkeys(("_staged", "_fwht", "_butterfly", "_mix_stage"), never)
+    # As a writer reads: the weight made once, in its basis. Every module of w2 that binds a stage has it patched.
+    with torch.no_grad(), policy.held_weights(model), patched(w2, **stages):
         assert torch.equal(model(x), held)
         holding = module.__dict__.pop(w2.HELD_ROTATION)  # the positive control: not held, a stage runs and is caught
         with pytest.raises(AssertionError, match="a stage of the transform ran"):
             model(x)
         module.__dict__[w2.HELD_ROTATION] = holding
-        monkeypatch.undo()
     with pytest.raises(ValueError, match="a reader's"):
         model(x)
     matrix, turn, was, mark = module.__dict__[w2.HELD_ROTATION]

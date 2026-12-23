@@ -38,7 +38,7 @@ Around them:
 | `kilearn.records` | the data people provide: the records schema (F10), the validator, purposes and deletion |
 | `kilearn.teacher` | teacher targets for distillation: top-K IDs, log-probabilities and the tail, taken from a frozen model and kept in a sidecar bound to its token rows and its teacher |
 | `kilearn.rollout` | a reference sampler for CPU; a serving engine replaces it behind the same interface |
-| `kilearn.testing` | the deterministic tiny models and tokenizers the suites, the examples and the onboarding command use |
+| `kilearn.testing` | the deterministic tiny models and tokenizers the suites, the examples and the onboarding command use; the seams tests change kilearn's hooks and registries through (`patched`, `kilearn_records`, `isolated_onboarding`, `isolated_contracts`: docs/CONTRIBUTING.md, "Test seams") |
 
 Two-bit weights, a precision contract with its own training recipes:
 
