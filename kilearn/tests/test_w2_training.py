@@ -1,6 +1,6 @@
-"""T0: the hard two-bit forward on one linear, trained through the loop (kilearn/w2/__init__.py; the precision spec,
-"Two-bit weights"). The linear is the one the architecture declares (onboard.W2_LINEARS); the two contracts are the
-two input bases. Predictions come from plain models and hand formulas, never from the module under test."""
+"""T0: the hard two-bit forward on one linear, trained through the loop (kilearn/w2/hard.py, layer.py; the precision
+spec, "Two-bit weights"). The linear is the one the architecture declares (onboard.W2_LINEARS); the two contracts are
+the two input bases. Predictions come from plain models and hand formulas, never from the module under test."""
 
 import copy
 import math

@@ -1,4 +1,4 @@
-"""T0: the two-bit codec and its input basis (kilearn/w2/__init__.py; the precision spec, "Two-bit weights").
+"""T0: the two-bit codec and its input basis (kilearn/w2/reference.py, codec.py; the precision spec, "Two-bit weights").
 
 The golden bytes and the hand-derived values here are the oracle: they do not come from the code under test. The
 plain-Python reference is held to them, and the batched codec to the reference. Each claim has a negative control.

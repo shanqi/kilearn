@@ -198,13 +198,13 @@ def test_a_schemes_dense_block_takes_the_route_the_global_would(reading, line, d
 
 
 @pytest.mark.parametrize("line,default", [(32, 1024), (1024, 32)], ids=["stages-by-the-scheme", "products-by-the-scheme"])
-def test_a_schemes_dense_block_decides_how_dense_weight_takes_the_rotation_back(line, default, monkeypatch):
+def test_a_schemes_dense_block_decides_how_dense_weight_takes_the_rotation_back(line, default, monkeypatch, patch_w2):
     """`dense_weight` takes the hard weight back through the linear's rotation by the scheme's route: one product
     with the transposed matrix up to the line, the stages in reverse past it."""
     monkeypatch.setattr(w2, "DENSE_BLOCK", default)
     taken = []
     for name in ("_turned", "_staged"):
-        monkeypatch.setattr(w2, name, (lambda f, n: lambda *a, **k: (taken.append(n), f(*a, **k))[1])(getattr(w2, name), name))
+        patch_w2(name, (lambda f, n: lambda *a, **k: (taken.append(n), f(*a, **k))[1])(getattr(w2, name), name))
 
     def route(module):
         taken.clear()

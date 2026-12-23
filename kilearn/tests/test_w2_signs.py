@@ -197,7 +197,7 @@ def test_a_latent_is_held_inside_its_bound():
         assert bool((held[outward] == 0).all()) and torch.equal(held[~outward], inside[~outward])
 
 
-def test_one_shared_latent_takes_the_sum_of_its_linears_gradients(monkeypatch):
+def test_one_shared_latent_takes_the_sum_of_its_linears_gradients(patch_w2):
     """Two linears of one input width under a shared-sign scheme read one vector at the model's root, and its
     gradient is the sum of what each linear's backward returns."""
     torch.manual_seed(0)
@@ -221,7 +221,7 @@ def test_one_shared_latent_takes_the_sum_of_its_linears_gradients(monkeypatch):
         latent.mul_(0.5)
         latent[[1, 9, 40]] *= -1
     parts, original = [], w2._sign_gradient
-    monkeypatch.setattr(w2, "_sign_gradient", lambda *a: (parts.append(original(*a).clone()), parts[-1])[1])
+    patch_w2("_sign_gradient", lambda *a: (parts.append(original(*a).clone()), parts[-1])[1])
     x = torch.randn(4, 64, generator=torch.Generator().manual_seed(1))
     model(x).pow(2).sum().backward()
     assert len(parts) == 2 and float(parts[0].norm()) > 0 and float(parts[1].norm()) > 0
