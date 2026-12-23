@@ -44,6 +44,8 @@ later.
                                                   Folder.beat seconds, taken away once the side has ended
     ENDED.training, ENDED.sampling                each its own: that side has ended, and how (Folder.mark_ended); or
                                                   either, with STOP: the other side's heartbeat went stale, "lost"
+    ENDED.<side> "rounds", STOP                   each its own: that side ended after all its rounds, and STOPs the
+                                                  run, so the other side, asked for more, stops at once
     soup/adapter or soup/peft, soup/soup.json     training: the late/mid/early soup, when asked
     done.json                                     sampling: how the run ended
     resumes/NNN/resume.json, resumes/NNN/set_aside/   training: a resume (where, from what) and what it set aside
@@ -61,6 +63,13 @@ word (kill -9, a lost machine) writes no FAILED, but its heartbeat stops changin
 folder's `stale` seconds (120 s by default), counted by the looking process's own clock, the side is lost. The other
 side marks it ended, "lost" (ENDED.<side>), and STOPs the run, so it stops waiting at once rather than wait out the
 folder's timeout.
+
+A side that ends after all its rounds STOPs the run too, once it has written ENDED.<side>. The other side, asked
+for more rounds than this one makes, then stops at once rather than wait out the folder's timeout for a round that
+never comes: a sampling side so stopped ends with done.json "training ended", a training side "stopped". A STOP after
+done.json so marks a normal end as well. The training side's STOP may show on another host before the last TRAINED it
+wrote does (a round's folder and the rounds folder are refreshed apart on a shared file system), so the sampling side
+waits on for a round that ENDED.training counts among those it trained.
 
 A run that ended before its last round (a side died, or was stopped) resumes in its folder, each side started again
 with resume=True and built as it was (the same settings, refused otherwise). The training side waits for both sides
@@ -125,6 +134,7 @@ STALE = 120.0  # seconds: the least a heartbeat goes unchanged before its side c
 class Folder:
     """A rounds folder's paths and markers. `poll` is how often a side looks for what the other writes; `timeout` how
     long it waits for something new before it gives up (TimeoutError). A side that sees STOP or FAILED stops at once.
+    A side writes STOP as it ends after all its rounds too, so the other, asked for more, stops at once.
 
     While a side runs, its process holds the side's heartbeat, ALIVE.<side> (`alive`: a token, pid, host and start
     time; the last beat and how many). It is refreshed every `beat` seconds (5 polls by default) from a thread of its
@@ -557,6 +567,23 @@ def _last_trained(folder: Folder) -> int:
     while (folder.round(r + 1) / "TRAINED").exists():
         r += 1
     return r
+
+
+def _wait_trained(folder: Folder, r: int) -> Path | None:
+    """Round r's TRAINED or REFUSED, as `Folder.wait`: None when the run stops first. A stop ends the wait only where
+    round r is not among the rounds the training side trained, as it recorded them when it ended (ENDED.training's
+    "trained"). Round r's TRAINED is there when it is; it may show on this host after the STOP that side wrote at its
+    end (a round's folder and the rounds folder are refreshed apart on a shared file system), so the wait goes on for
+    it. TimeoutError after the folder's timeout."""
+    d, t0 = folder.round(r), time.monotonic()
+    while True:
+        got = folder.wait(d / "TRAINED", d / "REFUSED")
+        if got is not None or int((folder.ended("training") or {}).get("trained") or 0) <= r:
+            return got
+        if time.monotonic() - t0 > folder.timeout:
+            raise TimeoutError(f"round {r}: the training side ended with it trained (ENDED.training), and "
+                               f"{d / 'TRAINED'} not there after {folder.timeout:.0f} s")
+        time.sleep(folder.poll)
 
 
 def _sampling_started(folder: Folder) -> bool:
@@ -1059,7 +1086,9 @@ class Rollouts:
         it. Ends after `rounds`, at STOP, at FAILED (the training side died), or at a refused round. Returns each
         round's record (the rounds this call rolled). An error that ends this side writes FAILED and STOP
         (Folder.fail) before it goes on, so the training side stops at once; however it ends, it writes ENDED.sampling
-        (Folder.mark_ended), then takes its heartbeat away. A folder that holds sampling records already is refused,
+        (Folder.mark_ended), then takes its heartbeat away. After all its rounds it STOPs the run too, so a training
+        side asked for more stops at once. One asked for fewer ends first: this side then stops, as at STOP, and
+        done.json says "training ended". A folder that holds sampling records already is refused,
         unless `resume` (module docstring): then this side waits for the training side's resume and goes on from it.
         The sampling settings go into init/run.json once round 0's adapter is there.
         Before it writes anything this side holds its heartbeat, ALIVE.sampling, beaten from a thread (Folder): a
@@ -1090,6 +1119,8 @@ class Rollouts:
                     self.folder.mark_ended("sampling", ended, **live.identity(),
                                            **({"resume": resumed["resume"]} if resumed else {}))
                     live.ended = True
+                    if ended == "rounds":  # a normal end STOPs the run: a training side asked for more stops at once
+                        self.folder.stop()
         finally:
             live.close()
 
@@ -1201,10 +1232,15 @@ class Rollouts:
             _write_json(recorded, {**self.served, "unchanged_from": str(d / "adapter")} if same else self.served)
 
     def _ended(self) -> str:
-        """Why a stopped run ended, for done.json: "stop", the side that failed, or "training lost"."""
+        """Why a stopped run ended, for done.json: "stop", the side that failed, "training lost", or "training ended"
+        (it trained all its rounds, fewer than this side's)."""
         failed = self.folder.failed
         if failed is None:
-            return "training lost" if (self.folder.ended("training") or {}).get("ended") == "lost" else "stop"
+            training = self.folder.ended("training") or {}
+            if training.get("ended") == "rounds":
+                self.log(f"the run stopped: the training side ended after its {training.get('trained')} rounds")
+                return "training ended"
+            return "training lost" if training.get("ended") == "lost" else "stop"
         self.log(f"the run stopped: {failed.splitlines()[0]}")
         return f"{failed.split(':', 1)[0]} failed"
 
@@ -1245,7 +1281,7 @@ class Rollouts:
                     break
                 self.log(f"round {r:03d}: {rec['contributing']} groups, {rec['rows']} rows, "
                          f"{rec['active_tokens']} sampled tokens, {rec['seconds']:.0f} s, served {rec['policy']}")
-            got = self.folder.wait(self.folder.round(r) / "TRAINED", self.folder.round(r) / "REFUSED")
+            got = _wait_trained(self.folder, r)
             if got is None or got.name == "REFUSED":
                 ended = self._ended() if got is None else f"round {r} refused"
                 break
@@ -1316,7 +1352,9 @@ def train_rounds(folder: Folder, trainer, *, rounds: int, lr: float, schedule: M
     trainer's own (`trainer.refusals`: an RLTrainer's are kilearn.loop.MismatchRefused, its mismatch gate's); () none.
     Any other error that ends this side writes FAILED and STOP (Folder.fail) before it goes on, so the sampling side
     stops at once; when the sampling side stops or dies first, this side returns the rounds it trained. However it
-    ends, it writes ENDED.training (Folder.mark_ended), then takes its heartbeat away.
+    ends, it writes ENDED.training (Folder.mark_ended), then takes its heartbeat away. After all its rounds it STOPs
+    the run too, so a sampling side asked for more stops at once. One asked for fewer ends first, and STOPs: this side
+    then returns the rounds it trained, and ends "stopped".
     Before it writes anything this side holds its heartbeat, ALIVE.training, beaten from a thread, so a long step
     keeps it beating (Folder). A second process for the training side of one folder is refused (RuntimeError) while
     the first beats. The same thread looks at the sampling side's heartbeat. When the sampler this side runs with is
@@ -1396,6 +1434,8 @@ def train_rounds(folder: Folder, trainer, *, rounds: int, lr: float, schedule: M
                 folder.mark_ended("training", ended, trained=_last_trained(folder) + 1, **live.identity(),
                                   **({"resume": resumed["resume"]} if resumed else {}))
                 live.ended = True
+                if ended == "rounds":  # a normal end STOPs the run: a sampling side asked for more stops at once
+                    folder.stop()
     finally:
         live.close()
 
@@ -1465,6 +1505,8 @@ def _train_rounds(folder: Folder, trainer, settings: Mapping[str, Any], *, round
                 log(f"round {r:03d}: not trained, {folder.failed.splitlines()[0]}")
             elif (folder.ended("sampling") or {}).get("ended") == "lost":
                 log(f"round {r:03d}: not trained, the sampling side is lost (no heartbeat)")
+            elif (folder.ended("sampling") or {}).get("ended") == "rounds":
+                log(f"round {r:03d}: not trained, the sampling side ended after its rounds (done.json)")
             return out
         rollout = parts.rollout
         counts = dict(rollout.get("row_counts") or {})

@@ -301,6 +301,13 @@ run in a process of their own and share only a rounds folder.
     mount may cache a file's attributes, and leaves room for a stalled file system or a paused process.
   - The other side marks it ended, "lost" (`ENDED.<side>`), and STOPs the run. It stops waiting within that bound
     rather than the folder's `timeout` (2 h).
+- **A normal end.** A side that ends after all its rounds writes `ENDED.<side>` "rounds", then `STOP`.
+  - If the other side was asked for more rounds, it stops at once rather than wait out the folder's `timeout` for a
+    round that never comes. A training side so stopped ends "stopped"; a sampling side's `done.json` says
+    "training ended".
+  - A `STOP` after `done.json` whose "ended" is "rounds" is a normal end, not a stopped run.
+  - On a shared file system the training side's `STOP` may show before the last `TRAINED` it wrote. The sampling side
+    keeps waiting for a round that `ENDED.training` counts as trained, so it still serves the last adapter.
 
 An RL run that ended before its last round (a side died, or was stopped) resumes in its rounds folder: each side is
 started again with `resume=True` (`rl.rounds.train_rounds`, `Rollouts.run`), built as it was. The training side waits
