@@ -23,7 +23,7 @@ signal (a mixed group: some tries passed, some failed, under the default rule) o
 - A group counts only when all K tries are valid; otherwise it is skipped. `signal(task, grades)` gives its status,
   rewards and advantages (`drgrpo` by default: Dr.GRPO, r - mean(r), on mixed groups only; `partial(drgrpo,
   floor=0.0)` for rewards that penalise failures below 0, so that no failed try is ever rewarded).
-- A group that contributes has its tries' calls made into rows (`stages.rows.episode_rows`), each sampled under the
+- A group that contributes has its tries' calls made into rows (`rl.rows.episode_rows`), each sampled under the
   served policy's model, version and sampling. Any try whose calls are not exact, or that leaves no sampled token,
   makes the group corrupt: the step stops there (the wave's tries not yet started never start) and
   `StepTries.corrupt` says why (the trainer refuses the round).
@@ -50,8 +50,8 @@ from pathlib import Path
 from typing import Any, Callable, Protocol, Sequence
 
 from kilearn_run.envs import Environment, Episode, Grade
+from kilearn_run.rl.rows import Row, episode_rows
 from kilearn_run.serve import Policy
-from kilearn_run.stages.rows import Row, episode_rows
 
 __all__ = ["Curriculum", "Group", "GroupSampler", "Signal", "StepTries", "Try", "attempt", "described", "drgrpo",
            "failing_reward", "failure_sample", "task_seed"]

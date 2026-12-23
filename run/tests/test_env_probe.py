@@ -169,8 +169,8 @@ def test_a_suite_on_the_tiny_models_server(tmp_path, word_tokenizer, tiny_base, 
     from kilearn import adapters as ka
     from kilearn import peft
     from kilearn_run.device import backend_for
+    from kilearn_run.rl.trainer import RLTrainer
     from kilearn_run.serve.vllm import Server
-    from kilearn_run.stages.rollout import RLTrainer
     from kilearn_run.testing import adapter_recipe
     from kilearn_run.testing.rl import LocalServer, words_env
 

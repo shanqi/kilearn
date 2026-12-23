@@ -35,7 +35,7 @@ from kilearn_run.recipe import from_record as recipe_from_record
 from kilearn_run.run import convergence
 from kilearn_run.run.folder import RunFolder, run_id
 from kilearn_run.run.schedule import lr_at
-from kilearn_run.run.state import adapter_masters, load_train_state, save_train_state, train_state
+from kilearn_run.run.state import adapter_masters, load_init_adapter, load_train_state, save_train_state, train_state
 
 __all__ = ["Runner", "adapter_masters", "build_signal", "build_signals", "judged", "load_train_state", "plan",
            "rejudge", "save_train_state", "stream_class", "take_back_full", "train_state"]
@@ -422,8 +422,6 @@ class Runner:
             if masters is None and adapter_masters(model):
                 raise ValueError(f"{target}'s train state keeps no masters (an earlier kilearn-run saved it): on a "
                                  "base held in bf16 the run cannot be resumed to the bit")
-            from kilearn_run.stages.rollout import load_init_adapter
-
             load_init_adapter(model, target / "artifact", loaded.manifest, recipe.params)
             live = ka.adapter_state(model)
             if not set(masters or {}) <= set(live):

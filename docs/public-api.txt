@@ -1168,6 +1168,13 @@ module kilearn_run.rl.rounds
   write_part: def kilearn_run.rl.parts.write_part(d: 'Path', index: 'int', rows: 'Sequence[Row]') -> 'None'
   write_rows: def kilearn_run.rl.parts.write_rows(d: 'Path', rows: 'Sequence[Row]') -> 'None'
 
+module kilearn_run.rl.rows
+  COUNTS: tuple = ('calls', 'policy', 'not_policy', 'merged', 'missing', 'mismatch', 'nonfinite', 'usage_mismatch', 'version_mismatch', 'sampling_mismatch', 'length_finish', 'routing_valid', 'routing_missing', 'routing_mismatch', 'routing_split', 'truncated', 'truncated_active', 'captured', 'expected', 'active', 'count_mismatch')
+  RoundRows: class kilearn_run.rl.rows.RoundRows(object)(rows: 'list[Row]', counts: 'dict' = <factory>) -> None
+  Row: class kilearn_run.rl.rows.Row(object)(ids: 'list[int]', sampled: 'list[bool]', sampler_logprobs: 'list[float]', group: 'str', reward: 'float', episode: 'int', advantage: 'float' = 0.0, routing: 'Any' = None, calls: 'list[int]' = <factory>, truncated: 'bool' = False, finishes: 'list[str]' = <factory>) -> None
+    .active: property
+  episode_rows: def kilearn_run.rl.rows.episode_rows(calls: 'Sequence[Call]', *, group: 'str', reward: 'float', episode: 'int', max_len: 'int' = 24576, routing: 'bool' = False, model: 'str | None' = None, version: 'str | None' = None, sampling: 'Mapping[str, Any] | None' = None, counts: 'dict | None' = None) -> 'list[Row]'
+
 module kilearn_run.rl.sampling
   Rollouts: class kilearn_run.rl.sampling.Rollouts(object)(folder: 'Folder', sampler: 'GroupSampler', server: 'Server', *, name: 'str', served_dir: 'str | Path', sampling: 'Mapping[str, Any] | None' = None, publish: 'Callable[[Path, Path], Mapping] | None' = None, probe: 'Callable[[Server, str], Any] | None' = None, startup: 'Mapping[str, Any] | None' = None, reset_cache: 'bool' = False, keep: 'int' = 2, keep_episodes: 'int | None' = None, api_key: 'str | None' = None, timeout: 'float' = 600.0, log: 'Callable[[str], None]' = <built-in function print>)
     .policy(self) -> 'Policy'
@@ -1175,6 +1182,37 @@ module kilearn_run.rl.sampling
     .run(self, rounds: 'int', *, resume: 'bool' = False) -> 'list[dict[str, Any]]'
     .serve(self, adapter_dir: 'Path', index: 'int') -> 'dict[str, Any]'
     .settings(self) -> 'dict[str, Any]'
+
+module kilearn_run.rl.trainer
+  ADV: str = 'advantages'
+  RLTrainer: class kilearn_run.rl.trainer.RLTrainer(object)(recipe, backend=None, *, records_dir=None, init_adapter: 'str | Path | None' = None, kl_beta: 'float' = 0.0, kl_form: 'str' = 'exact', kl_clip: 'float | None' = None, aggregation: 'str' = 'token', pg_form: 'str' = 'masked', pg_band: 'tuple[float, float] | None' = None, kl_against: 'str' = 'base', pg_cap: 'float | None' = None, gate: 'ks.MismatchGate | None' = None)
+    .begin(self, *, drop_zero: 'bool' = True, gated: 'bool' = True) -> 'RoundUpdate | WholeRound'
+    .facts(self) -> 'dict'
+    .gap(self, rr: 'RoundRows', *, rows: 'int' = 64) -> 'dict'
+    .hold_reference_here(self) -> 'None'
+    .load_peft(self, peft_dir: 'str | Path', *, names=None, targets: 'str | None' = None) -> 'dict'
+    .resume(self, adapter_dir: 'str | Path', state_path: 'str | Path | None' = None) -> 'dict'
+    .save(self, out_dir: 'str | Path', *, codec: 'Mapping | None' = None) -> 'dict'
+    .save_state(self, path: 'str | Path', *, run: 'str | Path') -> 'dict'
+    .settings(self) -> 'dict'
+    .sft(self, rr: 'RoundRows', *, lr: 'float', epochs: 'int', rows_per_step: 'int' = 16, seed: 'int' = 0) -> 'dict'
+    .soup(self, sources: 'Sequence[str | Path]', weights: 'Sequence[float]', out_dir: 'str | Path', *, codec: 'Mapping | None' = None, form: 'str' = 'exact') -> 'dict'
+    .step(self, rr: 'RoundRows', *, lr: 'float', drop_zero: 'bool' = True, gated: 'bool' = True) -> 'dict'
+  RoundRows: class kilearn_run.rl.rows.RoundRows(object)(rows: 'list[Row]', counts: 'dict' = <factory>) -> None
+  RoundUpdate: class kilearn_run.rl.trainer.RoundUpdate(object)(trainer: 'RLTrainer', *, drop_zero: 'bool' = True, gated: 'bool' = True)
+    .add(self, rows: 'Sequence[Row]') -> 'dict'
+    .discard(self) -> 'None'
+    .finish(self, *, lr: 'float', counts: 'Mapping | None' = None) -> 'dict'
+  Row: class kilearn_run.rl.rows.Row(object)(ids: 'list[int]', sampled: 'list[bool]', sampler_logprobs: 'list[float]', group: 'str', reward: 'float', episode: 'int', advantage: 'float' = 0.0, routing: 'Any' = None, calls: 'list[int]' = <factory>, truncated: 'bool' = False, finishes: 'list[str]' = <factory>) -> None
+    .active: property
+  SLP: str = 'sampler_logprobs'
+  WholeRound: class kilearn_run.rl.trainer.WholeRound(object)(trainer: 'RLTrainer', *, drop_zero: 'bool' = True, gated: 'bool' = True)
+    .add(self, rows: 'Sequence[Row]') -> 'dict'
+    .discard(self) -> 'None'
+    .finish(self, *, lr: 'float', counts: 'Mapping | None' = None) -> 'dict'
+  collate: def kilearn_run.rl.trainer.collate(rows: 'Sequence[Row]', *, seq_len: 'int | None' = None) -> 'Batch'
+  load_init_adapter: def kilearn_run.run.state.load_init_adapter(model, adapter_dir: 'str | Path', base_manifest: 'Mapping', params) -> 'dict'
+  pack: def kilearn_run.rl.trainer.pack(rows: 'Sequence[Row]', *, positions: 'int', seq_len: 'int | None' = None, drop_zero: 'bool' = True) -> 'list[Batch]'
 
 module kilearn_run.rl.training
   RoundTrainer: class kilearn_run.rl.training.RoundTrainer(typing.Protocol)(*args, **kwargs)
@@ -1284,6 +1322,7 @@ module kilearn_run.run.schedule
 
 module kilearn_run.run.state
   adapter_masters: def kilearn_run.run.state.adapter_masters(model) -> 'dict'
+  load_init_adapter: def kilearn_run.run.state.load_init_adapter(model, adapter_dir: 'str | Path', base_manifest: 'Mapping', params) -> 'dict'
   load_train_state: def kilearn_run.run.state.load_train_state(checkpoint_dir: 'str | Path') -> 'dict'
   save_train_state: def kilearn_run.run.state.save_train_state(state: 'Mapping', path: 'str | Path') -> 'dict'
   train_state: def kilearn_run.run.state.train_state(session: 'Session', *, step: 'int', run: 'str | Path', data_position: 'Any' = None) -> 'dict'
@@ -1417,7 +1456,7 @@ module kilearn_run.stages
 
 module kilearn_run.stages.rollout
   ADV: str = 'advantages'
-  RLTrainer: class kilearn_run.stages.rollout.RLTrainer(object)(recipe, backend=None, *, records_dir=None, init_adapter: 'str | Path | None' = None, kl_beta: 'float' = 0.0, kl_form: 'str' = 'exact', kl_clip: 'float | None' = None, aggregation: 'str' = 'token', pg_form: 'str' = 'masked', pg_band: 'tuple[float, float] | None' = None, kl_against: 'str' = 'base', pg_cap: 'float | None' = None, gate: 'ks.MismatchGate | None' = None)
+  RLTrainer: class kilearn_run.rl.trainer.RLTrainer(object)(recipe, backend=None, *, records_dir=None, init_adapter: 'str | Path | None' = None, kl_beta: 'float' = 0.0, kl_form: 'str' = 'exact', kl_clip: 'float | None' = None, aggregation: 'str' = 'token', pg_form: 'str' = 'masked', pg_band: 'tuple[float, float] | None' = None, kl_against: 'str' = 'base', pg_cap: 'float | None' = None, gate: 'ks.MismatchGate | None' = None)
     .begin(self, *, drop_zero: 'bool' = True, gated: 'bool' = True) -> 'RoundUpdate | WholeRound'
     .facts(self) -> 'dict'
     .gap(self, rr: 'RoundRows', *, rows: 'int' = 64) -> 'dict'
@@ -1430,28 +1469,28 @@ module kilearn_run.stages.rollout
     .sft(self, rr: 'RoundRows', *, lr: 'float', epochs: 'int', rows_per_step: 'int' = 16, seed: 'int' = 0) -> 'dict'
     .soup(self, sources: 'Sequence[str | Path]', weights: 'Sequence[float]', out_dir: 'str | Path', *, codec: 'Mapping | None' = None, form: 'str' = 'exact') -> 'dict'
     .step(self, rr: 'RoundRows', *, lr: 'float', drop_zero: 'bool' = True, gated: 'bool' = True) -> 'dict'
-  RoundRows: class kilearn_run.stages.rows.RoundRows(object)(rows: 'list[Row]', counts: 'dict' = <factory>) -> None
-  RoundUpdate: class kilearn_run.stages.rollout.RoundUpdate(object)(trainer: 'RLTrainer', *, drop_zero: 'bool' = True, gated: 'bool' = True)
+  RoundRows: class kilearn_run.rl.rows.RoundRows(object)(rows: 'list[Row]', counts: 'dict' = <factory>) -> None
+  RoundUpdate: class kilearn_run.rl.trainer.RoundUpdate(object)(trainer: 'RLTrainer', *, drop_zero: 'bool' = True, gated: 'bool' = True)
     .add(self, rows: 'Sequence[Row]') -> 'dict'
     .discard(self) -> 'None'
     .finish(self, *, lr: 'float', counts: 'Mapping | None' = None) -> 'dict'
-  Row: class kilearn_run.stages.rows.Row(object)(ids: 'list[int]', sampled: 'list[bool]', sampler_logprobs: 'list[float]', group: 'str', reward: 'float', episode: 'int', advantage: 'float' = 0.0, routing: 'Any' = None, calls: 'list[int]' = <factory>, truncated: 'bool' = False, finishes: 'list[str]' = <factory>) -> None
+  Row: class kilearn_run.rl.rows.Row(object)(ids: 'list[int]', sampled: 'list[bool]', sampler_logprobs: 'list[float]', group: 'str', reward: 'float', episode: 'int', advantage: 'float' = 0.0, routing: 'Any' = None, calls: 'list[int]' = <factory>, truncated: 'bool' = False, finishes: 'list[str]' = <factory>) -> None
     .active: property
   SLP: str = 'sampler_logprobs'
-  WholeRound: class kilearn_run.stages.rollout.WholeRound(object)(trainer: 'RLTrainer', *, drop_zero: 'bool' = True, gated: 'bool' = True)
+  WholeRound: class kilearn_run.rl.trainer.WholeRound(object)(trainer: 'RLTrainer', *, drop_zero: 'bool' = True, gated: 'bool' = True)
     .add(self, rows: 'Sequence[Row]') -> 'dict'
     .discard(self) -> 'None'
     .finish(self, *, lr: 'float', counts: 'Mapping | None' = None) -> 'dict'
-  collate: def kilearn_run.stages.rollout.collate(rows: 'Sequence[Row]', *, seq_len: 'int | None' = None) -> 'Batch'
-  load_init_adapter: def kilearn_run.stages.rollout.load_init_adapter(model, adapter_dir: 'str | Path', base_manifest: 'Mapping', params) -> 'dict'
-  pack: def kilearn_run.stages.rollout.pack(rows: 'Sequence[Row]', *, positions: 'int', seq_len: 'int | None' = None, drop_zero: 'bool' = True) -> 'list[Batch]'
+  collate: def kilearn_run.rl.trainer.collate(rows: 'Sequence[Row]', *, seq_len: 'int | None' = None) -> 'Batch'
+  load_init_adapter: def kilearn_run.run.state.load_init_adapter(model, adapter_dir: 'str | Path', base_manifest: 'Mapping', params) -> 'dict'
+  pack: def kilearn_run.rl.trainer.pack(rows: 'Sequence[Row]', *, positions: 'int', seq_len: 'int | None' = None, drop_zero: 'bool' = True) -> 'list[Batch]'
 
 module kilearn_run.stages.rows
   COUNTS: tuple = ('calls', 'policy', 'not_policy', 'merged', 'missing', 'mismatch', 'nonfinite', 'usage_mismatch', 'version_mismatch', 'sampling_mismatch', 'length_finish', 'routing_valid', 'routing_missing', 'routing_mismatch', 'routing_split', 'truncated', 'truncated_active', 'captured', 'expected', 'active', 'count_mismatch')
-  RoundRows: class kilearn_run.stages.rows.RoundRows(object)(rows: 'list[Row]', counts: 'dict' = <factory>) -> None
-  Row: class kilearn_run.stages.rows.Row(object)(ids: 'list[int]', sampled: 'list[bool]', sampler_logprobs: 'list[float]', group: 'str', reward: 'float', episode: 'int', advantage: 'float' = 0.0, routing: 'Any' = None, calls: 'list[int]' = <factory>, truncated: 'bool' = False, finishes: 'list[str]' = <factory>) -> None
+  RoundRows: class kilearn_run.rl.rows.RoundRows(object)(rows: 'list[Row]', counts: 'dict' = <factory>) -> None
+  Row: class kilearn_run.rl.rows.Row(object)(ids: 'list[int]', sampled: 'list[bool]', sampler_logprobs: 'list[float]', group: 'str', reward: 'float', episode: 'int', advantage: 'float' = 0.0, routing: 'Any' = None, calls: 'list[int]' = <factory>, truncated: 'bool' = False, finishes: 'list[str]' = <factory>) -> None
     .active: property
-  episode_rows: def kilearn_run.stages.rows.episode_rows(calls: 'Sequence[Call]', *, group: 'str', reward: 'float', episode: 'int', max_len: 'int' = 24576, routing: 'bool' = False, model: 'str | None' = None, version: 'str | None' = None, sampling: 'Mapping[str, Any] | None' = None, counts: 'dict | None' = None) -> 'list[Row]'
+  episode_rows: def kilearn_run.rl.rows.episode_rows(calls: 'Sequence[Call]', *, group: 'str', reward: 'float', episode: 'int', max_len: 'int' = 24576, routing: 'bool' = False, model: 'str | None' = None, version: 'str | None' = None, sampling: 'Mapping[str, Any] | None' = None, counts: 'dict | None' = None) -> 'list[Row]'
 
 module kilearn_run.testing
   VALID: dict

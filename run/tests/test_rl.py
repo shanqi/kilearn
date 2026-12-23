@@ -1,4 +1,4 @@
-"""T0: one policy step on rollouts (`kilearn_run.stages.rollout`): rows collated and packed into kilearn batches, and the
+"""T0: one policy step on rollouts (`kilearn_run.rl.trainer`): rows collated and packed into kilearn batches, and the
 trainer's update, warm step and starting adapter on kilearn's tiny model (CPU). Moved from a downstream project (their
 names are kept); turning a rollout system's records into rows stays there."""
 
@@ -13,7 +13,7 @@ import torch
 
 from kilearn_run import recipe as rc
 from kilearn_run.device import backend_for
-from kilearn_run.stages import rollout as rl
+from kilearn_run.rl import trainer as rl
 from kilearn_run.testing import adapter_recipe
 
 pytestmark = pytest.mark.t0
@@ -767,19 +767,57 @@ def test_on_two_replicas_a_refused_round_and_a_replica_that_fails_midway_move_no
         backend.close()
 
 
-def test_a_stage_builds_on_the_train_state_not_on_the_sft_runner():
-    """The RL trainer writes the train state the runner writes (kilearn_run.run.state) and imports nothing of the SFT
-    runner that drives a recipe (kilearn_run.run.runner), at its top or inside a function."""
+def _imported(path: Path) -> set[str]:
+    """Every module a file imports, at its top or inside a function, and each `from` import's module.name."""
     import ast
 
+    named: set[str] = set()
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        if isinstance(node, ast.ImportFrom):
+            named |= {node.module or ""} | {f"{node.module}.{a.name}" for a in node.names}
+        elif isinstance(node, ast.Import):
+            named |= {a.name for a in node.names}
+    return named
+
+
+def test_the_rl_trainer_builds_on_the_train_state_not_on_the_sft_runner():
+    """The RL trainer (kilearn_run.rl.trainer) writes the train state the runner writes (kilearn_run.run.state) and
+    imports nothing of the SFT runner that drives a recipe (kilearn_run.run.runner), at its top or inside a function;
+    nor does any other RL module, or the re-exports left at kilearn_run.stages. The other way round, nothing in
+    kilearn_run.run imports RL: the adapter a run resumes from is loaded by kilearn_run.run.state."""
+    import kilearn_run.rl
+    import kilearn_run.run
     import kilearn_run.stages
 
-    for path in sorted(Path(kilearn_run.stages.__file__).parent.glob("*.py")):
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-            if isinstance(node, ast.ImportFrom):
-                named = [node.module or ""] + [f"{node.module}.{a.name}" for a in node.names]
-            elif isinstance(node, ast.Import):
-                named = [a.name for a in node.names]
-            else:
-                continue
-            assert "kilearn_run.run.runner" not in named, f"{path.name} imports the runner"
+    rl_files = [p for package in (kilearn_run.rl, kilearn_run.stages)
+                for p in sorted(Path(package.__file__).parent.glob("*.py"))]
+    found = {f"{p.parent.name}/{p.name}" for p in rl_files}
+    assert {"rl/trainer.py", "rl/rows.py", "stages/rollout.py", "stages/rows.py"} <= found  # the globs found them
+    for path in rl_files:
+        assert "kilearn_run.run.runner" not in _imported(path), f"{path.name} imports the runner"
+    run_files = sorted(Path(kilearn_run.run.__file__).parent.glob("*.py"))
+    assert "runner.py" in [p.name for p in run_files]
+    for path in run_files:
+        rl = sorted(n for n in _imported(path) if n.startswith(("kilearn_run.rl", "kilearn_run.stages")))
+        assert not rl, f"run/{path.name} imports {rl}"
+
+
+def test_the_old_stages_paths_import_the_same_objects_as_rl():
+    """The trainer and the rows moved from kilearn_run.stages to kilearn_run.rl. The old modules stay, as re-exports
+    (not aliases of the new modules), of every name their __all__ listed, as the same objects: code and type checks
+    written against the old paths still work."""
+    from kilearn_run.rl import rows, trainer
+    from kilearn_run.run import state
+    from kilearn_run.stages import rollout as old_rollout
+    from kilearn_run.stages import rows as old_rows
+
+    for name in ("RLTrainer", "RoundUpdate", "WholeRound", "load_init_adapter", "Row", "RoundRows"):
+        assert getattr(old_rollout, name) is getattr(trainer, name), name
+    assert trainer.Row is rows.Row and trainer.RoundRows is rows.RoundRows
+    assert trainer.load_init_adapter is state.load_init_adapter
+    assert old_rollout.__all__ == ["ADV", "RLTrainer", "RoundRows", "RoundUpdate", "Row", "SLP", "WholeRound",
+                                   "collate", "load_init_adapter", "pack"]
+    assert old_rows.__all__ == ["COUNTS", "RoundRows", "Row", "episode_rows"]
+    for old, new in ((old_rollout, trainer), (old_rows, rows)):
+        assert old is not new and old.__name__.startswith("kilearn_run.stages.")
+        assert [n for n in old.__all__ if getattr(old, n) is not getattr(new, n)] == []

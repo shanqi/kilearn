@@ -1,4 +1,4 @@
-"""T0: an episode's recorded calls as training rows (`kilearn_run.stages.rows.episode_rows`)."""
+"""T0: an episode's recorded calls as training rows (`kilearn_run.rl.rows.episode_rows`)."""
 
 from __future__ import annotations
 
@@ -8,8 +8,8 @@ import sys
 import numpy as np
 import pytest
 
+from kilearn_run.rl.rows import episode_rows
 from kilearn_run.serve import Call, routed
-from kilearn_run.stages.rows import episode_rows
 
 pytestmark = pytest.mark.t0
 
@@ -128,7 +128,9 @@ def test_routing_missing_short_or_never_written_is_refused():
         assert rows == [] and counts[counter] == 1
 
 
-def test_rows_import_no_torch():
-    code = "import sys, kilearn_run.stages.rows; print('torch' in sys.modules)"
+@pytest.mark.parametrize("module", ["kilearn_run.rl.rows", "kilearn_run.stages.rows"])
+def test_rows_import_no_torch(module):
+    """The rows, and the re-export at their old path, load no torch: a sampling node need not have it."""
+    code = f"import sys, {module}; print('torch' in sys.modules)"
     assert subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
                           check=True).stdout.strip() == "False"

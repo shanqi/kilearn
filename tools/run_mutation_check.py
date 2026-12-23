@@ -49,7 +49,8 @@ SCHEDULE, VERDICT = "kilearn_run/run/schedule.py", "kilearn_run/run/convergence.
 COMPILED, CHECKS, STREAM = "kilearn_run/data/compiled.py", "kilearn_run/data/checks.py", "kilearn_run/data/stream.py"
 SOURCES, SITE = "kilearn_run/sources/__init__.py", "kilearn_run/site.py"
 REPLICATED_INIT = "kilearn_run/device/replicated.py"
-RUNNER, SIGNALS, ROLLOUT = "kilearn_run/run/runner.py", "kilearn_run/signals.py", "kilearn_run/stages/rollout.py"
+RUNNER, SIGNALS, ROLLOUT = "kilearn_run/run/runner.py", "kilearn_run/signals.py", "kilearn_run/rl/trainer.py"
+ROWS = "kilearn_run/rl/rows.py"
 STATE = "kilearn_run/run/state.py"
 DASHBOARD = "kilearn_run/run/dashboard.py"
 FETCH, RELEASE = "kilearn_run/hub/fetch.py", "kilearn_run/hub/release.py"
@@ -685,19 +686,19 @@ MUTATIONS = [
     ('routed: a table that repeats an expert in a row is taken as distinct', 'kilearn_run/serve/routed.py',
      '    return bool((ordered[..., 1:] != ordered[..., :-1]).all())',
      '    return True'),
-    ('rows: a call cut at its length limit is not counted', 'kilearn_run/stages/rows.py',
+    ('rows: a call cut at its length limit is not counted', ROWS,
      '    if call.finish == "length":',
      '    if False:'),
-    ('rows: a call whose usage disagrees with its tokens trains', 'kilearn_run/stages/rows.py',
+    ('rows: a call whose usage disagrees with its tokens trains', ROWS,
      '    if any(_int(u.get(k)) and u[k] != n for k, n in (("prompt_tokens", len(prompt)),',
      '    if False and any(_int(u.get(k)) and u[k] != n for k, n in (("prompt_tokens", len(prompt)),'),
-    ('rows: a call that does not extend the row is merged into it', 'kilearn_run/stages/rows.py',
+    ('rows: a call that does not extend the row is merged into it', ROWS,
      '        extends = current is not None and prompt[: len(current.ids)] == current.ids and total <= max_len',
      '        extends = current is not None and total <= max_len'),
-    ('rows: calls whose routing disagrees are merged', 'kilearn_run/stages/rows.py',
+    ('rows: calls whose routing disagrees are merged', ROWS,
      '            if not _routing_agrees(table, current.routing, len(current.ids) - 1):',
      '            if False:'),
-    ('rows: a call sampled from another policy version trains', 'kilearn_run/stages/rows.py',
+    ('rows: a call sampled from another policy version trains', ROWS,
      '            (version and call.version and call.version != version):',
      '            False:'),
     ('groups: routing left out is never judged for the step', 'kilearn_run/rl/groups.py',
@@ -725,7 +726,7 @@ MUTATIONS = [
     ('rounds: a round refused midway keeps what it added', 'kilearn_run/rl/training.py',
      '            update.discard()',
      '            pass'),
-    ("rollout: a round's update is stepped on its whole rows, not made part by part", 'kilearn_run/stages/rollout.py',
+    ("rollout: a round's update is stepped on its whole rows, not made part by part", ROLLOUT,
      '        if self.aggregation in ("token", "sequence") and getattr(self.backend, "streams", False):',
      '        if False:'),
     ('rounds: a refused round is not marked', 'kilearn_run/rl/training.py',
@@ -752,13 +753,13 @@ MUTATIONS = [
     ("rounds: a round with nothing to learn from makes its later updates", 'kilearn_run/rl/training.py',
      '        if updates > 1 and "skipped" not in rec:',
      '        if updates > 1:'),
-    ('rollout: an ungated update calibrates the gate', 'kilearn_run/stages/rollout.py',
+    ('rollout: an ungated update calibrates the gate', ROLLOUT,
      '        if gated and self.gate is not None and self.gate.multiple is not None:',
      '        if self.gate is not None and self.gate.multiple is not None:'),
-    ('rollout: an ungated part-by-part update keeps the gate', 'kilearn_run/stages/rollout.py',
+    ('rollout: an ungated part-by-part update keeps the gate', ROLLOUT,
      '        self.gate = trainer.gate if self.gated else None',
      '        self.gate = trainer.gate'),
-    ('rollout: an ungated step keeps the gate', 'kilearn_run/stages/rollout.py',
+    ('rollout: an ungated step keeps the gate', ROLLOUT,
      '        gate = self.gate if gated else None',
      '        gate = self.gate'),
     ('groups: a grader that raises ends the step', 'kilearn_run/rl/groups.py',
