@@ -45,7 +45,10 @@ _MONTH_DAY = re.compile(
     r"aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\s+\d{1,2}(?:st|nd|rd|th)?\b", re.I)
 _CURRENCY = re.compile(r"\$\d[\d,]*(?:\.\d+)?\b")
 _TIME = re.compile(r"\b\d{1,2}(?::\d{2})?\s*(?:am|pm)\b", re.I)
-_QUOTED = re.compile(r"(['\"])(?:\\.|(?!\1).){1,120}\1")
+# A quoted span: a backslash in it always starts an escape (`\\.`), never a character of its own. When it could be
+# either, a quote followed by a run of backslashes and no closing quote was tried every way the run splits:
+# exponential in the run's length (about 1.6 times longer per backslash).
+_QUOTED = re.compile(r"(['\"])(?:\\.|(?!\1)[^\\\n]){1,120}\1")
 _NUM = re.compile(r"\b\d+(?::\d+)?(?:\.\d+)?\b")
 # Title-case spans of two words or more not at a sentence's start ("Wren Halloway", "San Francisco"), and single ones.
 _PROPER_SPAN = re.compile(r"(?<=[a-z0-9,(\s—–-])([A-Z][a-zA-Z0-9'&-]+(?:\s+(?:&\s+)?[A-Z][a-zA-Z0-9'&-]+)+)")
