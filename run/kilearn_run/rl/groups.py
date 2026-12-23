@@ -50,8 +50,8 @@ from pathlib import Path
 from typing import Any, Callable, Protocol, Sequence
 
 from kilearn_run.envs import Environment, Episode, Grade
+from kilearn_run.rl.rows import Row, episode_rows
 from kilearn_run.serve import Policy
-from kilearn_run.stages.rows import Row, episode_rows
 
 __all__ = ["Curriculum", "Group", "GroupSampler", "Signal", "StepTries", "Try", "attempt", "described", "drgrpo",
            "failing_reward", "failure_sample", "task_seed"]

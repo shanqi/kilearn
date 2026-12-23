@@ -8,8 +8,8 @@ import sys
 import numpy as np
 import pytest
 
+from kilearn_run.rl.rows import episode_rows
 from kilearn_run.serve import Call, routed
-from kilearn_run.stages.rows import episode_rows
 
 pytestmark = pytest.mark.t0
 

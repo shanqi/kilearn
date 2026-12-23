@@ -22,7 +22,7 @@ from kilearn_run.rl.parts import RoundParts
 from kilearn_run.rl.resume import (RUN_SCHEMA, _differ, _environment, _last_trained, _plain, _record_run, _resume_dir,
                                    _settings, _wait_ended)
 from kilearn_run.rl.rounds import peft_publisher
-from kilearn_run.stages.rows import RoundRows, Row
+from kilearn_run.rl.rows import RoundRows, Row
 
 if TYPE_CHECKING:  # hints only: both import torch, which this side's module does not
     from kilearn.signals import PolicyGradient

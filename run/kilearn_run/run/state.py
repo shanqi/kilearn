@@ -26,7 +26,7 @@ from kilearn_run.hashing import sha256_file
 if TYPE_CHECKING:
     from kilearn_run.device import Session
 
-__all__ = ["adapter_masters", "load_train_state", "save_train_state", "train_state"]
+__all__ = ["adapter_masters", "load_init_adapter", "load_train_state", "save_train_state", "train_state"]
 
 SIDECAR = "train_state.pt"
 
@@ -68,3 +68,37 @@ def load_train_state(checkpoint_dir: str | Path) -> dict:
     if sidecar.exists():
         return torch.load(sidecar, map_location="cpu", weights_only=True)
     return ck.load_train_state(checkpoint_dir / "artifact")
+
+
+def load_init_adapter(model, adapter_dir: str | Path, base_manifest: Mapping, params) -> dict:
+    """Start from a saved adapter (a run that continues an earlier adapter): copy its LoRA tensors into the adapter the
+    session already made, in place, so the optimizer keeps its parameters. kilearn verifies the artifact (files, config
+    hash, every tensor, fingerprint); this refuses a different base, rank, alpha, target set or tensor set, so the
+    served round-0 adapter is exactly the given one. Returns a short record of what was loaded."""
+    from kilearn import adapters as ka
+
+    manifest, stored = ka.verify(adapter_dir)
+    if manifest["kind"] != "adapter":
+        raise ValueError(f"{adapter_dir} is a {manifest['kind']}, not an adapter")
+    info = manifest["adapter"]
+    if info["base_compat_key"] != base_manifest["digest"]:
+        raise ValueError(f"adapter was trained on base {info['base_compat_key'][:12]}, not {base_manifest['digest'][:12]}")
+    if info.get("overrides"):
+        raise ValueError("an adapter with per-module rank overrides cannot start an RL run")
+    want = (int(params.rank), float(params.alpha), sorted(params.targets))
+    got = (int(info["rank"]), float(info["alpha"]), sorted(info["targets"]))
+    if want != got:
+        raise ValueError(f"adapter rank/alpha/targets {got} differ from the recipe's {want}")
+    live = ka.adapter_state(model)
+    tensors = {n.removeprefix(ka.PEFT_PREFIX): t for n, t in stored.items()}
+    if set(tensors) != set(live):
+        missing, extra = sorted(set(live) - set(tensors))[:3], sorted(set(tensors) - set(live))[:3]
+        raise ValueError(f"adapter tensors differ from the session's: missing {missing}, unexpected {extra}")
+    for n, t in tensors.items():
+        if tuple(t.shape) != tuple(live[n].shape):
+            raise ValueError(f"{n}: shape {tuple(t.shape)} != {tuple(live[n].shape)}")
+    with torch.no_grad():
+        for n, t in tensors.items():
+            live[n].copy_(t.to(device=live[n].device, dtype=live[n].dtype))
+    return {"adapter": str(adapter_dir), "tensors": len(tensors), "step": manifest.get("step"),
+            "base": info["base_compat_key"][:16]}

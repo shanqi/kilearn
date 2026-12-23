@@ -42,10 +42,10 @@ from kilearn_run.envs import Episode, Grade
 from kilearn_run.rl import rounds as rd
 from kilearn_run.rl.curriculum import Curriculum
 from kilearn_run.rl.groups import GroupSampler
+from kilearn_run.rl.rows import RoundRows
+from kilearn_run.rl.trainer import RLTrainer, load_init_adapter
 from kilearn_run.serve import Call, chat
 from kilearn_run.serve.vllm import Server
-from kilearn_run.stages.rollout import RLTrainer, load_init_adapter
-from kilearn_run.stages.rows import RoundRows
 
 __all__ = ["FakeServer", "FakeTrainer", "FakeUpdate", "LocalServer", "Refused", "ScriptedTask", "WordTask",
            "WordsRun", "both_sides", "fake_adapter", "reachable_words", "scripted_env", "scripted_rollouts",

@@ -24,8 +24,8 @@ from kilearn_run.envs import Episode
 from kilearn_run.rl import rounds as rd
 from kilearn_run.rl.curriculum import Curriculum
 from kilearn_run.rl.groups import GroupSampler
+from kilearn_run.rl.rows import RoundRows, Row
 from kilearn_run.serve import Call
-from kilearn_run.stages.rows import RoundRows, Row
 from kilearn_run.testing.rl import (FakeServer, FakeTrainer, Refused, ScriptedTask, WordsRun, both_sides, fake_adapter,
                                     scripted_env, scripted_rollouts, words_recipe)
 
@@ -338,7 +338,7 @@ def test_an_ungated_update_leaves_the_gate_as_it_was():
     update, whose mismatch is the trainer's own move) neither calibrates the gate nor fails in its calibration,
     which refuses a step that would not have passed."""
     from kilearn import signals as ks
-    from kilearn_run.stages.rollout import RLTrainer
+    from kilearn_run.rl.trainer import RLTrainer
 
     t = RLTrainer.__new__(RLTrainer)  # _made only: no model
     t.steps, t.kl, t.gate = 0, None, ks.MismatchGate()
@@ -1753,7 +1753,7 @@ def test_every_trainer_the_tests_run_has_what_train_rounds_calls(pg_kind, tmp_pa
     model run: FakeTrainer and its FakeUpdate. RLTrainer also has every member read only where a trainer has it
     (StatefulTrainer, TrainerDetails); FakeTrainer has none, so the runs on it take the paths without them."""
     from kilearn_run.device import backend_for
-    from kilearn_run.stages.rollout import RLTrainer, RoundUpdate, WholeRound
+    from kilearn_run.rl.trainer import RLTrainer, RoundUpdate, WholeRound
 
     trainer = RLTrainer(words_recipe(tmp_path, word_tokenizer, base=tiny_base), backend_for("torch:cpu"),
                         records_dir=tiny_records)
@@ -2102,7 +2102,7 @@ def test_a_trainer_resumed_on_a_bf16_base_makes_the_steps_it_would_have_made(pg_
     import torch
     from kilearn import adapters as ka
     from kilearn_run.device import backend_for
-    from kilearn_run.stages.rollout import RLTrainer
+    from kilearn_run.rl.trainer import RLTrainer
 
     recipe = words_recipe(tmp_path, word_tokenizer)  # on a base held in bf16
     rng = random.Random(0)

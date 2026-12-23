@@ -13,7 +13,7 @@ import torch
 
 from kilearn_run import recipe as rc
 from kilearn_run.device import backend_for
-from kilearn_run.stages import rollout as rl
+from kilearn_run.rl import trainer as rl
 from kilearn_run.testing import adapter_recipe
 
 pytestmark = pytest.mark.t0

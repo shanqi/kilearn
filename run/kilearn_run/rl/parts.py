@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from kilearn_run.rl.folder import Folder
-from kilearn_run.stages.rows import Row
+from kilearn_run.rl.rows import Row
 
 __all__ = ["RoundParts", "read_part", "read_rows", "read_tasks", "write_part", "write_rows"]
 
