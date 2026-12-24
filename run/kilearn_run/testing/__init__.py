@@ -11,8 +11,8 @@ tests may use them too; nothing at run time does.
 - `admit` and `admitter`: admission through kilearn's `onboard.require` and a folder of support records, under a
   recipe's policy; what a site's `admission` gives a backend (a partial of a module-level function, which pickles
   for replicas).
-- `isolated_signal_kinds`: the signal kinds a recipe may name as they are, back after the block (the seams beside
-  `kilearn.testing.patched`).
+- `isolated_signal_kinds` and `isolated_environments`: the signal kinds a recipe may name, and the environments a run
+  may name, as they are, back after the block (the seams beside `kilearn.testing.patched`).
 
 `kilearn_run.testing.rl` holds the RL tests' harness. `WordsRun` runs both sides of a whole run on the tiny model
 (kilearn's trainer on the CPU, a device or replicas; a vLLM stand-in; the toy `words_env`). Fakes of a run's parts
@@ -28,8 +28,8 @@ from pathlib import Path
 
 import torch
 
-__all__ = ["VALID", "adapter_recipe", "admit", "admitter", "bf16_base", "copy_task", "isolated_signal_kinds",
-           "recorded_ranks", "variant"]
+__all__ = ["VALID", "adapter_recipe", "admit", "admitter", "bf16_base", "copy_task", "isolated_environments",
+           "isolated_signal_kinds", "recorded_ranks", "variant"]
 
 
 VALID = {
@@ -176,3 +176,13 @@ def isolated_signal_kinds():
     # register_signal_kind rebinds SIGNAL_KINDS: patched to itself, every binding of it is put back after the block
     with restored(rc._SIGNAL_KINDS, rc._TRAINS_ON), patched(rc, SIGNAL_KINDS=rc.SIGNAL_KINDS):
         yield
+
+
+def isolated_environments():
+    """The environments a run may name (`envs.register`), and who added which, as they are now, back in place after
+    the block: an environment the block registers lasts for the block, not for the process."""
+    from kilearn.testing import restored
+
+    from kilearn_run import envs
+
+    return restored(envs.ENVIRONMENTS, envs._BY)

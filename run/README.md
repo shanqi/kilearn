@@ -284,8 +284,9 @@ the backend is built, and say so to the runner (`Runner(global_rng=)`, `Runner.c
 what (`global_rng`); two runs of one recipe then save the same RNG state.
 
 `kilearn_run.testing` holds the helpers kilearn-run's own tests share (a valid recipe and its variants, the copy task, a
-bf16 base, an admission through gated support records, the signal kinds put back after a block with
-`isolated_signal_kinds`); it is part of the package, as `kilearn.testing` is of kilearn's.
+bf16 base, an admission through gated support records, the signal kinds and the environments put back after a block
+with `isolated_signal_kinds` and `isolated_environments`); it is part of the package, as `kilearn.testing` is of
+kilearn's.
 
 ## RL (`kilearn_run.rl`)
 

@@ -660,6 +660,9 @@ module kilearn_cloud
   providers: def kilearn_cloud.providers() -> 'dict'
   register_provider: def kilearn_cloud.register_provider(name: 'str', *, artifact_scheme: 'str', by: 'str') -> 'None'
 
+module kilearn_cloud.testing
+  isolated_providers: def kilearn_cloud.testing.isolated_providers()
+
 module kilearn_run
 
 module kilearn_run.cli
@@ -1537,6 +1540,7 @@ module kilearn_run.testing
   admitter: def kilearn_run.testing.admitter(policy: 'str', records: 'Path') -> 'functools.partial'
   bf16_base: def kilearn_run.testing.bf16_base(tmp_path, word_tokenizer) -> 'Path'
   copy_task: def kilearn_run.testing.copy_task(n: 'int', split: 'str', seed: 'int')
+  isolated_environments: def kilearn_run.testing.isolated_environments()
   isolated_signal_kinds: def kilearn_run.testing.isolated_signal_kinds()
   recorded_ranks: def kilearn_run.testing.recorded_ranks(info, names)
   variant: def kilearn_run.testing.variant(**changes) -> 'dict'
