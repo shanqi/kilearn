@@ -89,6 +89,10 @@ checking anything. So a test changes what kilearn reads through a named seam in 
   `isolated_contracts`; kilearn-run's `isolated_signal_kinds`).
 - **A test that asserts something never runs**, by patching it to raise, also shows that the patch fires where it must.
 
+kilearn-run's environments and kilearn-cloud's providers have registry seams of their own too:
+`kilearn_run.testing.isolated_environments` and `kilearn_cloud.testing.isolated_providers`. kilearn-cloud does not
+depend on kilearn, so its seam has its own copy of `restored`.
+
 `monkeypatch.setitem` on a registry's own dict reaches every reader already, and so does a setting read through its
 package when it is used (`w2.DENSE_BLOCK`). What belongs to the process (`sys.argv`, `sys.path`, `torch.load`) is
 patched as before. Older tests that patch module globals are converted as their files are next touched.

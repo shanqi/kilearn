@@ -9,15 +9,23 @@ import pytest
 
 import kilearn_cloud
 from kilearn_cloud import ContractError, ExecutionRequest, TargetSpec, TrainingSpec, providers, register_provider
+from kilearn_cloud.testing import isolated_providers
 
 EXAMPLES = files("kilearn_cloud").joinpath("examples")
 
 
+OWN = {"local": {"artifact_scheme": "file", "by": "kilearn_cloud"},
+       "s3": {"artifact_scheme": "s3", "by": "kilearn_cloud"},
+       "gs": {"artifact_scheme": "gs", "by": "kilearn_cloud"}}
+
+
 @pytest.fixture(autouse=True)
-def clean_registry(monkeypatch):
-    """Each test starts from kilearn_cloud's own three providers and leaves no registration behind."""
-    monkeypatch.setattr(kilearn_cloud, "_PROVIDERS", dict(kilearn_cloud._PROVIDERS))
-    monkeypatch.setattr(kilearn_cloud, "_REGISTERED_PROVIDERS", {})
+def clean_registry():
+    """Each test starts from kilearn_cloud's own three providers and leaves no registration behind. Nothing registers
+    one at import, so the start is checked, not made: a registration left by any other test fails here."""
+    assert providers() == OWN
+    with isolated_providers():
+        yield
 
 
 def example(name):
@@ -39,10 +47,23 @@ def request(target_value):
 
 
 def test_kilearn_cloud_declares_three_providers_and_exports_the_registry():
-    assert providers() == {"local": {"artifact_scheme": "file", "by": "kilearn_cloud"},
-                           "s3": {"artifact_scheme": "s3", "by": "kilearn_cloud"},
-                           "gs": {"artifact_scheme": "gs", "by": "kilearn_cloud"}}
+    assert providers() == OWN
     assert {"providers", "register_provider"} <= set(kilearn_cloud.__all__)
+
+
+def test_a_provider_registered_inside_the_seam_is_gone_after_it():
+    """`kilearn_cloud.testing.isolated_providers`: after the block both tables are the same objects with what they
+    held, and a target naming the provider is refused again."""
+    tables = (kilearn_cloud._PROVIDERS, kilearn_cloud._REGISTERED_PROVIDERS)
+    value = target("seam-cloud", "s3://example-bucket/artifacts")
+    with isolated_providers():
+        register_provider("seam-cloud", artifact_scheme="s3", by="tests/2026-12-24")
+        assert providers()["seam-cloud"] == {"artifact_scheme": "s3", "by": "tests/2026-12-24"}
+        TargetSpec(value)
+    assert kilearn_cloud._PROVIDERS is tables[0] and kilearn_cloud._REGISTERED_PROVIDERS is tables[1]  # in place
+    assert providers() == OWN
+    with pytest.raises(ContractError, match="provider is not declared"):
+        TargetSpec(value)
 
 
 def test_the_declared_providers_keep_working_with_unchanged_identities():
@@ -131,6 +152,7 @@ def test_negative_control_a_registered_provider_keeps_its_artifact_scheme():
 ])
 def test_negative_control_a_registered_provider_is_held_to_the_cloud_rules(field, value):
     register_provider("example-cloud", artifact_scheme="s3", by="tests/2026-12-05")
+    TargetSpec(target("example-cloud", "s3://example-bucket/artifacts"))  # accepted: the field alone is refused below
     changed = target("example-cloud", "s3://example-bucket/artifacts")
     changed[field] = value
     with pytest.raises(ContractError):

@@ -64,7 +64,8 @@ and refuses exactly what `s3` does, and only its name, and so its target identit
 declares is never redefined, a registered name cannot be registered again differently, and a target naming an
 undeclared provider is refused as before. The wire schema checks only the name's form (lowercase letters, digits
 and hyphens); which names are declared is a semantic check of this process. Registering changes no identity: a
-target's digest is its own canonical bytes.
+target's digest is its own canonical bytes. A test that registers a provider does it inside
+`kilearn_cloud.testing.isolated_providers()`, which puts the providers back as they were after the block.
 
 ## Identity boundaries
 

@@ -15,6 +15,7 @@ import pytest
 
 from kilearn_run import envs, serve
 from kilearn_run.envs import toy_tools
+from kilearn_run.testing import isolated_environments
 
 pytestmark = pytest.mark.t0
 
@@ -102,20 +103,36 @@ def test_register_refuses_a_module_missing_a_name_and_a_taken_name():
         envs.environment("nope")
 
 
-def test_a_project_registers_its_own(monkeypatch):
-    monkeypatch.setattr(envs, "ENVIRONMENTS", dict(envs.ENVIRONMENTS))
-    monkeypatch.setattr(envs, "_BY", dict(envs._BY))
+def test_a_project_registers_its_own():
     mine = types.ModuleType("mine")
     for name in envs.REQUIRED:
         setattr(mine, name, getattr(toy_tools, name))
     mine.NAME = "mine"
-    envs.register(mine, by="proj")
-    assert envs.registered()["mine"] == "proj" and envs.environment("mine") is mine
-    other = types.ModuleType("other")
+    with isolated_environments():
+        envs.register(mine, by="proj")
+        assert envs.registered()["mine"] == "proj" and envs.environment("mine") is mine
+        other = types.ModuleType("other")
+        for name in envs.REQUIRED:
+            setattr(other, name, getattr(mine, name))
+        with pytest.raises(ValueError, match="already registered by proj"):
+            envs.register(other, by="else")
+
+
+def test_an_environment_registered_inside_the_seam_is_gone_after_it():
+    """`kilearn_run.testing.isolated_environments`: after the block the tables are the same objects with what they
+    held, and the environment's name is unknown again."""
+    tables, before = (envs.ENVIRONMENTS, envs._BY), envs.registered()
+    seam = types.ModuleType("seam")
     for name in envs.REQUIRED:
-        setattr(other, name, getattr(mine, name))
-    with pytest.raises(ValueError, match="already registered by proj"):
-        envs.register(other, by="else")
+        setattr(seam, name, getattr(toy_tools, name))
+    seam.NAME = "seam"
+    with isolated_environments():
+        envs.register(seam, by="proj")
+        assert envs.registered()["seam"] == "proj" and envs.environment("seam") is seam
+    assert envs.ENVIRONMENTS is tables[0] and envs._BY is tables[1]  # in place
+    assert envs.registered() == before and envs.environment("toy-tools") is toy_tools
+    with pytest.raises(KeyError, match="unknown environment 'seam'"):
+        envs.environment("seam")
 
 
 # -- the example's tasks
