@@ -34,7 +34,7 @@ What `make test` should report:
 |---|---|
 | Mac with MPS | every test passes, apart from skips (cases for hardware the machine lacks) and deselected tests (the other support records' gate re-runs, which `make records` runs), in about 16 to 18 minutes |
 | Linux without a GPU | the same tests; MPS cases skip too, as do the locale cases for locales the machine lacks (on GitHub's runners, eight parts of 4 to 10 minutes each, by the runner's processor) |
-| GitHub Actions (`.github/workflows/t0.yml`) | the same suite on Linux CPU: Python 3.13 from the checkout on every push to `main` and every pull request, and the built wheels on Python 3.12 from a neutral directory on every push to `main`, every manual (batch) run and every pull request that changes what the packages ship, each as eight parts in parallel jobs (`--part 1/8` to `--part 8/8`, placed by `tools/t0_parts.json`); each test step under the twenty-minute budget |
+| GitHub Actions (`.github/workflows/t0.yml`) | the same suite on Linux CPU: Python 3.12, the oldest supported, from the checkout on every push to `main` and every pull request, and the built wheels on Python 3.13 from a neutral directory on every push to `main`, every manual (batch) run and every pull request that changes what the packages ship, each as eight parts in parallel jobs (`--part 1/8` to `--part 8/8`, placed by `tools/t0_parts.json`); each test step under the twenty-minute budget |
 | Anything else | A failure is a finding. Do not "fix" the test; read the message — it names the contract it protects. |
 
 Then, once:
@@ -140,7 +140,7 @@ PY
 ```
 
 Push, and the T0 workflow runs the suite again on Linux without a GPU (`docs/BUILD.md`, "Continuous integration").
-A pull request runs it on Python 3.13 from the checkout; the built wheels, on Python 3.12, run on every push to
+A pull request runs it on Python 3.12 from the checkout; the built wheels, on Python 3.13, run on every push to
 `main`, on a manual run (`gh workflow run t0.yml --ref <branch>`), and on a pull request that changes what the
 packages ship (`tools/what_ships.py` decides); any other pull request that changes test files runs just those files
 against the wheels. A red run on `main` is the first thing to fix.

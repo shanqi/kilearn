@@ -1,9 +1,10 @@
 # The T0 tier (testing design §2): every push to main and every pull request, CPU only, deterministic,
-# no network once installed, under twenty minutes. Two jobs cover the two ways the packages are installed and the
-# two Python versions the project supports:
+# no network once installed, under twenty minutes. Two jobs cover the two ways the packages are installed, on two of
+# the Python versions the project supports (3.12 to 3.14):
 #
-#   suite     the developer's path — Python 3.13, editable installs from the checkout, `make test` from the root
-#   packages  the shipped path — Python 3.12 (the oldest supported), built wheels installed into a clean
+#   suite     the developer's path — Python 3.12, the oldest supported, so every pull request runs the whole suite
+#             on it; editable installs from the checkout, `make test` from the root
+#   packages  the shipped path — Python 3.13, the maintainer's, built wheels installed into a clean
 #             interpreter, the three suites run from a neutral directory with every import, and every read of a
 #             package's file, required to come from the installed wheel (the checkout's package sources are
 #             forbidden roots)
@@ -90,7 +91,7 @@ jobs:
           python3 tools/what_ships.py < changes.txt | tee -a "$GITHUB_OUTPUT"
 
   suite:
-    name: Root suite · Python 3.13 · editable · part ${{ matrix.half }} of 8
+    name: Root suite · Python 3.12 · editable · part ${{ matrix.half }} of 8
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
@@ -101,7 +102,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.13"
+          python-version: "3.12"
           cache: pip
           cache-dependency-path: |
             kilearn/pyproject.toml
@@ -133,7 +134,7 @@ jobs:
           retention-days: 30
 
   packages:
-    name: Built wheels · Python 3.12 · neutral directory · part ${{ matrix.half }} of 8
+    name: Built wheels · Python 3.13 · neutral directory · part ${{ matrix.half }} of 8
     needs: ships
     # Every part starts, and builds and tests the wheels when `ships` says so: every push and manual run, a pull
     # request when what ships changes. On any other pull request each part passes at once. The eight parts are
@@ -155,7 +156,7 @@ jobs:
       - if: needs.ships.outputs.ships == 'true'
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.12"
+          python-version: "3.13"
           cache: pip
           cache-dependency-path: |
             kilearn/pyproject.toml
@@ -191,7 +192,7 @@ jobs:
           retention-days: 30
 
   tests:
-    name: Changed test files · Python 3.12 · against the built wheels
+    name: Changed test files · Python 3.13 · against the built wheels
     needs: ships
     # A pull request that adds or changes test files and ships nothing else: just those files,
     # against the wheels, since a test can fail only there. With `packages` running, every test does already.
@@ -202,7 +203,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.12"
+          python-version: "3.13"
           cache: pip
           cache-dependency-path: |
             kilearn/pyproject.toml

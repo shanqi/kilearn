@@ -5,7 +5,7 @@
 
 prints `ships=true` or `ships=false` and `tests=<the test files it adds or changes>` (lines for $GITHUB_OUTPUT) and,
 on stderr, each reason. T0's `packages` job
-(the built wheels on Python 3.12) builds and tests them on every push to main and every manual run; on a pull request
+(the built wheels on Python 3.13) builds and tests them on every push to main and every manual run; on a pull request
 it does when this says the change touches what ships, so that a failure only the built wheels show cannot merge
 unseen (otherwise its parts pass without building, so the required checks still report). What
 ships changes when:

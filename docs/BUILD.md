@@ -101,14 +101,14 @@ package's path.
 | Job | Python | Install | Runs |
 |---|---|---|---|
 | `ships` | the runner's | none | `tools/what_ships.py` on a pull request's diff: whether `packages` runs, and which test files `tests` runs |
-| `tests` | 3.12 | the built wheels, as `packages` | `tools/verify_installation.py --require-wheels --file ...`: the pull request's test files, from a neutral directory |
+| `tests` | 3.13 | the built wheels, as `packages` | `tools/verify_installation.py --require-wheels --file ...`: the pull request's test files, from a neutral directory |
 
 The two that run every test:
 
 | Job | Python | Install | Runs |
 |---|---|---|---|
-| `suite`, parts 1 to 8 | 3.13 | editable, from the checkout | `make test` from the root with `--part 1/8` to `--part 8/8`, and `--durations=20` so the slowest cases are in the log |
-| `packages`, parts 1 to 8 | 3.12, the oldest supported | the built wheels with their `dev` extras, into a clean interpreter | `tools/verify_installation.py --require-wheels --part 1/8` to `8/8`: the three suites from a neutral directory, every import, and every read of a package's file, required to come from the installed wheel |
+| `suite`, parts 1 to 8 | 3.12, the oldest supported | editable, from the checkout | `make test` from the root with `--part 1/8` to `--part 8/8`, and `--durations=20` so the slowest cases are in the log |
+| `packages`, parts 1 to 8 | 3.13 | the built wheels with their `dev` extras, into a clean interpreter | `tools/verify_installation.py --require-wheels --part 1/8` to `8/8`: the three suites from a neutral directory, every import, and every read of a package's file, required to come from the installed wheel |
 
 A test file belongs to exactly one part, and which one is a function of the file's name within its suite
 ([`tools/t0_halves.py`](../tools/t0_halves.py)): the eight parts of a job together run every test of that install
