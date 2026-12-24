@@ -58,7 +58,12 @@ def overlap(draft: str, reply: str) -> float:
 
 
 def share_interval(per_person: Mapping[str, float], *, draws: int = 2000, seed: int = 0) -> tuple[float, float]:
-    """A 95% interval of the mean over people, resampling people with replacement (people weighted equally)."""
+    """A 95% interval of the mean over people, resampling people with replacement (people weighted equally).
+
+    One of three bootstraps, kept apart so the intervals already recorded stay comparable: this one draws
+    `random.Random(seed).choice` and takes the sorted means at int(0.025 B) and int(0.975 B) - 1;
+    `evals.stats.bootstrap` draws `randrange` and takes them at int(a (B - 1)); `run.convergence.paired_bootstrap`
+    draws numpy's `default_rng(seed).integers` and interpolates (`np.percentile`). Do not merge them."""
     values = list(per_person.values())
     if len(values) < 2:
         return (min(values), max(values)) if values else (0.0, 0.0)

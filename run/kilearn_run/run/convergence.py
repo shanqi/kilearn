@@ -14,7 +14,8 @@ Computed from the run folder alone, against numbers it names. Four checks:
   C3 health          every gradient norm finite, nothing quarantined, the learning rate followed its schedule, no
                      failure during training (a failure after the final checkpoint that `conclude` later resumed is a
                      failure of the conclusion, counted and printed apart: the training it judges had ended)
-  C4 task probe      (optional, when probe events exist) the paired interval of (after − before) excludes zero
+  C4 task probe      (optional, when probe events exist) the paired interval of (after − before) excludes zero;
+                     a before and an after are paired only when they drew the same items the same way
 
 Verdict: CONVERGING when C1–C3 pass; DIVERGING when the loss rises, a held-out loss is not finite or C3 fails; FLAT
 when nothing moved beyond noise; INCONCLUSIVE when there is too little to decide (fewer than MIN_STEPS steps, fewer
@@ -72,7 +73,12 @@ def mann_kendall_z(y: Sequence[float], max_points: int = 400) -> float | None:
 
 def paired_bootstrap(after: Sequence[float], before: Sequence[float], *, draws: int = BOOTSTRAP,
                      seed: int = SEED) -> dict:
-    """The mean of (after − before) with a 95% percentile bootstrap interval over the pairs."""
+    """The mean of (after − before) with a 95% percentile bootstrap interval over the pairs.
+
+    One of three bootstraps, kept apart so the C2 and C4 intervals runs have recorded stay comparable: this one
+    draws numpy's `default_rng(seed).integers` and interpolates its ends (`np.percentile`); `evals.stats.bootstrap`
+    draws `random.Random(seed).randrange` and takes the sorted means at int(a (B - 1)); `evals.text.share_interval`
+    draws `random.Random(seed).choice` and takes them at int(0.025 B) and int(0.975 B) - 1. Do not merge them."""
     if len(after) != len(before) or len(after) < 2:
         raise ValueError("paired samples of one length, at least two")
     diff = np.asarray(after, dtype=float) - np.asarray(before, dtype=float)
@@ -153,6 +159,8 @@ def task_probe(events: Sequence[Mapping]) -> dict | None:
     if not before or not after:
         return {"passed": None, "reason": "a probe needs a before and an after on the same items"}
     b, a = before[-1], after[-1]
+    if b.get("draw") != a.get("draw"):  # a probe's items are drawn one way or another (`probes.drawn`)
+        return {"passed": None, "reason": "before and after drew their items differently"}
     if b.get("items") != a.get("items") or len(b["scores"]) != len(a["scores"]):
         return {"passed": None, "reason": "before and after scored different items"}
     boot = paired_bootstrap(a["scores"], b["scores"])

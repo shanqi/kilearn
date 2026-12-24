@@ -10,9 +10,14 @@ five screens, in this order, reporting the first that hits:
   masked_skeleton      the same skeleton: names, quotes, links, codes, dates, times, sums and numbers masked
                        (`skeleton`), at least three real words left
 
-The word runs are over `tokenize` (lower-case words, apostrophes kept, by default); pass a model's tokenizer to screen
-in its tokens instead. Diversity: `distinct_n` (unique n-grams over all), and two mean pairwise distances over a
-sample of pairs, `tfidf_spread` (unigram and bigram TF-IDF cosine) and `bigram_jaccard_spread`.
+Text is compared as `words` reads it, in any script and any case: NFKC-normalised and case folded (so "Ostrid Fenn"
+is "ostrid fenn", "STRASSE" and "Straße" are "strasse", a full-width "Ｆｅｎｎ" is "fenn"). A word is a run of letters, marks and
+digits with one inner apostrophe kept, and a character of a script written without spaces (Han, kana) is a word by
+itself, so a copied run of it is a run of words. On ASCII text these are the lower-case words the screens always read.
+Reserved names are folded the same way and matched anywhere in the folded text. The word runs are over `tokenize`
+(`words` by default); pass a model's tokenizer to screen in its tokens instead. Diversity: `distinct_n` (unique
+n-grams over all), and two mean pairwise distances over a sample of pairs, `tfidf_spread` (unigram and bigram TF-IDF
+cosine) and `bigram_jaccard_spread`.
 
 What is reserved and which words are never masked as names (`protected`) belong to the caller: kilearn ships a
 generic list of function words, weekdays and months, and a project adds its own.
@@ -23,16 +28,23 @@ from __future__ import annotations
 import math
 import random
 import re
+import unicodedata
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import cache
 from statistics import mean
 from typing import Any
 
 __all__ = ["Hit", "PROTECTED", "Screen", "bigram_jaccard_spread", "distinct_n", "meaningful", "ngrams", "skeleton",
            "tfidf_spread", "words"]
 
-WORD = re.compile(r"[a-z0-9]+(?:'[a-z0-9]+)?")
+WORD = re.compile(r"[a-z0-9]+(?:'[a-z0-9]+)?")  # an ASCII word of lower-case text, kept for importers; the screens
+# read any script's words (`words`)
+# Scripts written without spaces between words, whose every letter is a word of its own: kana and the Han ideographs
+# (their extensions included), as code point ranges.
+_UNSPACED = ((0x3040, 0x30FF), (0x31F0, 0x31FF), (0x3400, 0x4DBF), (0x4E00, 0x9FFF), (0xF900, 0xFAFF),
+            (0x20000, 0x3FFFF))
 _PLACEHOLDER = re.compile(r"<[a-z]+>")
 _URL = re.compile(r"https?://\S+", re.I)
 _EMAIL = re.compile(r"\b[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}\b")
@@ -70,9 +82,45 @@ def _quotes(text: str) -> str:
     return (text or "").replace("’", "'").replace("‘", "'")
 
 
+def _nfkc(text: str) -> str:
+    return unicodedata.normalize("NFKC", text)
+
+
+def _fold(text: str) -> str:
+    """The text as the screens compare it: curly apostrophes straight, NFKC, case folded, and NFKC again (folding can
+    leave a sequence that composes). On ASCII text, its lower case."""
+    return _nfkc(_nfkc(_quotes(text)).casefold())
+
+
+@cache
+def _word() -> re.Pattern[str]:
+    """A word (module docstring): one letter of an _UNSPACED script, or a run of letters, marks and digits (Unicode
+    categories L, M and N) with one inner apostrophe kept. Built from the Unicode database at first use (a tenth of a
+    second); on ASCII it is `[a-z0-9]+(?:'[a-z0-9]+)?`."""
+    letters: list[list[int]] = []  # the code point ranges of categories L, M and N
+    for code in range(0x110000):
+        if unicodedata.category(chr(code))[0] in "LMN":
+            if letters and letters[-1][1] == code - 1:
+                letters[-1][1] = code
+            else:
+                letters.append([code, code])
+    alone, run = [], []
+    for low, high in letters:  # each range cut where an _UNSPACED one starts or ends
+        cuts = sorted({low, high + 1} | {edge for a, b in _UNSPACED for edge in (a, b + 1) if low < edge <= high})
+        for a, b in zip(cuts, cuts[1:]):
+            unspaced = any(u <= a <= v for u, v in _UNSPACED)
+            (alone if unspaced else run).append([a, b - 1])
+
+    def chars(ranges: list[list[int]]) -> str:
+        return "[" + "".join(f"\\U{low:08x}-\\U{high:08x}" for low, high in ranges) + "]"
+
+    return re.compile(f"{chars(alone)}|{chars(run)}+(?:'{chars(run)}+)?")
+
+
 def words(text: str) -> list[str]:
-    """Lower-case words (letters and digits, an inner apostrophe kept), curly apostrophes read as straight."""
-    return WORD.findall(_quotes(text).lower())
+    """The words of `text` (module docstring): NFKC-normalised and case folded, curly apostrophes read as straight,
+    in any script. On ASCII text, its lower-case words (letters and digits, an inner apostrophe kept)."""
+    return _word().findall(_fold(text))
 
 
 def ngrams(tokens: Sequence[str], n: int) -> set[tuple[str, ...]]:
@@ -84,16 +132,16 @@ def skeleton(text: str, entities: Iterable[str] | None = None, *, protected: fro
     """The text with what varies between two fillings of one template masked: links, emails, phone numbers, codes,
     flight numbers, dates, sums, times, then each of `entities` (longest first; a possessive with it), quoted
     strings, title-case names not at a sentence's start (unless every word is `protected`, by default PROTECTED), and
-    numbers. Lower case, single spaces."""
+    numbers. NFKC-normalised first; case folded (`words`), single spaces."""
     protected = PROTECTED if protected is None else protected
-    t = _quotes(text).replace("“", '"').replace("”", '"')
+    t = _nfkc(_quotes(text)).replace("“", '"').replace("”", '"')
     for pattern, mark in ((_URL, "<URL>"), (_EMAIL, "<EMAIL>"), (_PHONE, "<PHONE>"), (_CODE, "<CODE>"),
                           (_FLIGHT, "<FLIGHT>"), (_ISO_DATE, "<DATE>"), (_MONTH_DAY, "<DATE>"),
                           (_CURRENCY, "<CURRENCY>"), (_TIME, "<TIME>")):
         t = pattern.sub(mark, t)
     for name in sorted(set(entities or ()), key=len, reverse=True):
-        clean = str(name).strip()
-        if len(clean) < 2 or clean.lower() in protected:
+        clean = _nfkc(_quotes(str(name))).strip()
+        if len(clean) < 2 or _fold(clean) in protected:
             continue
         t = re.sub(r"(?i)(?<!\w)" + re.escape(clean) + r"(?:'s)?(?!\w)", "<ENTITY>", t)
     t = _QUOTED.sub("<QUOTE>", t)
@@ -110,13 +158,13 @@ def skeleton(text: str, entities: Iterable[str] | None = None, *, protected: fro
     t = _NUM.sub("<NUM>", t)
     t = re.sub(r"<ENTITY>'s\b", "<ENTITY>", t, flags=re.I)
     t = re.sub(r"(?:<ENTITY>\s*){2,}", "<ENTITY> ", t)
-    return " ".join(t.lower().split())
+    return " ".join(_fold(t).split())
 
 
 def meaningful(skel: str) -> bool:
     """At least three real words once the masks are out: "Yes." and "<entity>?" say nothing of a template. Screen
     indexes and checks only these; a caller that stores skeletons with its records filters them the same way."""
-    return len(WORD.findall(_PLACEHOLDER.sub(" ", skel))) >= 3
+    return len(_word().findall(_PLACEHOLDER.sub(" ", skel))) >= 3
 
 
 @dataclass(frozen=True)
@@ -128,13 +176,15 @@ class Hit:
 
 
 class Screen:
-    """The five screens (module docstring) over evaluation `records`. `reserved` are names that may never appear
-    (reported as from `reserved_source`); `protected`, the words `skeleton` never masks (by default PROTECTED)."""
+    """The five screens (module docstring) over evaluation `records`. `reserved` are names that may never appear,
+    in any case or Unicode form (reported as from `reserved_source`, as given); `protected`, the words `skeleton`
+    never masks (by default PROTECTED)."""
 
     def __init__(self, records: Iterable[Mapping[str, Any]], *, reserved: Sequence[str] = (),
                  reserved_source: str = "reserved", word_run: int = 13, gram: int = 8,
                  tokenize: Callable[[str], list[str]] = words, protected: frozenset[str] | None = None):
         self.reserved, self.reserved_source = tuple(reserved), reserved_source
+        self._reserved = tuple((name, _fold(name)) for name in self.reserved)  # as given, and as text is compared
         self.word_run, self.gram, self.tokenize = word_run, gram, tokenize
         self.protected = PROTECTED if protected is None else protected
         self.names = {"run": f"{word_run}_word_run", "gram": f"{gram}_gram"}
@@ -165,9 +215,9 @@ class Screen:
               entities: Sequence[str] | None = None) -> Hit | None:
         """The first screen `text` hits, or None. `exact` and `masked` turn the exact-prompt and skeleton screens on
         (off for short texts that are not prompts, such as a name); `entities` are the names `skeleton` masks."""
-        lower = (text or "").lower()
-        for name in self.reserved:
-            if name in lower:
+        folded = _fold(text)
+        for name, key in self._reserved:
+            if key in folded:
                 return Hit("reserved_entity", self.reserved_source, "reserved_entity", name)
         toks = self.tokenize(text)
         if not toks:

@@ -11,12 +11,14 @@ A *task* is a source that is also a benchmark. Its module has, by these names:
     read_answer(reply)              the answer a reply gives, or None
     same_answer(got, gold)          whether that answer is the gold one
     cluster(id)                     optional: the unit questions come in, where they are not independent
+    STRATUM                         optional: the meta key a probe draws its items stratified by (MATH's `subject`);
+                                    without it, a probe takes a split's first items
 
 The tasks are a registry. GSM8K, GSM-Plus and MATH are built in; a project adds its own with `register(module, by=)`,
 and `answers`, `probe`, `score` and the teacher-answers source then work on it through these names (`REQUIRED`,
-all of them but the optional `cluster`). `TASKS` is the registry as it stands, name to module, in the order the tasks
-were added. A task's name may not end in `-answers` (`compile <task>-answers` names its teacher answers), and one
-repository is read by one task (`task_of` finds a compiled set's task by it).
+all of them but the optional `cluster` and `STRATUM`). `TASKS` is the registry as it stands, name to module, in the
+order the tasks were added. A task's name may not end in `-answers` (`compile <task>-answers` names its teacher
+answers), and one repository is read by one task (`task_of` finds a compiled set's task by it).
 """
 
 from __future__ import annotations
