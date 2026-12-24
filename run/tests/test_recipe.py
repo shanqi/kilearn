@@ -114,6 +114,30 @@ def test_a_recorded_recipe_from_before_a_field_existed_is_read_as_the_run_did_it
     assert rc.from_record(budget.to_dict()) == budget and budget.digest != rc.from_dict(VALID).digest
 
 
+def test_a_held_out_draw_is_optional_and_a_recipe_without_one_keeps_its_digest():
+    plain = rc.from_dict(VALID)
+    assert plain.eval.draw is None and "draw" not in plain.to_dict()["eval"]
+    drawn = rc.from_dict(variant(eval={**VALID["eval"], "draw": {"by": "subject", "seed": 3}}))
+    assert drawn.eval.draw == {"by": "subject", "seed": 3} and drawn.to_dict()["eval"]["draw"] == drawn.eval.draw
+    assert rc.from_dict(drawn.to_dict()) == drawn and rc.from_record(drawn.to_dict()) == drawn
+    assert drawn.digest != plain.digest
+    assert rc.with_overrides(plain, {"eval.draw": {"by": "subject", "seed": 3}}) == drawn  # a sweep may draw
+    assert rc.with_overrides(drawn, {"eval.draw": None}).digest == plain.digest
+
+
+@pytest.mark.parametrize("draw, message", [
+    ("subject", "a mapping of by and seed"),
+    ({"by": "subject"}, "a mapping of by and seed"),
+    ({"by": "subject", "seed": 0, "rows": 3}, "a mapping of by and seed"),
+    ({"by": "", "seed": 0}, "names the meta key"),
+    ({"by": "subject", "seed": 1.5}, "a whole number"),
+    ({"by": "subject", "seed": True}, "a whole number"),
+])
+def test_a_held_out_draw_is_a_key_and_a_seed(draw, message):
+    with pytest.raises(rc.RecipeError, match=message):
+        rc.from_dict(variant(eval={**VALID["eval"], "draw": draw}))
+
+
 LORA = {"kind": "lora", "targets": ["q_proj", "v_proj", "up_proj"], "rank": 8, "alpha": 16.0}
 
 

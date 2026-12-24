@@ -165,6 +165,7 @@ class Runner:
         self.control_of = control_of  # the main run's folder, when this is a control
         self.folder: RunFolder | None = None
         self._dataset: dict | None = None  # the compiled set's manifest, once `_ready` has read and verified it
+        self._eval_drawn: dict | None = None  # how the held-out items were drawn (`_held_out_draw`); None: first rows
         self.global_rng = None if global_rng is None else dict(global_rng)
 
     # --- setup -------------------------------------------------------------------------------------------------------
@@ -172,9 +173,10 @@ class Runner:
     def check(self) -> None:
         """The refusals a run takes before anything loads or is written, for a caller to take before it says where
         the run is written (`kilearn-run train`): the run's folder there already; its compiled set missing, edited
-        or corrupted; a set the recipe's signals do not train on. The set is read and verified once: `run` takes the
-        same refusals again without reading it twice."""
-        stream_class(self.recipe, self._ready()[1])
+        or corrupted; a set the recipe's signals do not train on; a held-out draw by a key the set lacks. The set is
+        read and verified once: `run` takes the same refusals again without reading it twice."""
+        dataset = self._ready()[1]
+        self._held_out_draw(stream_class(self.recipe, dataset), dataset)
 
     def _ready(self) -> tuple[Path, dict]:
         """The run's folder and its compiled set, or the refusals of either (`check`)."""
@@ -232,9 +234,17 @@ class Runner:
         heldout = kind(recipe.data, split=recipe.eval.split, batch_size=micro, seed=recipe.seed,
                        seq_len=recipe.batch.seq_len, model_manifest=loaded.manifest, manifest=dataset)
         # under a positions budget the evaluation is packed to it too; its losses go back to the items' order
-        eval_batches = heldout.fixed(recipe.eval.rows, positions=recipe.batch.positions)
-        self._eval_order = heldout.fixed_order(recipe.eval.rows, positions=recipe.batch.positions)
+        eval_batches = heldout.fixed(recipe.eval.rows, positions=recipe.batch.positions, draw=recipe.eval.draw)
+        self._eval_order = heldout.fixed_order(recipe.eval.rows, positions=recipe.batch.positions,
+                                               draw=recipe.eval.draw)
         return train, eval_batches
+
+    def _held_out_draw(self, kind, dataset: Mapping) -> None:
+        """How the held-out items are drawn (`eval.draw`), its record kept for every evaluation's event: None for the
+        split's first rows. Read before the model loads, so a draw by a key the set lacks is refused first."""
+        recipe = self.recipe
+        self._eval_drawn = None if recipe.eval.draw is None else \
+            kind.drawn(recipe.data, dataset, recipe.eval.split, recipe.eval.rows, recipe.eval.draw)[1]
 
     def run(self) -> RunFolder:
         recipe = self.recipe
@@ -242,6 +252,7 @@ class Runner:
         # which stream the set is read through, and so a recipe whose signals it cannot train refused, before the
         # model loads: on a node that load is minutes of a 27B
         Stream = stream_class(recipe, dataset)  # noqa: N806  for a pair set, rows and positions count pairs
+        self._held_out_draw(Stream, dataset)
         session, loaded, before = self._session()
         train, eval_batches = self._streams(Stream, loaded, dataset)
         signals = build_signals(recipe)
@@ -412,6 +423,7 @@ class Runner:
             raise ValueError(f"{recipe.data} is not the compiled set the run trained on: digest "
                              f"{dataset['digest'][:12]}, recorded {manifest['data']['digest'][:12]}")
         kind = stream_class(recipe, dataset)
+        self._held_out_draw(kind, dataset)
         session, loaded, before = self._session()
         if loaded.manifest["digest"] != manifest["base"]["digest"]:
             raise ValueError(f"{recipe.base} is not the base the run trained: digest {loaded.manifest['digest'][:12]}, "
@@ -485,8 +497,9 @@ class Runner:
             losses = losses[0::2]
         losses = [loss for _, loss in sorted(zip(self._eval_order, losses))]
         mean = sum(losses) / len(losses)
+        drew = {} if self._eval_drawn is None else {"draw": self._eval_drawn}  # absent: the first rows, as before
         folder.event("eval", step=step, split=split, mean=mean, losses=losses, items=len(losses),
-                     seconds=time.perf_counter() - t0, **extra)
+                     seconds=time.perf_counter() - t0, **extra, **drew)
 
     def _preflight_save(self, session: Session, folder: RunFolder, *, data_sha256: str, codec: Mapping) -> None:
         """Save the adapter once before step 0 and discard it. An adapter save proves the base against its manifest

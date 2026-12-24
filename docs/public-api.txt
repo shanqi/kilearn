@@ -732,12 +732,13 @@ module kilearn_run.data.stream
     .row(self, row: 'int') -> 'tuple[list[int], list[bool], dict]'
   SOFT_WEIGHT: str = 'soft_weight'
   SoftStream: class kilearn_run.data.stream.SoftStream(kilearn_run.data.stream.Stream)(set_dir: 'str | Path', **kwargs)
-    .fixed(self, n: 'int', *, positions: 'int | None' = None) -> 'list[Batch]'
+    .fixed(self, n: 'int', *, positions: 'int | None' = None, draw: 'Mapping | None' = None) -> 'list[Batch]'
     .row(self, row: 'int') -> 'tuple[list[int], list[bool], dict]'
   Stream: class kilearn_run.data.stream.Stream(object)(set_dir: 'str | Path', *, split: 'str', batch_size: 'int', seed: 'int', start: 'int' = 0, epochs: 'int | None' = None, seq_len: 'int | None' = None, model_manifest: 'Mapping | None' = None, manifest: 'Mapping | None' = None, length_grouping: 'bool' = False, grouping_batches: 'int' = 16, records: 'Sequence[dict] | None' = None, now: 'datetime | None' = None)
+    .drawn(cls, set_dir: 'str | Path', manifest: 'Mapping', split: 'str', n: 'int', draw: 'Mapping') -> 'tuple[list[int], dict]': classmethod
     .epoch: property
-    .fixed(self, n: 'int', *, positions: 'int | None' = None) -> 'list[Batch]'
-    .fixed_order(self, n: 'int', *, positions: 'int | None' = None) -> 'list[int]'
+    .fixed(self, n: 'int', *, positions: 'int | None' = None, draw: 'Mapping | None' = None) -> 'list[Batch]'
+    .fixed_order(self, n: 'int', *, positions: 'int | None' = None, draw: 'Mapping | None' = None) -> 'list[int]'
     .row(self, row: 'int') -> 'tuple[list[int], list[bool], dict]'
     .step(self, micro_batches: 'int', *, positions: 'int | None' = None, passes: 'int' = 1) -> 'list[Batch]'
   collate: def kilearn_run.data.stream.collate(rows: 'list[tuple[list[int], list[bool]]]', *, seq_len: 'int | None' = None) -> 'Batch'
@@ -1038,7 +1039,7 @@ module kilearn_run.hub.templates
 module kilearn_run.recipe
   BatchSpec: class kilearn_run.recipe.BatchSpec(object)(rows: 'int', micro_batches: 'int', seq_len: 'int', positions: 'int | None') -> None
   CheckpointSpec: class kilearn_run.recipe.CheckpointSpec(object)(every: 'int', keep: 'int') -> None
-  EvalSpec: class kilearn_run.recipe.EvalSpec(object)(every: 'int', split: 'str', rows: 'int') -> None
+  EvalSpec: class kilearn_run.recipe.EvalSpec(object)(every: 'int', split: 'str', rows: 'int', draw: 'Mapping | None' = None) -> None
   OptimizerSpec: class kilearn_run.recipe.OptimizerSpec(object)(kind: 'str', lr: 'float', betas: 'tuple[float, float]', weight_decay: 'float', eps: 'float') -> None
   ParamsSpec: class kilearn_run.recipe.ParamsSpec(object)(kind: 'str', targets: 'tuple[str, ...] | None', rank: 'int | None', alpha: 'float | None', ranks: 'tuple[RankSpec, ...]' = (), init: 'str | None' = None) -> None
   RankSpec: class kilearn_run.recipe.RankSpec(object)(rank: 'int', alpha: 'float', targets: 'tuple[str, ...] | None' = None, layers: 'tuple[int, ...] | None' = None, match: 'str | None' = None) -> None

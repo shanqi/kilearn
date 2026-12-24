@@ -111,6 +111,10 @@ def test_a_pair_set_is_read_two_rows_at_a_time_and_a_pair_never_splits(tmp_path,
     held = PairStream(data, split="test", batch_size=4, seed=0, seq_len=32)
     fixed = held.fixed(8, positions=40)
     assert sum(b.input_ids.shape[0] for b in fixed) == 16 and len(held.fixed_order(8, positions=40)) == 8
+    # a held-out draw counts pairs and reads each pair's chosen row: one stratum of chosen rows, none of rejected
+    positions, record = PairStream.drawn(data, manifest, "test", 4, {"by": "role", "seed": 0})
+    assert record["strata"] == {"chosen": 4} and max(positions) < held.n
+    assert held.fixed_order(4, draw={"by": "role", "seed": 0}) == positions
     plain = tmp_path / "plain"
     chat.compile(copy_task(8, "train", 1), Codec.load(word_tokenizer), chat.ChatSpec(seq_len=32, max_drop_rate=0.0),
                  plain, source={"kind": "copy-task"})
