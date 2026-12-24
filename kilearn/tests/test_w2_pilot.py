@@ -120,6 +120,41 @@ def test_the_offsets_drift_and_adams_push_are_measured_as_their_definitions_say(
     assert distill.offset_adam_parts(model, empty) == (0.0, 0, 0)
 
 
+@pytest.mark.parametrize("device", ["mps", "cuda"])
+def test_the_offsets_drift_and_adams_push_on_a_device_are_the_cpus(device):
+    """Both are reduced in float64, which MPS does not hold: there each tensor goes to the host first
+    (`codec._float64`, moved, then cast), elsewhere it stays where it is; and on any device the parts are the CPU's,
+    to AdamW's own arithmetic there."""
+    if not (torch.backends.mps.is_available() if device == "mps" else torch.cuda.is_available()):
+        pytest.skip(f"no {device} here")
+    from kilearn.w2.codec import _float64
+
+    x = torch.randn(3, 5, generator=torch.Generator().manual_seed(0))
+    taken = _float64(x.to(device))
+    assert taken.device.type == ("cpu" if device == "mps" else device) and torch.equal(taken.cpu(), x.double())
+
+    def model() -> nn.ModuleList:
+        torch.manual_seed(0)
+        out = nn.ModuleList([w2.W2Linear(nn.Linear(64, 4, bias=False),
+                                         w2.Scheme("w2", "signed-fwht32", offset_bits=4), w2.seeded_signs(64, 1))])
+        with torch.no_grad():
+            out[0].w2_init_scale[0, 0] = 0.0  # a structurally zero group: left out on both
+            out[0].w2_offset.copy_(torch.tensor([[0.9, 0.0], [0.25, 0.3], [-0.6, 1.0], [0.0, 0.05]]))
+        return out
+
+    cpu, on = model(), model().to(device)
+    assert distill.offset_drift_parts(on) == pytest.approx(distill.offset_drift_parts(cpu), rel=1e-6)
+    gradients = torch.randn(6, 4, 2, generator=torch.Generator().manual_seed(1))
+    parts = []
+    for held in (cpu, on):
+        optimizer = torch.optim.AdamW([held[0].w2_offset], lr=1e-3, weight_decay=0.0)
+        for gradient in gradients:
+            held[0].w2_offset.grad = gradient.to(held[0].w2_offset.device)
+            optimizer.step()
+        parts.append(distill.offset_adam_parts(held, optimizer))
+    assert parts[1] == pytest.approx(parts[0], rel=1e-5) and parts[0][2] == 7
+
+
 def test_the_correlations_of_the_probe_are_pearsons_and_the_one_its_signs_imply():
     """`_correlation` on jointly normal pairs of known correlation 0, 0.3 and 0.8 (200,000 pairs): both readings
     within 0.01 of it. Scaling some pairs by a thousand moves Pearson's and not the sign reading, which counts every

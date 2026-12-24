@@ -1460,6 +1460,31 @@ def test_a_run_is_refused_unless_its_inputs_belong_together(files, tmp_path):
 
 
 @pytest.mark.parametrize("device", ["mps", "cuda"])
+def test_the_drift_of_a_round_on_a_device_is_the_cpus(device):
+    """`drift` sums |log ratio| and |advantage| in float64, which MPS does not hold: there it takes them to the host
+    first (`codec._float64`), and on any device it counts the CPU's tokens, sums the same advantages, and gives the
+    log ratios to the forward's precision. The training run calls it only where it keeps its rollouts."""
+    if not (torch.backends.mps.is_available() if device == "mps" else torch.cuda.is_available()):
+        pytest.skip(f"no {device} here")
+    config = tiny_config()
+    config.layer_types = ["full_attention"] * config.num_hidden_layers  # the CPU side runs no linear attention
+    torch.manual_seed(0)
+    model = km.build(config, dtype=torch.float32)
+    g = torch.Generator().manual_seed(1)
+    ids, labels = (torch.randint(0, config.vocab_size, (3, 8), generator=g) for _ in range(2))
+    fields = {"sampler_logprobs": -6.0 * torch.rand(3, 8, generator=g), "advantages": torch.randn(3, 8, generator=g)}
+    batch = ks.Batch(ids, labels, torch.rand(3, 8, generator=g) < 0.8, fields)
+    band = ks.PolicyGradient(low=0.05, high=20.0)  # keeps some tokens and leaves out others
+    found = policy.drift(model, "fp32", [batch], band)
+    moved = ks.Batch(ids.to(device), labels.to(device), batch.loss_mask.to(device),
+                     {name: t.to(device) for name, t in fields.items()})
+    on = policy.drift(model.to(device), "fp32", [moved], band)
+    assert 0 < found[0] < int(batch.loss_mask.sum()) and on[0] == found[0]
+    assert on[2] == pytest.approx(found[2], rel=1e-12)
+    assert on[1] == pytest.approx(found[1], rel=1e-5) and on[3] == pytest.approx(found[3], rel=1e-5)
+
+
+@pytest.mark.parametrize("device", ["mps", "cuda"])
 def test_the_stages_run_on_an_accelerator(files, tmp_path, device):
     """Sampling, the teacher's scoring, the anchor and the step with both models on a device; and with the teacher
     left on the CPU, the batch is moved to it and back."""

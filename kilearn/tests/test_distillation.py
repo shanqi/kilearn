@@ -389,6 +389,24 @@ def test_the_teachers_confidence_is_its_mean_probability_of_the_next_token():
     assert count == 3 and total == pytest.approx(0.3 + 0.0 + 0.2, abs=1e-7)
 
 
+@pytest.mark.parametrize("device", ["mps", "cuda"])
+def test_the_teachers_confidence_on_a_device_is_the_cpus(device):
+    """γ is summed in float64, which MPS does not hold: there the teacher's IDs and log-probabilities go to the host
+    first (moved, then cast), and on any device the sum and the count are the CPU's."""
+    if not (torch.backends.mps.is_available() if device == "mps" else torch.cuda.is_available()):
+        pytest.skip(f"no {device} here")
+    g = torch.Generator().manual_seed(0)
+    ids = torch.stack([torch.randperm(50, generator=g)[:8] for _ in range(4 * 16)]).view(4, 16, 8)
+    logprobs = torch.log_softmax(torch.randn(4, 16, 9, generator=g), -1)
+    teacher = ks.Teacher(ids, logprobs[..., :8], logprobs[..., 8].exp(), 1.0)
+    listed = torch.rand(4, 16, generator=g) < 0.7  # a label among the teacher's IDs, or one that may not be
+    labels = torch.where(listed, ids[..., 0], torch.randint(0, 50, (4, 16), generator=g))
+    mask = torch.rand(4, 16, generator=g) < 0.8
+    on = ks.Teacher(ids.to(device), teacher.logprobs.to(device), teacher.tail.to(device), 1.0)
+    taken = ks.teacher_confidence(on, labels.to(device), mask.to(device))
+    assert taken == pytest.approx(ks.teacher_confidence(teacher, labels, mask), rel=1e-12)
+
+
 def test_a_share_set_position_by_position_is_the_teachers_probability_of_the_next_token():
     """`MixedKL(T, "confidence")`: at each position the reverse share is the teacher's probability of the label there
     (`label_probability`), 0 where the label is not among its IDs. Where that probability is one constant c the loss

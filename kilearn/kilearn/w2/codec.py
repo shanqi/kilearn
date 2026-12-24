@@ -155,6 +155,12 @@ def _host_float64(t: torch.Tensor) -> torch.Tensor:
     return t.cpu().to(torch.float64)
 
 
+def _float64(t: torch.Tensor) -> torch.Tensor:
+    """`t` in float64 where it is, or on the host if it is on MPS, which holds no float64 (`_host_float64`): a sum
+    or a statistic reduced in float64 on any device."""
+    return _host_float64(t) if t.device.type == "mps" else t.double()
+
+
 def _many_level_candidates(x: torch.Tensor, alive: torch.Tensor, grid: Grid) -> torch.Tensor:
     """[n, 11] candidate scales for a grid of many levels, in float64. With sixteen levels the split "k weights on
     the outer level" no longer lists the candidates, so they are found by descent: start with the largest

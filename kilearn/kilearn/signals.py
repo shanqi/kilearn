@@ -371,7 +371,9 @@ def label_probability(teacher: Teacher, labels: torch.Tensor) -> torch.Tensor:
 def teacher_confidence(teacher: Teacher, labels: torch.Tensor, mask: torch.Tensor) -> tuple[float, int]:
     """BitDistiller's γ for a batch, as a sum and a count: `label_probability` summed over the positions `mask` keeps.
     A label outside the K IDs counts 0, so the mean is a lower bound (by at most the rest's mass at those positions)."""
-    p = label_probability(Teacher(teacher.ids, teacher.logprobs.double(), teacher.tail, teacher.temperature), labels)
+    on = "cpu" if teacher.ids.device.type == "mps" else teacher.ids.device  # MPS holds no float64: moved, then cast
+    p = label_probability(Teacher(teacher.ids.to(on), teacher.logprobs.to(on).double(), teacher.tail,
+                                  teacher.temperature), labels)
     keep = mask.to(p.device)
     return float(p[keep].sum()), int(keep.sum())
 
