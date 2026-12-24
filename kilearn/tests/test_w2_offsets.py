@@ -324,10 +324,13 @@ def test_a_rotation_trains_on_a_model_with_offsets_and_until_an_angle_moves_chan
         return _step(model, precision, names + angles, batch)
 
     (kept_loss, kept), (again_loss, again) = step(0), step(1)
+    # The moved angles move the loss by over 1% of it: by more than ten times what a recomputed pass may differ by
+    # (1e-5), so rounding alone cannot pass this, on any CPU.
+    assert kept_loss != pytest.approx(loss, rel=1e-4)
     if precision.endswith("bf16"):  # to the bit under bf16 compute, as recomputed layers are without a rotation
-        assert kept_loss == again_loss != loss and all(torch.equal(kept[n], again[n]) for n in kept)
+        assert kept_loss == again_loss and all(torch.equal(kept[n], again[n]) for n in kept)
     else:
-        assert kept_loss == pytest.approx(again_loss, rel=1e-5) and kept_loss != loss
+        assert kept_loss == pytest.approx(again_loss, rel=1e-5)
         assert all(torch.allclose(kept[n], again[n], rtol=1e-3, atol=1e-5 * float(kept[n].abs().max())) for n in kept)
     assert all(float(kept[n].abs().sum()) > 0 for n in kept if "angles" in n or n.endswith(".w2_offset"))
 

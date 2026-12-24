@@ -1526,7 +1526,10 @@ def test_the_gate_takes_a_round_back_when_the_measure_got_worse_by_more_than_the
     rounds.collect()
     steps(2)
     record = rounds.round()
-    assert len(seen) == 2 and record["before"] != record["after"] and record["kept"]
+    assert len(seen) == 2 and record["kept"]
+    # The second measure is the new codes': it moved by more than rounding alone could move it. The round moves this
+    # float32 mean by about 6e-5 of it; 1e-6 is a dozen float32 steps, so no CPU's order of summing decides it.
+    assert record["after"] != pytest.approx(record["before"], rel=1e-6)
     assert sum(int((seen[1][n] != seen[0][n]).sum()) for n in seen[0]) == record["switched"]
     assert not any(p.grad is not None and p.grad.abs().sum() == 0 for p in model.parameters())  # no graph was kept
 

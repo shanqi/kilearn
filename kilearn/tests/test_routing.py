@@ -263,7 +263,9 @@ def test_a_step_replays_its_batch_routing_and_reports_it(model):
     assert "routing" not in plain  # a step without a recording returns what it always did
     assert same["loss"] == plain["loss"] and all(torch.equal(plain_grads[n], same_grads[n]) for n in plain_grads)
     assert same["routing"] == {"positions": 2 * 6 * LAYERS, "differ": 0.0}
-    assert moved["loss"] != plain["loss"]
+    # The routing moved the loss by more than rounding alone could: by about 2e-5 of it, where 1e-6 is a dozen float32
+    # steps, so no CPU's order of summing decides it.
+    assert moved["loss"] != pytest.approx(plain["loss"], rel=1e-6)
     assert moved["routing"] == {"positions": 2 * 6 * LAYERS, "differ": _differ(model, ids[:, :-1], _shifted(own))}
 
 
