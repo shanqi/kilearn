@@ -19,6 +19,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from kilearn.testing import patched
 
 from kilearn_run.envs import Episode
 from kilearn_run.rl import rounds as rd
@@ -1022,9 +1023,9 @@ def test_each_side_records_what_it_ran_on_and_a_resume_on_other_software_records
     the resume records what each side runs on now (resumes/001/resume.json, sampling.json), while run.json keeps what
     the run started on. A run recorded before run.json held any of it (`recorded` False) resumes the same."""
     from kilearn_run import site
+    from kilearn_run.rl import sampling, training  # noqa: F401 - loaded before the patch, which checks loaded ones
 
     now = {"commit": "aaa", "card": "card 0", "vllm": "0.11.0"}
-    monkeypatch.setattr(site, "environment", lambda: {"kilearn_commit": now["commit"]})
     monkeypatch.setattr(FakeServer, "info", lambda self: {"version": now["vllm"]}, raising=False)
 
     class OnACard(Resuming):
@@ -1033,25 +1034,28 @@ def test_each_side_records_what_it_ran_on_and_a_resume_on_other_software_records
 
     startup = {"routing": False, "prefix_caching": None, "generation_config": "vllm",
                "logprobs_mode": "processed_logprobs"}
-    folder, trained, errors = both_sides(tmp_path, OnACard(die_at=2), rounds=4, rollouts_kw={"startup": startup})
-    assert isinstance(trained, RuntimeError) and errors == [] and rd._last_trained(folder) == 1
-    run = json.loads((folder.init / "run.json").read_text(encoding="utf-8"))
-    assert run["environment"] == {"training": {"kilearn_commit": "aaa"}, "sampling": {"kilearn_commit": "aaa"}}
-    assert run["backend"] == {"device_type": "cpu", "device_name": "card 0"}
-    assert run["server"] == {"info": {"version": "0.11.0"}, "startup": startup}
-    if not recorded:  # a run from before the record: its settings only
-        run = {key: run[key] for key in ("schema", "training", "sampling")}
-        (folder.init / "run.json").write_text(json.dumps(run), encoding="utf-8")
+    # the software both sides read, now: never kilearn-run's own record (Python, the packages, `code_from`), so a
+    # side this patch did not reach records that instead, and the asserts below fail
+    with patched(site, environment=lambda: {"kilearn_commit": now["commit"]}):
+        folder, trained, errors = both_sides(tmp_path, OnACard(die_at=2), rounds=4, rollouts_kw={"startup": startup})
+        assert isinstance(trained, RuntimeError) and errors == [] and rd._last_trained(folder) == 1
+        run = json.loads((folder.init / "run.json").read_text(encoding="utf-8"))
+        assert run["environment"] == {"training": {"kilearn_commit": "aaa"}, "sampling": {"kilearn_commit": "aaa"}}
+        assert run["backend"] == {"device_type": "cpu", "device_name": "card 0"}
+        assert run["server"] == {"info": {"version": "0.11.0"}, "startup": startup}
+        if not recorded:  # a run from before the record: its settings only
+            run = {key: run[key] for key in ("schema", "training", "sampling")}
+            (folder.init / "run.json").write_text(json.dumps(run), encoding="utf-8")
 
-    now.update(commit="bbb", card="card 1", vllm="0.11.1")  # the resume: other code, another card, a new server
-    again, trained, errors = both_sides(tmp_path, OnACard(), rounds=4, resume=True, rollouts_kw={"startup": None})
-    assert errors == [] and [rec["round"] for rec in trained] == [2, 3] and ended_after_their_rounds(again)
-    assert json.loads((again.init / "run.json").read_text(encoding="utf-8")) == run  # what the run started on
-    resumed, claimed = (json.loads((again.root / "resumes" / "001" / name).read_text(encoding="utf-8"))
-                        for name in ("resume.json", "sampling.json"))
-    assert resumed["environment"] == claimed["environment"] == {"kilearn_commit": "bbb"}
-    assert resumed["backend"] == {"device_type": "cpu", "device_name": "card 1"} and "server" not in resumed
-    assert claimed["server"] == {"info": {"version": "0.11.1"}, "startup": None} and "backend" not in claimed
+        now.update(commit="bbb", card="card 1", vllm="0.11.1")  # the resume: other code, another card, a new server
+        again, trained, errors = both_sides(tmp_path, OnACard(), rounds=4, resume=True, rollouts_kw={"startup": None})
+        assert errors == [] and [rec["round"] for rec in trained] == [2, 3] and ended_after_their_rounds(again)
+        assert json.loads((again.init / "run.json").read_text(encoding="utf-8")) == run  # what the run started on
+        resumed, claimed = (json.loads((again.root / "resumes" / "001" / name).read_text(encoding="utf-8"))
+                            for name in ("resume.json", "sampling.json"))
+        assert resumed["environment"] == claimed["environment"] == {"kilearn_commit": "bbb"}
+        assert resumed["backend"] == {"device_type": "cpu", "device_name": "card 1"} and "server" not in resumed
+        assert claimed["server"] == {"info": {"version": "0.11.1"}, "startup": None} and "backend" not in claimed
 
 
 def test_a_sampling_side_given_a_startup_record_that_is_not_plain_data_is_refused_as_it_is_built(tmp_path):

@@ -2,7 +2,7 @@
 binds it, where a patch of the package alone reaches none of the code that reads it; the registry seams put a registry
 back in place, so every module that reads it, wherever it lives, sees what the test did and then what was there. kilearn
 reads its mesh through the module, so a patch of the mesh reaches every reader; kilearn-run reads `backend_for` through
-kilearn_run.device the same way."""
+kilearn_run.device, and its site through kilearn_run.site, the same way."""
 
 from __future__ import annotations
 
@@ -202,6 +202,27 @@ def test_kilearn_run_reads_backend_for_through_its_device_package_so_a_patch_of_
     assert not {"Backend", "Session", "__getattr__"} & set(seen["checked"])
     assert seen["copies"] == []
     assert seen["probe"] == ["kilearn_run.run.seam_probe.backend_for is kilearn_run.device.backend_for"]
+
+
+def test_kilearn_run_reads_its_site_through_the_module_so_a_patch_of_the_site_reaches_every_reader():
+    """The same for kilearn-run's site: a test that replaces the software a run records does `patched(site,
+    environment=...)`, which reaches `kilearn_run.site` and any module under it. kilearn-run's other modules read the
+    site through it when they call it (`from kilearn_run import site`, then `site.environment()`), so they read the
+    patched one; a module that bound a function of the site at import (`from kilearn_run.site import environment`)
+    would record the real software under the patch. Every module of kilearn-run is imported, and none may bind a
+    function `kilearn_run.site` defines or exports itself; `Site`, a type, may be imported. The probe, a module that
+    binds `environment`, is found. Without kilearn-run installed there is nothing to check."""
+    if importlib.util.find_spec("kilearn_run") is None:
+        pytest.skip("kilearn-run is not installed")
+    exports = ["admit_for", "current", "device_defaults", "environment", "register"]  # by name: a move out is checked
+    seen = _copies("kilearn_run", "kilearn_run.site", exports, [], ["kilearn_run.run.seam_probe", "environment"])
+    readers = {"kilearn_run.rl.resume", "kilearn_run.run.runner", "kilearn_run.cli", "kilearn_run.rl.trainer",
+               "kilearn_run.device.defaults", "kilearn_run.device.replicated"}
+    assert readers <= set(seen["loaded"])
+    assert {"environment", "admit_for", "current", "device_defaults", "register", "_admit"} <= set(seen["checked"])
+    assert "Site" not in seen["checked"]
+    assert seen["copies"] == []
+    assert seen["probe"] == ["kilearn_run.run.seam_probe.environment is kilearn_run.site.environment"]
 
 
 def test_a_restored_table_is_the_same_object_with_what_it_held(probe):
