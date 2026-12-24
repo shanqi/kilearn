@@ -3,6 +3,7 @@ full-attention layer), under its real HF parameter names, with random weights â€
 
 from __future__ import annotations
 
+import functools
 import importlib.util
 import os
 import shutil
@@ -45,6 +46,9 @@ GUARD = Path(__file__).resolve().parents[2] / "tools" / "records_guard.py"
 def pytest_configure(config):
     config.addinivalue_line("markers", "t0_records(cases): the cases of a per-record check that T0 runs; its other "
                                        "cases are deselected unless KILEARN_ALL_RECORDS=1 (`make records`)")
+    config.addinivalue_line("markers", "shape_records(*shapes): the study shapes (TWO_BIT_SHAPES) whose support "
+                                       "records the test's admissions read; two_bit_shapes gates each the first time "
+                                       "a test names it")
     if GUARD.is_file():
         spec = importlib.util.spec_from_file_location("records_guard", GUARD)
         guard = importlib.util.module_from_spec(spec)
@@ -112,50 +116,92 @@ TWO_BIT_SHAPES = _two_bit_shapes()
 RELEASED_SHAPES = ("w2-h4096s-fp32", "t128-h4096s-fp32", "w2-h1024s-fp32", "t128-h1024s-fp32")
 
 
+class ShapeRecords:
+    """The study shapes' support records for a session. A shape is gated the first time a test names it
+    (`shape_records`): on the tiny model, and on the shrunk Qwen3.5 release as well for RELEASED_SHAPES, under the
+    shapes as TWO_BIT_SHAPES defines them, and its verdict kept. The verdicts are not asserted here. A shape whose gate
+    fails keeps a record that says so, every test that trains under it fails where admission refuses it, and
+    test_every_two_bit_shape_passes_its_gate (test_w2_stages.py), which gates them all, fails by name. Until 2026-12-06
+    they were asserted here, so a failing gate was a setup error in every test that uses the shapes, which kilearn's
+    mutation runner counts as invalid, not caught. Until 2026-12-24 every shape was gated when the first test that uses
+    any was set up: 120 to 230 s of each T0 part that ran one, where most test files admit one shape or none."""
+
+    def __init__(self, folder: Path):
+        self.folder, self.own = folder, onboard.RECORDS  # kilearn's own records, as the session found them
+        self.gated, self.verdicts, self.files, self.sets = folder / "gated", {}, {}, {}
+        self.gated.mkdir()
+
+    @functools.cached_property
+    def checkpoints(self) -> dict:
+        """The checkpoints a shape is gated on, by source, written when the first shape is gated."""
+        from kilearn.cli import onboard as onboard_cli
+
+        tiny = onboard_cli.write_tiny(self.folder / "tiny")
+        (self.folder / "shrunk").mkdir()
+        shrunk = onboard_cli.write_shrunk("qwen3.5-0.8b-base", self.folder / "shrunk")
+        return {onboard_cli.TINY_SOURCE: tiny, onboard_cli.shrunk_source("qwen3.5-0.8b-base"): shrunk}
+
+    def gate(self, names) -> None:
+        """Each shape of `names` that this session has not gated, gated now, in that order. The global random state is
+        put back after: a test draws the same numbers whether or not it is the first to name a shape."""
+        new = [name for name in names if name not in self.files]
+        if not new:
+            return
+        with pytest.MonkeyPatch.context() as patch, torch.random.fork_rng(devices=[]):
+            for name, contract in TWO_BIT_SHAPES.items():
+                patch.setitem(kp.CONTRACTS, name, contract)
+            tiny, shrunk = self.checkpoints.items()
+            for name in new:
+                for source, checkpoint in [tiny, shrunk] if name in RELEASED_SHAPES else [tiny]:
+                    record = onboard.gate(checkpoint, name, source=source, records=self.gated)
+                    self.verdicts[(name, source)] = record["passed"]
+                    path = onboard.record_path(record["architecture"], name, self.gated)
+                    self.files.setdefault(name, set()).add(path)
+
+    def records(self, names) -> Path:
+        """A records folder that holds kilearn's own records and those of the shapes in `names`, and no other shape's,
+        whichever this session has gated: a test that admits a shape it does not name is refused in any order."""
+        key = frozenset(names)
+        if key not in self.sets:
+            self.gate(sorted(key))
+            folder = self.folder / f"support-{len(self.sets)}"
+            shutil.copytree(self.own, folder)
+            for path in sorted(path for name in key for path in self.files[name]):
+                shutil.copy2(path, folder)
+            self.sets[key] = folder
+        return self.sets[key]
+
+
 @pytest.fixture(scope="session")
 def _shape_records(tmp_path_factory):
-    """A records folder for the session: kilearn's own records, and every shape's record, gated on the tiny model (and
-    on the shrunk Qwen3.5 release for RELEASED_SHAPES) once, when the first test that uses them is set up; with each
-    gate's verdict. The verdicts are not asserted here. A shape whose gate fails keeps a record that says so, every
-    test that trains under it fails where admission refuses it, and test_every_two_bit_shape_passes_its_gate
-    (test_w2_stages.py) fails by name. Until 2026-12-06 they were asserted here, so a failing gate was a setup error in
-    every test that uses the shapes, which kilearn's mutation runner counts as invalid, not caught."""
-    from kilearn.cli import onboard as onboard_cli
-
-    folder = tmp_path_factory.mktemp("two-bit-shapes")
-    records = folder / "support"
-    shutil.copytree(onboard.RECORDS, records)
-    tiny = onboard_cli.write_tiny(folder / "tiny")
-    (folder / "shrunk").mkdir()
-    shrunk = onboard_cli.write_shrunk("qwen3.5-0.8b-base", folder / "shrunk")
-    verdicts = {}
-    with pytest.MonkeyPatch.context() as patch:
-        for name, contract in TWO_BIT_SHAPES.items():
-            patch.setitem(kp.CONTRACTS, name, contract)
-        for name in TWO_BIT_SHAPES:
-            made = [(tiny, onboard_cli.TINY_SOURCE)] + ([(shrunk, onboard_cli.shrunk_source("qwen3.5-0.8b-base"))]
-                                                        if name in RELEASED_SHAPES else [])
-            for checkpoint, source in made:
-                verdicts[(name, source)] = onboard.gate(checkpoint, name, source=source, records=records)["passed"]
-    return records, verdicts
+    return ShapeRecords(tmp_path_factory.mktemp("two-bit-shapes"))
 
 
 @pytest.fixture
-def two_bit_shapes(_shape_records):
-    """The study shapes defined for this test as kilearn defined them, and `onboard.RECORDS` the session's folder, which
-    holds their records beside kilearn's own. Its own patches: a test that undoes its monkeypatch keeps the shapes."""
-    with pytest.MonkeyPatch.context() as patch, kilearn_records(_shape_records[0]):
+def two_bit_shapes(request, _shape_records):
+    """The study shapes defined for this test as kilearn defined them, and `onboard.RECORDS` a folder that holds
+    kilearn's own records and the records of the shapes the test names with `shape_records` (on its module or on
+    itself), each gated the first time a test names it. A shape it does not name has no record there, and admission
+    refuses it as it refuses any shape without one. Its own patches: a test that undoes its monkeypatch keeps the
+    shapes."""
+    names = {name for mark in request.node.iter_markers("shape_records") for name in mark.args}
+    if unknown := sorted(names - set(TWO_BIT_SHAPES)):
+        raise ValueError(f"shape_records names shapes conftest.py does not define: {unknown}")
+    folder = _shape_records.records(names)
+    with pytest.MonkeyPatch.context() as patch, kilearn_records(folder):
         for name, contract in TWO_BIT_SHAPES.items():
             patch.setitem(kp.CONTRACTS, name, contract)
-        yield _shape_records[0]
+        yield folder
 
 
 @pytest.fixture
 def two_bit_shape_gates(_shape_records):
-    """Each study shape's gate verdict in this session, by (shape, source), and the pairs that must be there: every
-    shape on the tiny model, and the released shapes on the shrunk release as well."""
+    """Every study shape gated (those no test has named yet, now), and each gate's verdict in this session by (shape,
+    source), with the pairs that must be there: every shape on the tiny model, and the released shapes on the shrunk
+    release as well."""
     from kilearn.cli import onboard as onboard_cli
 
+    _shape_records.gate(TWO_BIT_SHAPES)
     expected = {(name, onboard_cli.TINY_SOURCE) for name in TWO_BIT_SHAPES} | {
         (name, onboard_cli.shrunk_source("qwen3.5-0.8b-base")) for name in RELEASED_SHAPES}
-    return dict(_shape_records[1]), expected
+    return dict(_shape_records.verdicts), expected
