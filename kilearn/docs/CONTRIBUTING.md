@@ -87,6 +87,11 @@ checking anything. So a test changes what kilearn reads through a named seam in 
   the package that binds it, and refuses a name no module binds.
 - **A registry**: its own seam puts it back in place after the block (`kilearn_records`, `isolated_onboarding`,
   `isolated_contracts`; kilearn-run's `isolated_signal_kinds`).
+- **The mesh** (`kilearn.mesh`): a test that plays a rank replaces what it reads of the mesh with `patched(kmesh,
+  gather=..., rank=...)`. kilearn's modules read the mesh through it when they call it (`from kilearn import mesh as
+  kmesh`, then `kmesh.gather(...)`), never `from kilearn.mesh import gather`, so the patch reaches every reader:
+  `tests/test_testing_seams.py` imports every module of kilearn and fails while one binds a function of the mesh
+  (exported or private) itself. What `join` keeps (`_held`) is a dict filled in place, under `restored`.
 - **A test that asserts something never runs**, by patching it to raise, also shows that the patch fires where it must.
 
 kilearn-run's environments and kilearn-cloud's providers have registry seams of their own too:
