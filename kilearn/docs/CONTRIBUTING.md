@@ -92,3 +92,11 @@ checking anything. So a test changes what kilearn reads through a named seam in 
 `monkeypatch.setitem` on a registry's own dict reaches every reader already, and so does a setting read through its
 package when it is used (`w2.DENSE_BLOCK`). What belongs to the process (`sys.argv`, `sys.path`, `torch.load`) is
 patched as before. Older tests that patch module globals are converted as their files are next touched.
+
+kilearn's own support records (`kilearn/support/`, `onboard.RECORDS`) are never a test's to write. A test that gates
+names a records folder of its own (`onboard.gate(..., records=folder)`), even where a fixture has redirected `RECORDS`
+there with `kilearn_records`, so that the write does not depend on the redirect. Only a test of the default itself
+(the gate command told no folder) writes through the redirect. The conftests check the folder after every test and
+at the end of the run (`tools/records_guard.py`): a test that writes, changes or deletes anything there fails at its
+tear-down, naming what it touched, and the run fails too. What the folder held when the run started (your own edits,
+committed or not) fails nothing.

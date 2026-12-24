@@ -19,9 +19,10 @@ An edit to the body of a file already shipped changes no file set; the editable 
 Tests run against the installed wheels too, and a test can fail only there (one that reads a checkout file through
 a package's path). So a pull request that adds or changes test files (`test_*.py` under
 `kilearn/tests/`, `cloud/tests/`, `run/tests/`) and ships nothing else runs just those files against the built wheels,
-in T0's `tests` job. Two kinds of test change run the whole `packages` job
+in T0's `tests` job. Three kinds of test change run the whole `packages` job
 instead, since one job could not hold them in the twenty minutes: a `conftest.py` (it governs every test below it),
-and a file `tools/t0_halves.py` spreads over the parts by case (`BY_CASE`, each nearly a part by itself).
+the records guard the conftests load (`tools/records_guard.py`, every test), and a file `tools/t0_halves.py`
+spreads over the parts by case (`BY_CASE`, each nearly a part by itself).
 Only the Python standard library is used.
 """
 from __future__ import annotations
@@ -36,6 +37,7 @@ PACKAGES = ("kilearn/kilearn/", "cloud/kilearn_cloud/", "run/kilearn_run/")
 NAMES = ("pyproject.toml", "MANIFEST.in", "LICENSE")
 FILES = ("tools/verify_installation.py", "tools/t0_halves.py", "tools/t0_parts.json", "Makefile",
          ".github/workflows/t0.yml")
+GUARD = "tools/records_guard.py"  # the conftests load it into every test
 SUITES = ("kilearn", "cloud", "run")  # each suite's tests are <suite>/tests/
 TEST = re.compile(r"(kilearn|cloud|run)/tests/(?:.+/)?test_[^/]*\.py")
 
@@ -77,6 +79,8 @@ def reasons(lines: Iterable[str]) -> list[str]:
                 found.append(f"{status[0]} {path}: the files a wheel holds")
             elif name == "conftest.py":
                 found.append(f"{status[0]} {path}: a conftest, every test it governs")
+            elif path == GUARD:
+                found.append(f"{status[0]} {path}: the records guard, every test it governs")
             elif TEST.fullmatch(path) and _case_key(path) in BY_CASE:
                 found.append(f"{status[0]} {path}: a test file spread over the parts by case")
     return found
