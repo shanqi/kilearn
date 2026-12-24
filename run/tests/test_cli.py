@@ -306,8 +306,7 @@ def test_a_train_is_refused_before_it_says_where_the_run_is_written(capsys, tmp_
 
 
 @pytest.mark.slow
-def test_a_recipe_runs_from_plan_to_verdict_through_the_command_line(capsys, tmp_path, word_tokenizer, tiny_base,
-                                                                     monkeypatch):
+def test_a_recipe_runs_from_plan_to_verdict_through_the_command_line(capsys, tmp_path, word_tokenizer, tiny_base):
     from kilearn.codec import Codec
     from kilearn_run import site
 
@@ -347,17 +346,19 @@ def test_a_recipe_runs_from_plan_to_verdict_through_the_command_line(capsys, tmp
         cli.main(["conclude", str(tmp_path / "runs" / "tiny")])
     asked, built = [], []
     real = site.admit_for
-    monkeypatch.setattr(site, "admit_for", lambda policy, records_dir=None: asked.append(policy)
-                        or real(policy, records_dir))
     import kilearn_run.device
 
     build = kilearn_run.device.backend_for
-    with patched(kilearn_run.device, backend_for=lambda name, run_options=None: built.append(run_options)
-                 or build(name, run_options=run_options)):
+    with (patched(site, admit_for=lambda policy, records_dir=None: asked.append((policy, records_dir))
+                  or real(policy, records_dir)),
+          patched(kilearn_run.device, backend_for=lambda name, run_options=None: built.append(run_options)
+                  or build(name, run_options=run_options))):
         code, _, _ = run(capsys, "profile", recipe, "--warmup", 1, "--steps", 1, "--top", 3, "--out",
                          tmp_path / "p.json")
     profile = json.loads((tmp_path / "p.json").read_text())
-    assert code == 0 and asked == ["strict"] and profile["recipe"] == "tiny-copy" and profile["rows_per_step"] == 8
+    # the recipe's policy, through the project's own records: a profile has no run folder to name
+    assert code == 0 and asked == [("strict", None)]
+    assert profile["recipe"] == "tiny-copy" and profile["rows_per_step"] == 8
     # the recipe's run options reach the backend as it is built (its CUDA allocator is applied before CUDA starts)
     assert built == [{"compile": []}]
 
@@ -500,12 +501,11 @@ def test_a_conclude_seeds_the_global_generators_for_the_control_it_trains(capsys
 
 
 @pytest.mark.slow
-def test_a_probe_builds_its_backend_with_the_runs_options(capsys, tmp_path, word_tokenizer, tiny_base, monkeypatch):
+def test_a_probe_builds_its_backend_with_the_runs_options(capsys, tmp_path, word_tokenizer, tiny_base):
     import shutil
 
     import kilearn_run.device
     from kilearn.codec import Codec
-    from kilearn_run.evals import probes
 
     codec = Codec.load(word_tokenizer)
     shutil.copytree(word_tokenizer, tiny_base.parent / "tokenizer")  # a probe reads the codec beside the base
@@ -527,7 +527,6 @@ def test_a_probe_builds_its_backend_with_the_runs_options(capsys, tmp_path, word
         built.append((name, run_options))
         raise Stop  # what follows needs a task's items, which a copy task has not
 
-    monkeypatch.setattr(probes, "items", lambda set_dir, split, n: [{"id": "test-0000"}])
     with patched(kilearn_run.device, backend_for=backend_for):
         with pytest.raises(Stop):
             cli.main(["probe", str(tmp_path / "runs" / "tiny"), "--data", str(tmp_path)])
