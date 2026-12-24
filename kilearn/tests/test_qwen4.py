@@ -3,6 +3,7 @@ the experts and n-gram table merged as transformers' loader merges them, the spa
 no gradient by design, packed rows refused until G7 passes, and LoRA on each group of its non-expert linears."""
 
 import collections
+import copy
 import json
 import sys
 
@@ -99,12 +100,17 @@ def test_a_missing_expert_is_refused(tmp_path):
 
 
 def test_the_selector_is_declared_to_receive_no_gradient_and_g8_names_it_otherwise(tmp_path, monkeypatch):
+    """G8 passes the model with its selector declared, and fails the same weights without the declaration, naming
+    the selector's parameters. 30 steps are enough for this model's loss to halve, as G8 asks (5 are not, and G8
+    would fail either way); G8 trains the model it is given, so the negative control starts from a copy."""
     model, _ = _model(tmp_path)
     declared = onboard.no_gradient(model)
     assert declared and all(".self_attn.indexer." in n for n in declared)
-    assert onboard.g8(model, steps=5)["no_gradient"] == []
+    untrained = copy.deepcopy(model)
+    passed = onboard.g8(model, steps=30)
+    assert passed["passed"], passed
     monkeypatch.delitem(onboard.NO_GRADIENT, QWEN4)  # negative control: without the declaration G8 fails on it
-    result = onboard.g8(model, steps=5)
+    result = onboard.g8(untrained, steps=30)
     assert not result["passed"] and result["no_gradient"] == sorted(declared)
 
 
