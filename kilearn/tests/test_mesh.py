@@ -605,7 +605,7 @@ _ACROSS = (
     "kmesh.shard(model, model.model.layers, mesh)\n"
     "name, p = next((n, p) for n, p in model.named_parameters() if kmesh.sharded(p))\n"
     "got = kmesh.rows(p, mesh)\n"
-    "optimizer = torch.optim.AdamW(model.parameters(), lr=1e-2)\n"
+    "optimizer = torch.optim.SGD(model.parameters(), lr=0.5)\n"
     "rows = torch.randint(0, 256, (8, 17), generator=torch.Generator().manual_seed(4))\n"
     "mine = rows[kmesh.share(torch.arange(8), mesh)]\n"
     "for _ in range(2):\n"
@@ -624,8 +624,10 @@ _ACROSS = (
 def test_a_mesh_across_machines_trains_as_one_machine_of_all_its_ranks(tmp_path, monkeypatch):
     """Four ranks on gloo as two machines of two (hybrid: each machine holds the model sharded over its own two ranks)
     against the same four ranks as one machine. Every rank takes its own quarter of a step's rows and the totals and
-    gathers are over all four; a parameter is cut in two, a machine's first rank holding the first half. Two AdamW
-    steps leave the same weights, to float32 rounding (the gradient is averaged in another order)."""
+    gathers are over all four; a parameter is cut in two, a machine's first rank holding the first half. Two SGD
+    steps leave the same weights, to float32 rounding (the gradient is averaged in another order). Not Adam: it
+    divides each entry's gradient by its own size, so where a gradient is near zero the order's rounding can become
+    a step of the whole rate (seen on Linux CI)."""
     seen, states = {}, {}
     for nodes in (1, 2):
         out = tmp_path / f"state-{nodes}.pt"
