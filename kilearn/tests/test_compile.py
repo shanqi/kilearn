@@ -22,7 +22,7 @@ from kilearn import scoring
 from kilearn import signals as ks
 from kilearn import spec
 from kilearn.codec import Codec, Turn
-from kilearn.testing import tiny_config, word_level_tokenizer
+from kilearn.testing import patched, tiny_config, word_level_tokenizer
 
 pytestmark = pytest.mark.t0
 
@@ -449,7 +449,7 @@ def test_packing_puts_two_examples_that_fill_a_row_exactly_into_one_row(qwen, tm
     assert apart == 1  # negative control: one token less and the second example opens the next batch
 
 
-def test_a_model_trains_from_the_compiled_set_and_its_artifact_binds_to_the_codec(qwen, gemma, tmp_path, monkeypatch):
+def test_a_model_trains_from_the_compiled_set_and_its_artifact_binds_to_the_codec(qwen, gemma, tmp_path):
     # CI memory. With the model's own vocabulary (248,077 tokens: the set uses Qwen's chat-control tokens, at the top
     # of it, so the vocabulary cannot shrink), each save fingerprints 64 probes of 33 tokens over every logit: about
     # 2 GB of fp32 logits and as much again for their log-softmax. The test peaked at 7.1 GB, a CI runner's whole
@@ -457,28 +457,31 @@ def test_a_model_trains_from_the_compiled_set_and_its_artifact_binds_to_the_code
     # so they are fingerprinted with 4 probes here; nothing this test claims depends on the count. Until the
     # fingerprint computes in chunks.
     probes = fp.probes
-    monkeypatch.setattr(fp, "N_PROBES", 4)
-    monkeypatch.setattr(fp, "probes", lambda vocab_size, **kw: probes(vocab_size, **{"n": 4, **kw}))
-    rs = bundle()
-    c = compiled(qwen, rs, tmp_path)
-    config = tiny_config()
-    config.vocab_size = len(qwen.tokenizer)  # the model's own vocabulary
-    model = km.build(config, seed=0)
-    history = loop.train(model, kp.Full(), kd.ShardStream(c["dir"], batch_size=1, seed=1, purpose="personal_training", records=rs, now=NOW), [ks.CrossEntropy()], "fp32",
-                         optimizer=torch.optim.AdamW(model.parameters(), lr=1e-3), steps=2)
-    assert len(history) == 2 and all(h.weight["ce"] > 0 for h in history)
-    manifest = ck.save(model, tmp_path / "art", precision="fp32", codec=qwen.identity, data_sha256=c["manifest"]["digest"])
-    assert manifest["chat_codec_sha256"] == qwen.chat_codec_sha256 and manifest["lineage"]["data_sha256"] == c["manifest"]["digest"]
-    assert manifest["fingerprint"]["probes"]["count"] == 4 and manifest["fingerprint"]["shape"] == [4, 32]
-    _, loaded = ck.load(tmp_path / "art")
-    kd.ShardStream(c["dir"], batch_size=1, seed=1, model_manifest=loaded, purpose="personal_training", records=rs, now=NOW)  # the matching codec
-    other = compiled(gemma, bundle(), tmp_path, "gemma")
-    with pytest.raises(ValueError, match="codec.mismatch"):
-        kd.ShardStream(other["dir"], batch_size=1, seed=1, model_manifest=loaded, purpose="personal_training", records=rs, now=NOW)
-    unbound = ck.save(model, tmp_path / "unbound", precision="fp32")
-    kd.ShardStream(other["dir"], batch_size=1, seed=1, model_manifest=unbound, purpose="personal_training", records=rs, now=NOW)  # records no codec: admits any, unbound
-    with pytest.raises(ValueError, match="tokenizer_sha256 and chat_codec_sha256"):
-        ck.save(model, tmp_path / "half", precision="fp32", codec={"tokenizer_sha256": "x" * 64})
+    with patched(fp, N_PROBES=4, probes=lambda vocab_size, **kw: probes(vocab_size, **{"n": 4, **kw})):
+        # seen first in a save of the tiny vocabulary: a patch that reached nothing would fingerprint 64 probes over
+        # the model's own before an assert below could fail
+        tiny = ck.save(km.build(tiny_config(), seed=0), tmp_path / "tiny", precision="fp32")["fingerprint"]
+        assert tiny["probes"]["count"] == 4 and tiny["shape"] == [4, 32]
+        rs = bundle()
+        c = compiled(qwen, rs, tmp_path)
+        config = tiny_config()
+        config.vocab_size = len(qwen.tokenizer)  # the model's own vocabulary
+        model = km.build(config, seed=0)
+        history = loop.train(model, kp.Full(), kd.ShardStream(c["dir"], batch_size=1, seed=1, purpose="personal_training", records=rs, now=NOW), [ks.CrossEntropy()], "fp32",
+                             optimizer=torch.optim.AdamW(model.parameters(), lr=1e-3), steps=2)
+        assert len(history) == 2 and all(h.weight["ce"] > 0 for h in history)
+        manifest = ck.save(model, tmp_path / "art", precision="fp32", codec=qwen.identity, data_sha256=c["manifest"]["digest"])
+        assert manifest["chat_codec_sha256"] == qwen.chat_codec_sha256 and manifest["lineage"]["data_sha256"] == c["manifest"]["digest"]
+        assert manifest["fingerprint"]["probes"]["count"] == 4 and manifest["fingerprint"]["shape"] == [4, 32]
+        _, loaded = ck.load(tmp_path / "art")
+        kd.ShardStream(c["dir"], batch_size=1, seed=1, model_manifest=loaded, purpose="personal_training", records=rs, now=NOW)  # the matching codec
+        other = compiled(gemma, bundle(), tmp_path, "gemma")
+        with pytest.raises(ValueError, match="codec.mismatch"):
+            kd.ShardStream(other["dir"], batch_size=1, seed=1, model_manifest=loaded, purpose="personal_training", records=rs, now=NOW)
+        unbound = ck.save(model, tmp_path / "unbound", precision="fp32")
+        kd.ShardStream(other["dir"], batch_size=1, seed=1, model_manifest=unbound, purpose="personal_training", records=rs, now=NOW)  # records no codec: admits any, unbound
+        with pytest.raises(ValueError, match="tokenizer_sha256 and chat_codec_sha256"):
+            ck.save(model, tmp_path / "half", precision="fp32", codec={"tokenizer_sha256": "x" * 64})
 
 
 def test_a_text_the_template_does_not_render_verbatim_is_refused_and_counted(qwen, tmp_path):

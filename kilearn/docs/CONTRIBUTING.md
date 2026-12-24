@@ -104,6 +104,11 @@ checking anything. So a test changes what kilearn reads through a named seam in 
   on the test's time well clear of the real wait. A patch that reaches nothing would otherwise pass, only slower.
   kilearn-run's `backoff` fixture records the waits `kilearn_run.serve` asks for between tries
   (`patched(serve, _sleep=...)`), and the tests that retry assert them.
+- **A hook replaced only to save memory** is seen to reach its reader on something small first, since a patch that
+  reaches nothing would spend the memory before an assert could fail. The test that fingerprints a model's whole
+  vocabulary with 4 probes (`patched(fp, N_PROBES=4, probes=...)`) first saves a tiny model and checks it was
+  fingerprinted with 4. kilearn's modules read the fingerprint through its module (`fp.write(...)`), and
+  `tests/test_testing_seams.py` fails while one binds a function of it itself.
 
 kilearn-run's environments and kilearn-cloud's providers have registry seams of their own too:
 `kilearn_run.testing.isolated_environments` and `kilearn_cloud.testing.isolated_providers`. kilearn-cloud does not
