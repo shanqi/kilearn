@@ -24,6 +24,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import functools
+import sys
 from pathlib import Path
 
 import torch
@@ -169,13 +170,22 @@ def admitter(policy: str, records: Path) -> functools.partial:
 def isolated_signal_kinds():
     """The signal kinds a recipe may name (`recipe.register_signal_kind`), and what each trains on, as they are now,
     back after the block: a kind the block registers lasts for the block, not for the process."""
-    from kilearn.testing import patched, restored
+    from kilearn.testing import restored
 
     from kilearn_run import recipe as rc
 
-    # register_signal_kind rebinds SIGNAL_KINDS: patched to itself, every binding of it is put back after the block
-    with restored(rc._SIGNAL_KINDS, rc._TRAINS_ON), patched(rc, SIGNAL_KINDS=rc.SIGNAL_KINDS):
-        yield
+    # register_signal_kind writes its two tables in place and binds SIGNAL_KINDS anew in its own module. Each module of
+    # kilearn-run that binds SIGNAL_KINDS gets back the tuple it held, whichever one the block rebound. After a split
+    # the package's re-export is a binding apart, and `patched(rc, SIGNAL_KINDS=...)` would put back only the modules
+    # holding the package's tuple, leaving the module that rebinds it with the block's kinds.
+    held = {m: vars(m)["SIGNAL_KINDS"] for k, m in sys.modules.copy().items()
+            if k.split(".")[0] == "kilearn_run" and m is not None and "SIGNAL_KINDS" in vars(m)}
+    try:
+        with restored(rc._SIGNAL_KINDS, rc._TRAINS_ON):
+            yield
+    finally:
+        for module, kinds in held.items():
+            module.SIGNAL_KINDS = kinds
 
 
 def isolated_environments():

@@ -137,4 +137,6 @@ A value kilearn binds anew as it runs, such as what `kilearn.contributions` has 
 ends), is patched in the module that binds and reads it. A copy bound in another module, such as a re-export after a
 split, keeps the value it was imported with: once anything has loaded, `patched` on the package would take that copy
 for the one to replace and leave the loader's alone. `tests/test_contributions.py`'s `installed` finds the loader
-through `contributions.loaded`.
+through `contributions.loaded`. A seam that only puts such a value back, setting nothing, puts back every binding of
+it, each to what it held, and need not know which module binds it anew: kilearn-run's `isolated_signal_kinds` does so
+for `recipe.SIGNAL_KINDS`, which `register_signal_kind` binds anew.
