@@ -28,7 +28,7 @@ from kilearn_run import signals as ls
 from kilearn_run import site
 from kilearn_run.data import compiled
 from kilearn_run.data.stream import PAIR_ROLE, PairStream, SoftStream, Stream, shuffled_labels
-from kilearn_run.device import Backend, Session, backend_for
+from kilearn_run.device import Backend, Session
 from kilearn_run.hashing import sha256_file, sha256_json
 from kilearn_run.recipe import Recipe
 from kilearn_run.recipe import from_record as recipe_from_record
@@ -153,6 +153,8 @@ class Runner:
         """`global_rng`: how a command that owns its process seeded the global generators before the backend was built
         (`kilearn-run train`), recorded in the run's manifest and its control's; None, as library calls leave it: the
         generators are as the caller left them, and a runner never changes them."""
+        from kilearn_run.device import backend_for
+
         self.recipe = recipe
         self.out_root = Path(out_root)
         if name is not None and (not name or "/" in name or name in (".", "..")):  # one folder under out_root

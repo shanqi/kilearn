@@ -12,7 +12,7 @@ import pytest
 import torch
 import yaml
 from kilearn import model as km
-from kilearn.testing import tiny_config
+from kilearn.testing import patched, tiny_config
 from kilearn_run import cli, testing
 from kilearn_run.data import chat
 from safetensors.torch import load_file, save_file
@@ -352,9 +352,10 @@ def test_a_recipe_runs_from_plan_to_verdict_through_the_command_line(capsys, tmp
     import kilearn_run.device
 
     build = kilearn_run.device.backend_for
-    monkeypatch.setattr(kilearn_run.device, "backend_for", lambda name, run_options=None: built.append(run_options)
-                        or build(name, run_options=run_options))
-    code, _, _ = run(capsys, "profile", recipe, "--warmup", 1, "--steps", 1, "--top", 3, "--out", tmp_path / "p.json")
+    with patched(kilearn_run.device, backend_for=lambda name, run_options=None: built.append(run_options)
+                 or build(name, run_options=run_options)):
+        code, _, _ = run(capsys, "profile", recipe, "--warmup", 1, "--steps", 1, "--top", 3, "--out",
+                         tmp_path / "p.json")
     profile = json.loads((tmp_path / "p.json").read_text())
     assert code == 0 and asked == ["strict"] and profile["recipe"] == "tiny-copy" and profile["rows_per_step"] == 8
     # the recipe's run options reach the backend as it is built (its CUDA allocator is applied before CUDA starts)
@@ -527,11 +528,11 @@ def test_a_probe_builds_its_backend_with_the_runs_options(capsys, tmp_path, word
         raise Stop  # what follows needs a task's items, which a copy task has not
 
     monkeypatch.setattr(probes, "items", lambda set_dir, split, n: [{"id": "test-0000"}])
-    monkeypatch.setattr(kilearn_run.device, "backend_for", backend_for)
-    with pytest.raises(Stop):
-        cli.main(["probe", str(tmp_path / "runs" / "tiny"), "--data", str(tmp_path)])
-    with pytest.raises(Stop):
-        cli.main(["probe", str(tmp_path / "runs" / "tiny"), "--data", str(tmp_path), "--backend", "torch:cpu"])
+    with patched(kilearn_run.device, backend_for=backend_for):
+        with pytest.raises(Stop):
+            cli.main(["probe", str(tmp_path / "runs" / "tiny"), "--data", str(tmp_path)])
+        with pytest.raises(Stop):
+            cli.main(["probe", str(tmp_path / "runs" / "tiny"), "--data", str(tmp_path), "--backend", "torch:cpu"])
     assert built == [("torch:cpu", {"compile": []})] * 2
 
 
