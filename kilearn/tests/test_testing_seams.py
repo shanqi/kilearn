@@ -183,6 +183,24 @@ def test_kilearn_reads_the_mesh_through_its_module_so_a_patch_of_the_mesh_reache
     assert seen["probe"] == ["kilearn.w2.seam_probe.gather is kilearn.mesh.gather"]
 
 
+def test_kilearn_reads_the_fingerprint_through_its_module_so_a_patch_of_the_probes_reaches_every_reader():
+    """The same for the fingerprint: a test that fingerprints the whole vocabulary with fewer probes does
+    `patched(fp, N_PROBES=4, probes=...)`, which reaches `kilearn.fingerprint`, whose `write` reads both when it runs.
+    kilearn's other modules read the fingerprint through the module when they call it (`from kilearn import
+    fingerprint as fp`, then `fp.write(...)`), so none may bind a function it defines or exports itself; `write` is
+    named, though not exported, so a move out of it is checked too. `N_PROBES` is not: a number bound elsewhere cannot
+    be told from it by identity. The probe, a module that binds `probes`, is found."""
+    from kilearn import fingerprint
+
+    seen = _copies("kilearn", "kilearn.fingerprint", [*fingerprint.__all__, "write"], ["kilearn.examples"],
+                   ["kilearn.cli.seam_probe", "probes"])
+    readers = {"kilearn.checkpoint", "kilearn.adapters", "kilearn.cli.accelerator_gate"}
+    assert readers <= set(seen["loaded"])
+    assert {"probes", "write", "verify", "_verified_tensors"} <= set(seen["checked"]) and "N_PROBES" not in seen["checked"]
+    assert seen["copies"] == []
+    assert seen["probe"] == ["kilearn.cli.seam_probe.probes is kilearn.fingerprint.probes"]
+
+
 def test_kilearn_run_reads_backend_for_through_its_device_package_so_a_patch_of_it_reaches_every_reader():
     """The same for kilearn-run, which depends on kilearn: a test that replaces how a backend is built does
     `patched(kilearn_run.device, backend_for=...)`, which reaches the package and its modules. kilearn-run's other
