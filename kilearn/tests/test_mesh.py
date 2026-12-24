@@ -8,6 +8,7 @@ import os
 import socket
 import subprocess
 import sys
+import time
 import types
 
 
@@ -28,7 +29,7 @@ from kilearn import teacher as kt
 from kilearn import w2
 from kilearn.w2 import distill
 from kilearn import testing
-from kilearn.testing import tiny_config, two_bit_start
+from kilearn.testing import patched, restored, tiny_config, two_bit_start
 
 pytestmark = [pytest.mark.t0, pytest.mark.usefixtures("two_bit_shapes")]  # the study shapes (conftest.py)
 
@@ -57,7 +58,7 @@ def files(tmp_path_factory):
     return paths
 
 
-def test_the_distance_from_the_hadamard_is_reduced_over_every_rank(files, monkeypatch):
+def test_the_distance_from_the_hadamard_is_reduced_over_every_rank(files):
     """The two figures a sharded run logs for its rotation, held to the one-process figures with the largest angle
     on the OTHER rank: this rank holds the first rows of every set of angles, the other rank's reduction of the
     rest (sum of squares, count, largest) comes back from the gather. In the two-rank runs above the largest angle
@@ -75,10 +76,9 @@ def test_the_distance_from_the_hadamard_is_reduced_over_every_rank(files, monkey
     cut = lambda t: t.shape[0] // 2
     rest = [model.get_parameter(name).detach().double()[cut(model.get_parameter(name)):] for name in names]
     other = (sum(float(r.square().sum()) for r in rest), sum(r.numel() for r in rest), max(float(r.abs().max()) for r in rest))
-    monkeypatch.setattr(kmesh, "sharded", lambda tensor: True)
-    monkeypatch.setattr(kmesh, "local", lambda tensor: tensor[:cut(tensor)])
-    monkeypatch.setattr(kmesh, "gather", lambda mine, mesh: [mine, other])
-    largest, rms = distill.rotation_moved(model, mesh=object())
+    with patched(kmesh, sharded=lambda tensor: True, local=lambda tensor: tensor[:cut(tensor)],
+                 gather=lambda mine, mesh: [mine, other]):
+        largest, rms = distill.rotation_moved(model, mesh=object())
     want_largest, want_rms = w2.rotation_moved(model)
     assert largest == pytest.approx(want_largest, rel=1e-9) and rms == pytest.approx(want_rms, rel=1e-9)
     assert largest > max(float(model.get_parameter(n)[:cut(model.get_parameter(n))].abs().max()) for n in names)
@@ -132,21 +132,21 @@ def test_a_step_gives_ranks_whose_weights_differ_the_step_s_totals(monkeypatch):
     given = []
     metrics = loop.StepMetrics(step=0, loss={"ce": 0.0}, weight={"ce": 1.0}, grad_norm=0.0, quarantined=(), masked={"ce": 0.0})
     monkeypatch.setattr(loop, "step", lambda *a, totals=None, **k: given.append(totals) or metrics)
-    monkeypatch.setattr(kmesh, "total", lambda values, mesh: torch.as_tensor(values, dtype=torch.float64))
     run = types.SimpleNamespace(params=kp.Full())
-    monkeypatch.setattr(kmesh, "gather", lambda mine, mesh: [mine, {n: [v / 2 for v in values] for n, values in mine.items()}])
-    kmesh.step(nn.Linear(2, 2), run, [batch], [ks.CrossEntropy()], None, mesh=None)
-    assert given[-1] == {"ce": [12.0]}  # 16 here and 8 there: 24 in the step, 12 a rank
     banked = types.SimpleNamespace(params=_Banked())
-    monkeypatch.setattr(kmesh, "gather", lambda mine, mesh: [mine, {n: [values[0] + 2, values[1] - 2] for n, values in mine.items()}])
-    kmesh.step(nn.Linear(2, 2), banked, [batch], [ks.CrossEntropy()], None, mesh=None)
-    assert given[-1] == {"ce": [9.0, 7.0]}
-    monkeypatch.setattr(kmesh, "gather", lambda mine, mesh: [mine, mine])
-    kmesh.step(nn.Linear(2, 2), run, [batch], [ks.CrossEntropy()], None, mesh=None)
-    assert given[-1] is None  # equal weights: each rank's own total is the step's over the ranks
-    monkeypatch.setattr(kmesh, "gather", lambda mine, mesh: [mine, {n: [sum(values)] for n, values in mine.items()}])
-    with pytest.raises(ValueError, match=r"ce: \[1, 2\] normalisation groups"):
-        kmesh.step(nn.Linear(2, 2), banked, [batch], [ks.CrossEntropy()], None, mesh=None)
+    with patched(kmesh, total=lambda values, mesh: torch.as_tensor(values, dtype=torch.float64)):
+        with patched(kmesh, gather=lambda mine, mesh: [mine, {n: [v / 2 for v in values] for n, values in mine.items()}]):
+            kmesh.step(nn.Linear(2, 2), run, [batch], [ks.CrossEntropy()], None, mesh=None)
+        assert given[-1] == {"ce": [12.0]}  # 16 here and 8 there: 24 in the step, 12 a rank
+        with patched(kmesh, gather=lambda mine, mesh: [mine, {n: [values[0] + 2, values[1] - 2] for n, values in mine.items()}]):
+            kmesh.step(nn.Linear(2, 2), banked, [batch], [ks.CrossEntropy()], None, mesh=None)
+        assert given[-1] == {"ce": [9.0, 7.0]}
+        with patched(kmesh, gather=lambda mine, mesh: [mine, mine]):
+            kmesh.step(nn.Linear(2, 2), run, [batch], [ks.CrossEntropy()], None, mesh=None)
+        assert given[-1] is None  # equal weights: each rank's own total is the step's over the ranks
+        with patched(kmesh, gather=lambda mine, mesh: [mine, {n: [sum(values)] for n, values in mine.items()}]):
+            with pytest.raises(ValueError, match=r"ce: \[1, 2\] normalisation groups"):
+                kmesh.step(nn.Linear(2, 2), banked, [batch], [ks.CrossEntropy()], None, mesh=None)
 
 
 def test_parts_given_the_step_s_totals_average_to_the_whole_step_s_gradient():
@@ -254,7 +254,7 @@ def test_the_store_s_host_closes_it_only_after_every_other_rank_has_left():
         assert f"kilearn.mesh: rank {r} left its group" in err, err
 
 
-def test_a_host_waiting_for_a_rank_that_never_leaves_says_how_many_did(monkeypatch):
+def test_a_host_waiting_for_a_rank_that_never_leaves_says_how_many_did():
     """A rank that ends badly after the barrier never counts itself out: the store's host does not wait for it for
     good, it fails after LEAVE_SECONDS and says how many of the other ranks it saw leave. Negative control: with every
     other rank counted, it returns."""
@@ -267,14 +267,16 @@ def test_a_host_waiting_for_a_rank_that_never_leaves_says_how_many_did(monkeypat
             self.count += n
             return self.count
 
-    monkeypatch.setattr(kmesh, "LEAVE_SECONDS", 0.2)
-    monkeypatch.setattr(kmesh, "_held", {"store": Store(1), "rank": 0, "world": 3})
-    with pytest.raises(RuntimeError, match="for the other 2 ranks to leave and 1 did"):
+    with restored(kmesh._held), patched(kmesh, LEAVE_SECONDS=0.2):  # what `join` keeps, filled in place
+        kmesh._held.update(store=Store(1), rank=0, world=3)
+        started = time.monotonic()
+        with pytest.raises(RuntimeError, match="for the other 2 ranks to leave and 1 did"):
+            kmesh.leave()
+        assert time.monotonic() - started < 30  # LEAVE_SECONDS, not the minute a run waits
+        assert kmesh._held == {}
+        kmesh._held.update(store=Store(2), rank=0, world=3)
         kmesh.leave()
-    assert kmesh._held == {}
-    monkeypatch.setattr(kmesh, "_held", {"store": Store(2), "rank": 0, "world": 3})
-    kmesh.leave()
-    assert kmesh._held == {}
+        assert kmesh._held == {}
 
 
 def test_a_rank_without_what_a_launcher_gives_is_refused_by_name(monkeypatch):
@@ -364,7 +366,7 @@ def test_the_probe_s_sums_give_its_correlations():
     assert distill._correlation_of_moments(*distill._moments(flat, flat), 5.0)[0] is None
 
 
-def test_a_rank_counts_its_group_offsets_against_the_active_groups_of_its_own_rows(files, monkeypatch):
+def test_a_rank_counts_its_group_offsets_against_the_active_groups_of_its_own_rows(files):
     """The three offset counts of a sharded run, held to the one-process counts on a model whose inactive groups
     (a scale of zero: a structurally zero group) all sit in the OTHER rank's rows. The scales that say which groups
     are active are a buffer, whole on every rank, and a rank must take its own rows of it: this rank is the last
@@ -395,35 +397,32 @@ def test_a_rank_counts_its_group_offsets_against_the_active_groups_of_its_own_ro
         return out
 
     in_use = lambda m, value, n: (value != 0, value.abs() % 2 == 1)
-    monkeypatch.setattr(kmesh, "sharded", lambda tensor: True)
-    monkeypatch.setattr(kmesh, "local", lambda tensor: tensor[cut(tensor):])
-    monkeypatch.setattr(kmesh, "rows", lambda tensor, mesh: slice(cut(tensor), tensor.shape[0]))
-    monkeypatch.setattr(kmesh, "rank", lambda mesh: 1)
-    monkeypatch.setattr(kmesh, "gather", lambda mine, mesh: [tuple(first_rows(in_use)), mine])
-    assert distill.offsets_in_use(model, mesh=object()) == pytest.approx(want_in_use, rel=1e-12)
-    assert 0 < want_in_use[1] < want_in_use[0] < 1
+    with patched(kmesh, sharded=lambda tensor: True, local=lambda tensor: tensor[cut(tensor):],
+                 rows=lambda tensor, mesh: slice(cut(tensor), tensor.shape[0]), rank=lambda mesh: 1,
+                 gather=lambda mine, mesh: [tuple(first_rows(in_use)), mine]):
+        assert distill.offsets_in_use(model, mesh=object()) == pytest.approx(want_in_use, rel=1e-12)
+        assert 0 < want_in_use[1] < want_in_use[0] < 1
 
-    before = distill.offset_steps(model, mesh=object())  # this rank's rows
-    with torch.no_grad():
-        for m in sites:
-            flip = torch.rand(m.w2_offset.shape, generator=generator) < 0.3
-            m.w2_offset[flip] = (m.w2_offset[flip] + 0.25).clamp(max=1.75)
-    names = dict(zip([n for n, m in w2.linears(model).items() if m.offset_spec is not None], sites))
-    steps = lambda m: (w2._offset_value(m.w2_offset, m.offset_spec) * 4).round().to(torch.int16)
-    changed = [0, 0]
-    for name, m in names.items():
-        n = cut(m.w2_offset)
-        active = m.w2_init_scale[:n] > 0
-        changed[0] += int(((steps(m)[:n] != before_whole[name][:n]) & active).sum())
-        changed[1] += int(active.sum())
-    monkeypatch.setattr(kmesh, "gather", lambda mine, mesh: [tuple(changed), mine])
-    got, _ = distill.offsets_changed(model, before, mesh=object())
-    monkeypatch.undo()
+        before = distill.offset_steps(model, mesh=object())  # this rank's rows
+        with torch.no_grad():
+            for m in sites:
+                flip = torch.rand(m.w2_offset.shape, generator=generator) < 0.3
+                m.w2_offset[flip] = (m.w2_offset[flip] + 0.25).clamp(max=1.75)
+        names = dict(zip([n for n, m in w2.linears(model).items() if m.offset_spec is not None], sites))
+        steps = lambda m: (w2._offset_value(m.w2_offset, m.offset_spec) * 4).round().to(torch.int16)
+        changed = [0, 0]
+        for name, m in names.items():
+            n = cut(m.w2_offset)
+            active = m.w2_init_scale[:n] > 0
+            changed[0] += int(((steps(m)[:n] != before_whole[name][:n]) & active).sum())
+            changed[1] += int(active.sum())
+        with patched(kmesh, gather=lambda mine, mesh: [tuple(changed), mine]):
+            got, _ = distill.offsets_changed(model, before, mesh=object())
     want, _ = distill.offsets_changed(model, before_whole)
     assert got == pytest.approx(want, rel=1e-12) and 0 < want < 1
 
 
-def test_the_offsets_drift_and_adamw_s_push_are_reduced_over_every_rank(files, monkeypatch):
+def test_the_offsets_drift_and_adamw_s_push_are_reduced_over_every_rank(files):
     """The four figures a run logs for how its group offsets travel (`_offset_numbers`), held to the one-process
     figures on a model whose inactive groups and whose largest drift both sit in the OTHER rank's rows: this rank is
     the last of two, holds the last rows of every offset latent and of the moments the optimizer keeps for it, and
@@ -475,14 +474,12 @@ def test_the_offsets_drift_and_adamw_s_push_are_reduced_over_every_rank(files, m
         first[3] += float(ratio.square().sum())
         first[4] += int((root[active] < 1e-8).sum())
         first[5] += ratio.numel()
-    monkeypatch.setattr(kmesh, "sharded", lambda tensor: True)
-    monkeypatch.setattr(kmesh, "local", lambda tensor: tensor[cut(tensor):])
-    monkeypatch.setattr(kmesh, "rows", lambda tensor, mesh: slice(cut(tensor), tensor.shape[0]))
-    monkeypatch.setattr(kmesh, "rank", lambda mesh: 1)
-    monkeypatch.setattr(kmesh, "gather", lambda mine, mesh: [tuple(first), mine])
-    got = distill.offset_numbers(model, optimizer, 4, mesh=object())
-    assert got == pytest.approx(want, rel=1e-9)
-    assert got["offset_drift_largest"] > float(distill.offset_drift_parts(model, mesh=object())[1])
+    with patched(kmesh, sharded=lambda tensor: True, local=lambda tensor: tensor[cut(tensor):],
+                 rows=lambda tensor, mesh: slice(cut(tensor), tensor.shape[0]), rank=lambda mesh: 1,
+                 gather=lambda mine, mesh: [tuple(first), mine]):
+        got = distill.offset_numbers(model, optimizer, 4, mesh=object())
+        assert got == pytest.approx(want, rel=1e-9)
+        assert got["offset_drift_largest"] > float(distill.offset_drift_parts(model, mesh=object())[1])
 
 
 def test_a_sharded_probe_of_the_group_offsets_is_the_one_process_probe(files, tmp_path):
@@ -534,7 +531,7 @@ def test_a_sharded_probe_of_the_group_offsets_is_the_one_process_probe(files, tm
     assert not (tmp_path / "other.json").exists()
 
 
-def test_a_trained_sign_whole_on_every_rank_is_counted_once_and_a_sharded_one_by_its_parts(files, monkeypatch):
+def test_a_trained_sign_whole_on_every_rank_is_counted_once_and_a_sharded_one_by_its_parts(files):
     """`signs_flipped` on a mesh of two ranks, both run here through the same code: a sharded latent is counted by
     its parts, each rank its own rows, and the counts are totalled; a latent that is whole on every rank at this
     moment (the root's, after a forward without a backward) is counted once, not once a rank. Rank 1 counts first
@@ -553,11 +550,10 @@ def test_a_trained_sign_whole_on_every_rank_is_counted_once_and_a_sharded_one_by
     cut = lambda t: t.shape[0] // 2
 
     def count_as(rank, total):
-        monkeypatch.setattr(kmesh, "sharded", lambda tensor: tensor is not whole_one)
-        monkeypatch.setattr(kmesh, "local", lambda tensor: tensor if tensor is whole_one
-                            else tensor[:cut(tensor)] if rank == 0 else tensor[cut(tensor):])
-        monkeypatch.setattr(kmesh, "total", total)
-        return distill.signs_flipped(model, mesh=object())
+        local = lambda tensor: (tensor if tensor is whole_one
+                                else tensor[:cut(tensor)] if rank == 0 else tensor[cut(tensor):])
+        with patched(kmesh, sharded=lambda tensor: tensor is not whole_one, local=local, total=total):
+            return distill.signs_flipped(model, mesh=object())
 
     sent = []
     count_as(1, lambda values, mesh, **kw: (sent.append(values[0]), [values[0]])[1])

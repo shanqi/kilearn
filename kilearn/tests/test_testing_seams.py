@@ -1,9 +1,12 @@
 """The seams tests change kilearn through (kilearn.testing). `patched` sets a hook on every module of a package that
 binds it, where a patch of the package alone reaches none of the code that reads it; the registry seams put a registry
-back in place, so every module that reads it, wherever it lives, sees what the test did and then what was there."""
+back in place, so every module that reads it, wherever it lives, sees what the test did and then what was there. kilearn
+reads its mesh through the module, so a patch of the mesh reaches every reader."""
 
 from __future__ import annotations
 
+import json
+import subprocess
 import sys
 import types
 
@@ -85,6 +88,55 @@ def test_a_w2_hook_is_bound_in_several_modules_and_patched_in_all_of_them(monkey
         assert not [name for name, module in list(sys.modules.items()) if name.split(".")[:2] == ["kilearn", "w2"]
                     and module is not None and vars(module).get("_fwht") is original]  # no binding of it is left
     assert w2._fwht is original and all(module._fwht is original for module in readers)
+
+
+# Run in a process of its own: it imports every module of kilearn, and the probe is a module it adds.
+_MESH_COPIES = r"""
+import importlib, json, pkgutil, sys, types
+import kilearn
+from kilearn import mesh
+
+own = {name: value for name, value in vars(mesh).items() if name in (*mesh.__all__, "LEAVE_SECONDS")
+       or callable(value) and getattr(value, "__module__", "").split(".")[:2] == ["kilearn", "mesh"]}
+
+
+def copies():
+    found = []
+    for name, module in sorted(sys.modules.copy().items()):
+        if module is None or name.split(".")[0] != "kilearn" or name.split(".")[:2] == ["kilearn", "mesh"]:
+            continue
+        found += [f"{name}.{bound} is kilearn.mesh.{held}" for bound, value in list(vars(module).items())
+                  for held, mine in own.items() if value is mine]
+    return found
+
+
+for info in pkgutil.walk_packages(kilearn.__path__, "kilearn."):
+    if not info.name.startswith("kilearn.examples."):
+        importlib.import_module(info.name)
+found = copies()
+probe = types.ModuleType("kilearn.w2.seam_probe")
+probe.gather = mesh.gather  # what `from kilearn.mesh import gather` binds
+sys.modules[probe.__name__] = probe
+print(json.dumps({"loaded": sorted(sys.modules), "checked": sorted(own), "copies": found, "probe": copies()}))
+"""
+
+
+def test_kilearn_reads_the_mesh_through_its_module_so_a_patch_of_the_mesh_reaches_every_reader():
+    """A test that plays a rank of a mesh replaces the mesh's collectives with `patched(kmesh, gather=...)`. That
+    reaches the mesh's own functions, which call each other by name, through every module of kilearn.mesh that binds
+    them; and kilearn's other modules, because they read the mesh through it when they call it (`from kilearn import
+    mesh as kmesh`, then `kmesh.gather(...)`). A module that bound one of the mesh's functions (what it exports, and
+    every function it defines) or the setting a test changes itself (`from kilearn.mesh import gather`) would keep the
+    real one under the patch, and a test of it would fail or check nothing. Every module of kilearn is imported, and
+    none may; the probe, a module that does, is found."""
+    done = subprocess.run([sys.executable, "-c", _MESH_COPIES], capture_output=True, text=True, timeout=600)
+    assert done.returncode == 0, done.stderr[-3000:]
+    seen = json.loads(done.stdout.strip().splitlines()[-1])
+    readers = {"kilearn.w2.distill", "kilearn.w2.policy", "kilearn.w2.sft", "kilearn.w2.vq", "kilearn.cli.w2_pilot"}
+    assert readers <= set(seen["loaded"])
+    assert {"gather", "step", "LEAVE_SECONDS"} <= set(seen["checked"]) and any(n.startswith("_") for n in seen["checked"])
+    assert seen["copies"] == []
+    assert seen["probe"] == ["kilearn.w2.seam_probe.gather is kilearn.mesh.gather"]
 
 
 def test_a_restored_table_is_the_same_object_with_what_it_held(probe):
