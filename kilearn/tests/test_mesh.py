@@ -122,7 +122,7 @@ class _Banked(kp.Full):
         return rows[:, None].expand_as(batch.labels)
 
 
-def test_a_step_gives_ranks_whose_weights_differ_the_step_s_totals(monkeypatch):
+def test_a_step_gives_ranks_whose_weights_differ_the_step_s_totals():
     """The ranks' gradients are averaged, so the step is one batch's only when every rank divides each signal by
     the same number in each normalisation group: the step's total over the ranks. Counted before any forward, from
     what each rank reports. Here the other rank is made to report half this one's weight, and the step is run on
@@ -131,10 +131,10 @@ def test_a_step_gives_ranks_whose_weights_differ_the_step_s_totals(monkeypatch):
     batch = kt.rows_batch(torch.randint(0, 16, (2, 9), generator=torch.Generator().manual_seed(0)))
     given = []
     metrics = loop.StepMetrics(step=0, loss={"ce": 0.0}, weight={"ce": 1.0}, grad_norm=0.0, quarantined=(), masked={"ce": 0.0})
-    monkeypatch.setattr(loop, "step", lambda *a, totals=None, **k: given.append(totals) or metrics)
     run = types.SimpleNamespace(params=kp.Full())
     banked = types.SimpleNamespace(params=_Banked())
-    with patched(kmesh, total=lambda values, mesh: torch.as_tensor(values, dtype=torch.float64)):
+    with patched(loop, step=lambda *a, totals=None, **k: given.append(totals) or metrics), \
+            patched(kmesh, total=lambda values, mesh: torch.as_tensor(values, dtype=torch.float64)):
         with patched(kmesh, gather=lambda mine, mesh: [mine, {n: [v / 2 for v in values] for n, values in mine.items()}]):
             kmesh.step(nn.Linear(2, 2), run, [batch], [ks.CrossEntropy()], None, mesh=None)
         assert given[-1] == {"ce": [12.0]}  # 16 here and 8 there: 24 in the step, 12 a rank
@@ -147,6 +147,7 @@ def test_a_step_gives_ranks_whose_weights_differ_the_step_s_totals(monkeypatch):
         with patched(kmesh, gather=lambda mine, mesh: [mine, {n: [sum(values)] for n, values in mine.items()}]):
             with pytest.raises(ValueError, match=r"ce: \[1, 2\] normalisation groups"):
                 kmesh.step(nn.Linear(2, 2), banked, [batch], [ks.CrossEntropy()], None, mesh=None)
+    assert len(given) == 3  # the loop's step was asked three times, and not for the refused one
 
 
 def test_parts_given_the_step_s_totals_average_to_the_whole_step_s_gradient():

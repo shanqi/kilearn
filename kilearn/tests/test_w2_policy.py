@@ -761,24 +761,28 @@ def test_writers_that_share_a_step_write_its_parts_and_a_trainer_reads_it_whole(
         policy.step_parts(_args(files, tmp_path / "y.jsonl", "opd", prompts_per_step=4, step_writers=3))
 
 
-def test_a_sharded_trainer_logs_the_largest_ranks_memory_beside_its_own(monkeypatch):
+def test_a_sharded_trainer_logs_the_largest_ranks_memory_beside_its_own():
     """`distill.mesh_memory`: on a mesh the reading line carries the largest of every rank's peak and held memory
     beside rank 0's own, reduced by maximum; alone, or where the device keeps no high-water mark, only its own."""
     mesh = object()
-    monkeypatch.setattr(distill, "memory", lambda device: {"peak_memory_bytes": 5, "held_memory_bytes": 3})
-    asked = []
+    asked, devices = [], []
+
+    def reporting(peak, held):
+        return lambda device: devices.append(device) or {"peak_memory_bytes": peak, "held_memory_bytes": held}
 
     def total(values, where, op=None):
         asked.append((list(values), where, op))
         return torch.tensor([9.0, 4.0], dtype=torch.float64)
 
     with patched(kmesh, total=total):
-        assert distill.mesh_memory("cuda:0", mesh) == {"peak_memory_bytes": 5, "held_memory_bytes": 3,
-                                                     "peak_memory_bytes_largest_rank": 9, "held_memory_bytes_largest_rank": 4}
-        assert asked == [([5, 3], mesh, kmesh.dist.ReduceOp.MAX)]
-        assert distill.mesh_memory("cuda:0") == {"peak_memory_bytes": 5, "held_memory_bytes": 3} and len(asked) == 1
-        monkeypatch.setattr(distill, "memory", lambda device: {"peak_memory_bytes": None, "held_memory_bytes": None})
-        assert distill.mesh_memory("cpu", mesh) == {"peak_memory_bytes": None, "held_memory_bytes": None} and len(asked) == 1
+        with patched(w2, memory=reporting(5, 3)):
+            assert distill.mesh_memory("cuda:0", mesh) == {"peak_memory_bytes": 5, "held_memory_bytes": 3,
+                                                         "peak_memory_bytes_largest_rank": 9, "held_memory_bytes_largest_rank": 4}
+            assert asked == [([5, 3], mesh, kmesh.dist.ReduceOp.MAX)]
+            assert distill.mesh_memory("cuda:0") == {"peak_memory_bytes": 5, "held_memory_bytes": 3} and len(asked) == 1
+        with patched(w2, memory=reporting(None, None)):  # what the CPU reports anyway: `devices` shows the patch answered
+            assert distill.mesh_memory("cpu", mesh) == {"peak_memory_bytes": None, "held_memory_bytes": None} and len(asked) == 1
+    assert devices == ["cuda:0", "cuda:0", "cpu"]
 
 
 def test_the_first_writer_reads_every_nth_version_and_the_runs_end():
