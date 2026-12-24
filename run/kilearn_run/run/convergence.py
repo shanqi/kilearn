@@ -25,6 +25,7 @@ measures something other than learning, and the main run's verdict waits until t
 
 from __future__ import annotations
 
+import json
 import math
 import statistics
 from typing import Any, Mapping, Sequence
@@ -196,8 +197,9 @@ def verdict(folder: RunFolder, *, control: RunFolder | None = None,
             cevs = control_evals.get(split, [])
             ends = evs[:1] + evs[-1:] + cevs[:1] + cevs[-1:]
             sizes = {len(e["losses"]) for e in ends}
+            draws = {json.dumps(e.get("draw"), sort_keys=True) for e in ends}  # item by item: drawn alike
             finite = all(x is not None for e in ends for x in e["losses"])
-            if len(evs) >= 2 and len(cevs) >= 2 and len(sizes) == 1 and finite:
+            if len(evs) >= 2 and len(cevs) >= 2 and len(sizes) == 1 and len(draws) == 1 and finite:
                 main_change = np.asarray(evs[-1]["losses"]) - np.asarray(evs[0]["losses"])
                 control_change = np.asarray(cevs[-1]["losses"]) - np.asarray(cevs[0]["losses"])
                 boot = paired_bootstrap(main_change.tolist(), control_change.tolist())
@@ -205,8 +207,9 @@ def verdict(folder: RunFolder, *, control: RunFolder | None = None,
                                                    "main_change": float(main_change.mean()),
                                                    "control_change": float(control_change.mean())}
             else:
-                why = "the control's evaluations do not pair with the main run's" if finite else \
-                    "a held-out loss is not finite"
+                why = "a held-out loss is not finite" if not finite else \
+                    "the control drew its held-out rows otherwise than the main run" if len(draws) > 1 else \
+                    "the control's evaluations do not pair with the main run's"
                 control_result["excess"][split] = {"passed": None, "reason": why}
         control_result["learned_heldout"] = any(r.get("passed") for r in control_result["heldout"].values())
         excess = control_result["excess"]

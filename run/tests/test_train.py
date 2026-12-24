@@ -4,6 +4,7 @@ model: a run and its shuffled-labels control, adapter checkpoints and the save r
 concluded from its folder, a verdict recorded again, a positions budget, replicas training a mixed-rank adapter.
 Moved from the downstream project that wrote them (their names are kept)."""
 
+import dataclasses
 import json
 import math
 from pathlib import Path
@@ -139,6 +140,45 @@ def test_a_tiny_run_converges_and_its_shuffled_labels_control_does_not(tmp_path,
     assert summary["verdict"]["control"]["main_exceeds_control"] is True, summary["text"]
     assert folder.manifest["admission"]["admitted"] is True
     assert folder.manifest["recipe_digest"] == recipe.digest
+
+
+def test_a_held_out_draw_reads_its_rows_across_a_key_and_a_key_the_set_lacks_is_refused_before_the_load(
+        tmp_path, word_tokenizer, tiny_base, tiny_records, monkeypatch):
+    from kilearn_run.data import compiled
+    from kilearn_run.data.stream import Stream
+
+    codec = Codec.load(word_tokenizer)
+    data = tmp_path / "compiled"
+    held = [dataclasses.replace(c, meta={"part": "early" if i < 24 else "late"})
+            for i, c in enumerate(copy_task(32, "test", 2))]
+    chat.compile(copy_task(64, "train", 1) + held, codec, chat.ChatSpec(seq_len=32, max_drop_rate=0.0), data,
+                 source={"kind": "copy-task"})
+    draw = {"by": "part", "seed": 0}
+    recipe = rc.from_dict(variant(base=str(tiny_base), data=str(data), steps=4,
+                                  schedule={"kind": "cosine", "warmup_steps": 2, "min_lr_ratio": 0.1},
+                                  batch={"rows": 8, "micro_batches": 2, "seq_len": 32, "positions": None},
+                                  eval={"every": 2, "split": "test", "rows": 8, "draw": draw},
+                                  checkpoint={"every": 0, "keep": 1}))
+    asked = []
+    fixed = Stream.fixed
+    monkeypatch.setattr(Stream, "fixed", lambda self, n, **kw: asked.append(kw.get("draw")) or fixed(self, n, **kw))
+    runner = Runner(recipe, tmp_path / "runs", backend=backend_for("torch:cpu"), name="drawn",
+                    records_dir=tiny_records)
+    folder = runner.run()
+    record = {"kind": "stratified", "by": "part", "seed": 0, "strata": {"early": 6, "late": 2}}
+    evals = [e for e in folder.events() if e["kind"] == "eval"]
+    assert [e["step"] for e in evals] == [0, 2, 4] and all(e["draw"] == record and e["items"] == 8 for e in evals)
+    drawn = Stream.drawn(data, compiled.read(data), "test", 8, draw)[0]
+    assert sorted(runner._eval_order) == drawn and drawn[-1] >= 24 and asked[0] == draw
+    # a draw by a key the held-out rows lack is refused before anything loads or is written
+    refused = Runner(rc.with_overrides(recipe, {"eval.draw": {"by": "subject", "seed": 0}}), tmp_path / "runs",
+                     backend=backend_for("torch:cpu"), name="undrawable", records_dir=tiny_records)
+    with pytest.raises(compiled.DatasetError, match="has no 'subject' to be drawn by"):
+        refused.check()
+    monkeypatch.setattr(refused, "_session", lambda: pytest.fail("the model loaded"))
+    with pytest.raises(compiled.DatasetError, match="has no 'subject' to be drawn by"):
+        refused.run()
+    assert not (tmp_path / "runs" / "undrawable").exists()
 
 
 def test_an_unknown_backend_and_mlx_are_refused_by_name():
@@ -455,10 +495,11 @@ def test_a_run_whose_recorded_recipe_no_longer_has_its_digest_is_not_concluded(t
     assert [e["kind"] for e in folder.events()] == ["checkpoint"]  # nothing resumed
 
 
-def synthetic_run(path, *, control=False, learned=1.0, lr_off=None, non_finite=False) -> RunFolder:
+def synthetic_run(path, *, control=False, learned=1.0, lr_off=None, non_finite=False, draw=None) -> RunFolder:
     """A finished run's folder written by hand from VALID: a falling train loss at the schedule's rate at every step
     (`lr_off`: that step's rate is off it), and two held-out evaluations of 16 items whose losses fall by `learned`
-    (`non_finite`: one of the last is NaN). `control`: a shuffled-labels control's folder."""
+    (`non_finite`: one of the last is NaN; `draw`: the items drawn so). `control`: a shuffled-labels control's
+    folder."""
     import random
 
     from kilearn_run.run.runner import expected_lrs
@@ -471,11 +512,12 @@ def synthetic_run(path, *, control=False, learned=1.0, lr_off=None, non_finite=F
         folder.metric(step=s, loss={"ce": 3.0 - 2.0 * s / recipe.steps + rng.random() * 0.01}, grad_norm=1.0,
                       lr=lrs[s] * (2.0 if s == lr_off else 1.0), quarantined=[])
     first = [2.0 + rng.random() * 0.01 for _ in range(16)]
-    folder.event("eval", step=0, split="test", mean=sum(first) / 16, losses=first, items=16)
+    drew = {} if draw is None else {"draw": draw}
+    folder.event("eval", step=0, split="test", mean=sum(first) / 16, losses=first, items=16, **drew)
     last = [x - learned for x in first]
     if non_finite:
         last[3] = math.nan
-    folder.event("eval", step=recipe.steps, split="test", mean=sum(last) / 16, losses=last, items=16)
+    folder.event("eval", step=recipe.steps, split="test", mean=sum(last) / 16, losses=last, items=16, **drew)
     return folder
 
 
@@ -499,6 +541,17 @@ def test_a_control_that_learned_as_much_as_its_run_makes_the_verdict_inconclusiv
     assert any("shuffled-labels control" in r for r in same["reasons"])
     still = convergence.verdict(main, control=synthetic_run(tmp_path / "still", control=True, learned=0.0))
     assert still["verdict"] == "CONVERGING" and still["control"]["main_exceeds_control"] is True
+
+
+def test_a_control_is_paired_with_its_run_item_by_item_only_when_they_drew_their_held_out_rows_alike(tmp_path):
+    drawn = {"kind": "stratified", "by": "part", "seed": 0, "strata": {"early": 12, "late": 4}}
+    main = synthetic_run(tmp_path / "main", draw=drawn)
+    alike = convergence.verdict(main, control=synthetic_run(tmp_path / "alike", control=True, learned=0.0, draw=drawn))
+    assert alike["control"]["excess"]["test"]["passed"] is True
+    unpaired = {"passed": None, "reason": "the control drew its held-out rows otherwise than the main run"}
+    for name, draw in (("seeded", {**drawn, "seed": 1}), ("first", None)):
+        other = convergence.verdict(main, control=synthetic_run(tmp_path / name, control=True, learned=0.0, draw=draw))
+        assert other["control"]["excess"]["test"] == unpaired, name
 
 
 def test_a_learning_rate_off_the_schedule_fails_health(tmp_path):

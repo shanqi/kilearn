@@ -4,8 +4,8 @@ A recipe is YAML, validated into frozen dataclasses. There is no default for a r
 a misspelt field is refused by name rather than ignored, and a recipe that leaves a decision out is refused rather
 than completed with a guess. The resolved recipe's canonical JSON digest identifies the experiment. Fields added later may
 be left out: `run_options` (how the run uses its device), `params.ranks` and `params.init`, `beta` and `ce`, which only
-the pair signal takes, `smoothing`, `avoid` and `avoid_floor`, which only the closed_set signal takes, and a signal's
-`coefficient`; the absence of each is what a recipe did before it existed.
+the pair signal takes, `smoothing`, `avoid` and `avoid_floor`, which only the closed_set signal takes, a signal's
+`coefficient`, and `eval.draw`; the absence of each is what a recipe did before it existed.
 
 The signal kinds a recipe may name are a registry: `ce`, `pair`, `soft` and `closed_set` are built in, and a project that trains
 another kind through its own loop registers it (`register_signal_kind`). A registered kind is a name like the rest:
@@ -313,12 +313,23 @@ class EvalSpec:
     every: int  # steps between held-out evaluations; 0 for none
     split: str  # the held-out split of the compiled set
     rows: int  # examples scored per evaluation, the same ones every time
+    # how the rows are drawn: None, the split's first rows (in id order: a MATH split's first rows are all algebra);
+    # {"by": a meta key, "seed": a whole number}, a draw stratified by that key (`compiled.draw`, `Stream.fixed`)
+    draw: Mapping | None = None
 
     def __post_init__(self):
         _nonnegative_int(self.every, "eval.every")
         if not isinstance(self.split, str) or not self.split:
             raise RecipeError("eval.split must name a split")
         _positive_finite(self.rows, "eval.rows", integer=True)
+        if self.draw is not None:
+            if not isinstance(self.draw, Mapping) or set(self.draw) != {"by", "seed"}:
+                raise RecipeError(f"eval.draw is a mapping of by and seed, or absent for the first rows: {self.draw!r}")
+            if not isinstance(self.draw["by"], str) or not self.draw["by"]:
+                raise RecipeError(f"eval.draw.by names the meta key to draw by: {self.draw['by']!r}")
+            if type(self.draw["seed"]) is not int:
+                raise RecipeError(f"eval.draw.seed is a whole number: {self.draw['seed']!r}")
+            object.__setattr__(self, "draw", {"by": self.draw["by"], "seed": self.draw["seed"]})
 
 
 @dataclass(frozen=True)
@@ -416,6 +427,8 @@ class Recipe:
         data["signals"] = [{k: v for k, v in s.items() if v is not None} for s in data["signals"]]
         if not data["run_options"]:  # likewise the run options
             del data["run_options"]
+        if data["eval"]["draw"] is None:  # likewise a held-out split's first rows
+            del data["eval"]["draw"]
         return data
 
     @property
@@ -531,6 +544,7 @@ def with_overrides(recipe: Recipe, overrides: Mapping[str, Any]) -> Recipe:
     data = recipe.to_dict()
     data["params"].setdefault("ranks", [])
     data.setdefault("run_options", {})
+    data["eval"].setdefault("draw", None)
     for dotted, value in overrides.items():
         parts = dotted.split(".")
         cursor = data

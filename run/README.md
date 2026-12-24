@@ -75,9 +75,15 @@ recipe (`Recipe.digest`) identifies the experiment.
 - **Fields added later may be left out,** and their absence means what a recipe meant before they existed, so the
   recipes and digests of earlier runs stay what they were: `run_options` (below), `params.ranks`, `params.init`, and
   `beta` and `ce`, which only the pair signal takes (and requires), `smoothing` and `avoid`, which only the closed_set
-  signal takes (and requires), and its optional `avoid_floor`, and any signal's `coefficient` (its loss times that,
-  kilearn's `Weighted`). A recorded recipe is read with `from_record`, which fills a field the schema
-  gained after the run with the value that reproduces what the run did.
+  signal takes (and requires), and its optional `avoid_floor`, any signal's `coefficient` (its loss times that,
+  kilearn's `Weighted`), and `eval.draw` (below). A recorded recipe is read with `from_record`, which fills a field
+  the schema gained after the run with the value that reproduces what the run did.
+- **The held-out rows** are the `eval.rows` first rows of `eval.split`, in id order, unless `eval.draw` (`{by: <a
+  meta key>, seed: <a whole number>}`) draws them across that key (`compiled.draw`, as a probe draws by a task's
+  `STRATUM`: MATH's first test rows by id are all algebra, `by: subject` gives each subject its share). The rows are
+  the same at every evaluation; each evaluation's event records the draw and its strata, a shuffled-labels control
+  is paired with its run only when they drew alike, and a key the held-out rows lack is refused before the model
+  loads (`draw.by`). A pair set draws pairs, by their chosen rows' records.
 - **The signal kinds are a registry.** `ce`, `pair`, `soft` and `closed_set` are built in. A project that trains another kind
   through its own loop registers it, `register_signal_kind("name", by="project")`; a recipe then names it like the
   others, and its digest is the one it would have had were the kind built in. `signal_kinds()` lists them with who
