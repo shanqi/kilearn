@@ -7,11 +7,14 @@ from pathlib import Path
 import pytest
 import torch
 
+import kilearn
 from kilearn import adapters as ka
 from kilearn import loop
 from kilearn import model as km
 from kilearn import onboard
+from kilearn import scoring
 from kilearn import signals as ks
+from kilearn.testing import patched
 
 pytestmark = pytest.mark.t0
 
@@ -45,7 +48,7 @@ def _tokens(seed, n):
 
 
 def test_the_positions_restart_and_the_mask_is_block_causal():
-    mask, positions = loop.segment_inputs(torch.tensor([[0, 0, 0, 1, 1]]))
+    mask, positions = scoring.segment_inputs(torch.tensor([[0, 0, 0, 1, 1]]))
     assert positions.tolist() == [[0, 1, 2, 0, 1]]
     allowed = (mask[0, 0] == 0).int().tolist()
     assert allowed == [[1, 0, 0, 0, 0], [1, 1, 0, 0, 0], [1, 1, 1, 0, 0], [0, 0, 0, 1, 0], [0, 0, 0, 1, 1]]
@@ -53,7 +56,7 @@ def test_the_positions_restart_and_the_mask_is_block_causal():
 
 def test_non_contiguous_segments_are_refused():
     with pytest.raises(ValueError, match="contiguous"):
-        loop.segment_inputs(torch.tensor([[0, 1, 0]]))
+        scoring.segment_inputs(torch.tensor([[0, 1, 0]]))
 
 
 def test_g7_certifies_gemma_and_refuses_qwen(model):
@@ -62,24 +65,24 @@ def test_g7_certifies_gemma_and_refuses_qwen(model):
     assert not qwen["passed"] and qwen["leak"] > 1e-3  # the linear-attention recurrence runs across the boundary
 
 
-def test_g7_negative_control_a_mask_that_ignores_segments_leaks(monkeypatch):
-    real = loop.segment_inputs
-    monkeypatch.setattr(loop, "segment_inputs", lambda s, **kw: real(torch.zeros_like(s), **kw))
-    assert not onboard.g7(_gemma())["passed"]
+def test_g7_negative_control_a_mask_that_ignores_segments_leaks():
+    real = scoring.segment_inputs
+    with patched(scoring, segment_inputs=lambda s, **kw: real(torch.zeros_like(s), **kw)):
+        assert not onboard.g7(_gemma())["passed"]
 
 
-def test_g7_negative_control_a_mask_that_is_not_causal_inside_a_segment_drifts(monkeypatch):
+def test_g7_negative_control_a_mask_that_is_not_causal_inside_a_segment_drifts():
     """Isolated but wrong: no leak across segments, yet tokens see their own segment's future. (Positions that fail
     to restart would not do it: RoPE is relative, and an isolated segment only sees itself — measured, no drift.)"""
-    real = loop.segment_inputs
+    real = scoring.segment_inputs
 
     def not_causal(s, **kw):
         mask, positions = real(s, **kw)
         same = s[:, :, None] == s[:, None, :]
         return torch.where(same, 0.0, float("-inf"))[:, None], positions
 
-    monkeypatch.setattr(loop, "segment_inputs", not_causal)
-    result = onboard.g7(_gemma())
+    with patched(scoring, segment_inputs=not_causal):
+        result = onboard.g7(_gemma())
     assert result["leak"] == 0.0 and not result["passed"]
 
 
@@ -110,10 +113,10 @@ def test_in_a_packed_row_one_persons_adapter_gradient_does_not_depend_on_the_oth
     assert all(torch.equal(one[n], other[n]) for n in one)
 
 
-def test_negative_control_without_the_segment_mask_the_gradient_leaks(monkeypatch):
-    real = loop.segment_inputs
-    monkeypatch.setattr(loop, "segment_inputs", lambda s, **kw: real(torch.zeros_like(s), **kw))
-    one, other = _second_persons_gradient(_tokens(1, 7)), _second_persons_gradient(_tokens(3, 7))
+def test_negative_control_without_the_segment_mask_the_gradient_leaks():
+    real = scoring.segment_inputs
+    with patched(scoring, segment_inputs=lambda s, **kw: real(torch.zeros_like(s), **kw)):
+        one, other = _second_persons_gradient(_tokens(1, 7)), _second_persons_gradient(_tokens(3, 7))
     assert not all(torch.equal(one[n], other[n]) for n in one)
 
 
@@ -135,9 +138,9 @@ def test_an_adapter_id_that_changes_inside_a_segment_is_refused():
         ka.Bank(TARGETS, (A, B)).groups(ks.Batch(batch.input_ids, batch.labels, batch.loss_mask, bad))
 
 
-def test_g7_a_leak_far_below_any_tolerance_is_still_a_leak(monkeypatch):
+def test_g7_a_leak_far_below_any_tolerance_is_still_a_leak():
     """Isolation is exact or it is not: a 1e-9-scale influence of one person's text on another's passes any tolerance."""
-    real = loop._token_logprobs
+    real = scoring._token_logprobs
 
     def leaky(model, batch):
         out = real(model, batch)
@@ -146,13 +149,14 @@ def test_g7_a_leak_far_below_any_tolerance_is_still_a_leak(monkeypatch):
             out = out + 1e-9 * (batch.input_ids * first).sum(1, keepdim=True).float() * ~first
         return out
 
-    monkeypatch.setattr(loop, "_token_logprobs", leaky)
-    result = onboard.g7(_gemma())
+    # On kilearn: the loop binds the scorer too (its step calls it), and patched(scoring, ...) refuses that copy.
+    with patched(kilearn, _token_logprobs=leaky):
+        result = onboard.g7(_gemma())
     assert 0 < result["leak"] < 1e-4 and result["vs_alone"] < 1e-4 and not result["passed"]
 
 
 def test_the_sliding_mask_keeps_only_the_window_inside_a_segment():
-    mask, _ = loop.segment_inputs(torch.tensor([[0, 0, 0, 0, 0]]), sliding_window=2)
+    mask, _ = scoring.segment_inputs(torch.tensor([[0, 0, 0, 0, 0]]), sliding_window=2)
     allowed = (mask[0, 0] == 0).int().tolist()
     assert allowed == [[1, 0, 0, 0, 0], [1, 1, 0, 0, 0], [0, 1, 1, 0, 0], [0, 0, 1, 1, 0], [0, 0, 0, 1, 1]]
 
@@ -173,7 +177,8 @@ def _drift_beyond_the_window(model) -> float:
     packed = ks.Batch(ids, ids, torch.ones_like(ids, dtype=torch.bool), {"segment_ids": segments})
     alone = ks.Batch(second[None], second[None], torch.ones(1, 12, dtype=torch.bool))
     with torch.no_grad():
-        return float((loop._token_logprobs(model, packed)[0, 10:] - loop._token_logprobs(model, alone)[0]).abs().max())
+        drift = scoring._token_logprobs(model, packed)[0, 10:] - scoring._token_logprobs(model, alone)[0]
+        return float(drift.abs().max())
 
 
 def test_a_segment_longer_than_the_sliding_window_scores_as_it_does_alone():
@@ -183,17 +188,17 @@ def test_a_segment_longer_than_the_sliding_window_scores_as_it_does_alone():
     assert _drift_beyond_the_window(_gemma_with_window(4)) < 1e-4
 
 
-def test_negative_control_one_mask_for_every_layer_type_drifts_beyond_the_window(monkeypatch):
-    monkeypatch.setattr(loop, "segment_masks", lambda config, s: loop.segment_inputs(s))
-    assert _drift_beyond_the_window(_gemma_with_window(4)) > 1e-2
+def test_negative_control_one_mask_for_every_layer_type_drifts_beyond_the_window():
+    with patched(scoring, segment_masks=lambda config, s: scoring.segment_inputs(s)):
+        assert _drift_beyond_the_window(_gemma_with_window(4)) > 1e-2
 
 
-def test_g7_probes_beyond_the_window_so_it_sees_a_mask_that_ignores_layer_types(monkeypatch):
+def test_g7_probes_beyond_the_window_so_it_sees_a_mask_that_ignores_layer_types():
     model = _gemma_with_window(16)
     result = onboard.g7(model)
     assert result["passed"] and result["probe"] == {"first": 10, "second": 24, "sliding_window": 16}
-    monkeypatch.setattr(loop, "segment_masks", lambda config, s: loop.segment_inputs(s))
-    assert not onboard.g7(model)["passed"]
+    with patched(scoring, segment_masks=lambda config, s: scoring.segment_inputs(s)):
+        assert not onboard.g7(model)["passed"]
 
 
 # --- a loss position whose label lies in the next segment -----------------------------------------------------------

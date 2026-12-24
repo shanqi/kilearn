@@ -931,7 +931,7 @@ def g7(model: nn.Module) -> dict:
     within 1e-4 of the second run alone (positions restart). Measured through the loop's own packing inputs. On an
     architecture with sliding-attention layers the second segment is longer than the window: a mask that let a
     segment attend across all of itself on those layers would pass any shorter probe."""
-    from kilearn import loop
+    from kilearn import scoring
 
     layer_types = tuple(getattr(model.config, "layer_types", None) or ())
     window = model.config.sliding_window if "sliding_attention" in layer_types else None
@@ -945,9 +945,9 @@ def g7(model: nn.Module) -> dict:
     model.eval()
     with torch.no_grad():
         # The gate measures support before a record exists. Public scorers require its result.
-        first = loop._token_logprobs(model, packed(a1))[0, 10:]
-        second = loop._token_logprobs(model, packed(a2))[0, 10:]
-        alone = loop._token_logprobs(model, ks.Batch(b, b, torch.ones_like(b, dtype=torch.bool)))[0]
+        first = scoring._token_logprobs(model, packed(a1))[0, 10:]
+        second = scoring._token_logprobs(model, packed(a2))[0, 10:]
+        alone = scoring._token_logprobs(model, ks.Batch(b, b, torch.ones_like(b, dtype=torch.bool)))[0]
     leak, drift = float((first - second).abs().max()), float((first - alone).abs().max())
     return {"passed": leak == 0.0 and drift < 1e-4, "leak": leak, "vs_alone": drift,
             "probe": {"first": 10, "second": tail, "sliding_window": window}}

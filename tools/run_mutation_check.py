@@ -1340,7 +1340,7 @@ T1 = [
     ("t1 loop: a signal's group denominators stay on the CPU", LOOP_K,
      "denominator = totals[s.name][g].to(device=weighted.device, dtype=weighted.dtype)",
      "denominator = totals[s.name][g].to(dtype=weighted.dtype)"),
-    ("t1 loop: the chunked head scores every weighed position in one chunk", LOOP_K,
+    ("t1 loop: the chunked head scores every weighed position in one chunk", "kilearn/scoring.py",
      "    return [slice(start, start + head_chunk) for start in range(0, max(total, 1), head_chunk)]\n",
      "    return [slice(0, max(total, 1))]\n"),
     ("t1 adapters: a LoRA layer's matrices are made on the CPU, whatever the base's device", ADAPTERS_K,

@@ -14,6 +14,7 @@ from kilearn import data as kd
 from kilearn import loop
 from kilearn import model as km
 from kilearn import rollout
+from kilearn import scoring
 from kilearn import signals as ks
 
 from kilearn.testing import sequences
@@ -274,7 +275,7 @@ def test_negative_control_per_micro_batch_means_on_the_mixed_split_differ(config
     bank.apply(model)
     for part in parts:
         with bank.bind(model, part):
-            tlp = loop._token_logprobs(model, part)
+            tlp = scoring._token_logprobs(model, part)
         m = part.loss_mask.float()
         ((-tlp * m).sum() / m.sum() / 2).backward()
     wrong = {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}

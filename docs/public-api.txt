@@ -146,14 +146,14 @@ module kilearn.loop
   accumulate: def kilearn.loop.accumulate(model: 'nn.Module', run: 'Run', partial: 'Partial', micro_batches: 'Sequence[Batch]') -> 'None'
   begin: def kilearn.loop.begin(optimizer: 'torch.optim.Optimizer', signals: 'Sequence[Signal]', *, gate: 'ks.MismatchGate | None' = None, max_grad_norm: 'float | None' = None) -> 'Partial'
   check_gate: def kilearn.loop.check_gate(gate, signals: 'Sequence[Signal]') -> 'None'
-  check_head_chunk: def kilearn.loop.check_head_chunk(head_chunk) -> 'None'
+  check_head_chunk: def kilearn.scoring.check_head_chunk(head_chunk) -> 'None'
   clip_and_quarantine: def kilearn.loop.clip_and_quarantine(model: 'nn.Module', run: 'Run', *, max_grad_norm: 'float | None' = None) -> 'tuple[float, tuple[str, ...]]'
   finish: def kilearn.loop.finish(model: 'nn.Module', run: 'Run', partial: 'Partial', optimizer: 'torch.optim.Optimizer', *, reduce: 'Callable[[list[torch.Tensor]], None] | None' = None) -> 'StepMetrics'
-  scores: def kilearn.loop.scores(model: 'nn.Module', batch: 'Batch', *, teacher_at: 'Sequence[float]', params: 'kp.Whole' = Full(), precision: 'str' = 'fp32') -> 'tuple[torch.Tensor, dict[float, ks.Sparse]]'
+  scores: def kilearn.scoring.scores(model: 'nn.Module', batch: 'Batch', *, teacher_at: 'Sequence[float]', params: 'kp.Whole' = Full(), precision: 'str' = 'fp32') -> 'tuple[torch.Tensor, dict[float, ks.Sparse]]'
   start: def kilearn.loop.start(model: 'nn.Module', params: 'kp.Whole', precision: 'str', optimizer: 'torch.optim.Optimizer', *, start_step: 'int' = 0, quarantined: 'Iterable[str]' = (), admit: 'Callable[[nn.Module, str], Any] | None' = None, packing: 'bool | None' = None, head_chunk: 'int | None' = None) -> 'Run'
   step: def kilearn.loop.step(model: 'nn.Module', run: 'Run', micro_batches: 'Sequence[Batch]', signals: 'Sequence[Signal]', optimizer: 'torch.optim.Optimizer', *, max_grad_norm: 'float | None' = None, totals: 'dict | None' = None, gate: 'ks.MismatchGate | None' = None) -> 'StepMetrics'
   step_loss: def kilearn.loop.step_loss(model: 'nn.Module', micro_batches: 'Sequence[Batch]', signals: 'Sequence[Signal]', params: 'kp.Whole' = Full(), precision: 'str' = 'fp32', packing: 'bool' = False, *, totals: 'dict | None' = None, start: 'dict | None' = None, head_chunk: 'int | None' = None, partial: 'Partial | None' = None) -> 'dict'
-  token_logprobs: def kilearn.loop.token_logprobs(model: 'nn.Module', batch: 'Batch', *, params: 'kp.Whole' = Full(), precision: 'str' = 'fp32', temperature: 'float' = 1.0) -> 'torch.Tensor'
+  token_logprobs: def kilearn.scoring.token_logprobs(model: 'nn.Module', batch: 'Batch', *, params: 'kp.Whole' = Full(), precision: 'str' = 'fp32', temperature: 'float' = 1.0) -> 'torch.Tensor'
   train: def kilearn.loop.train(model: 'nn.Module', params: 'kp.Whole', data: 'Iterator[Batch]', signals: 'Sequence[Signal]', precision: 'str', *, optimizer: 'torch.optim.Optimizer', steps: 'int', micro_batches: 'int' = 1, max_grad_norm: 'float | None' = None, start_step: 'int' = 0, quarantined: 'Iterable[str]' = (), head_chunk: 'int | None' = None) -> 'list[StepMetrics]'
 
 module kilearn.manifest
@@ -312,6 +312,8 @@ module kilearn.routing
   replay: def kilearn.routing.replay(model: 'nn.Module', routed: 'torch.Tensor | None', report: 'dict | None' = None) -> 'Iterator[None]'
   routers: def kilearn.routing.routers(model: 'nn.Module') -> 'list[nn.Module]'
   summary: def kilearn.routing.summary(report: 'dict') -> 'dict'
+
+module kilearn.scoring
 
 module kilearn.signals
   AVOID: str = 'avoid_slot'
