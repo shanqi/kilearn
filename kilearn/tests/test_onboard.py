@@ -17,7 +17,7 @@ from kilearn import onboard
 from kilearn import params as kp
 from kilearn import signals as ks
 
-from kilearn.testing import kilearn_records, sequences, tiny_config
+from kilearn.testing import kilearn_records, patched, sequences, tiny_config
 
 pytestmark = pytest.mark.t0
 
@@ -184,10 +184,11 @@ def test_train_refuses_a_failed_record(model, tmp_path):
         _one_step(model)
 
 
-def test_train_refuses_after_a_pin_bump(model, monkeypatch):
-    real = onboard.pins()
-    monkeypatch.setattr(onboard, "pins", lambda: {**real, "transformers": "99.0.0"})
-    with pytest.raises(onboard.NotOnboarded, match="re-run the gate"):
+def test_train_refuses_after_a_pin_bump(model):
+    """The refusal names the pins it compared: the bumped ones, not the real ones."""
+    bumped = {**onboard.pins(), "transformers": "99.0.0"}
+    with patched(onboard, pins=lambda: bumped), pytest.raises(onboard.NotOnboarded,
+                                                              match=r"other pins than .*'transformers': '99\.0\.0'"):
         _one_step(model)
 
 
@@ -537,14 +538,23 @@ def test_evidence_that_did_not_record_its_reads_admits_no_configuration(model, t
         onboard.require(model, "fp32", records=tmp_path)
 
 
-def test_a_record_admits_the_same_release_built_differently_and_refuses_another_release(model, monkeypatch):
+def test_a_record_admits_the_same_release_built_differently_and_refuses_another_release(model):
     """The committed records were written with torch 2.14.0+default (a uv build); a PyPI install reports 2.14.0. A
-    fresh clone must train on those records; a different release must still re-gate."""
+    fresh clone must train on those records; a different release must still re-gate. The admission must have read the
+    other build: where the real pins are the record's own build, they are admitted whatever a local tag does."""
     real = onboard.pins()
-    monkeypatch.setattr(onboard, "pins", lambda: {**real, "torch": real["torch"].split("+", 1)[0] + "+another_build"})
-    assert onboard.require(model, "fp32")["passed"]
-    monkeypatch.setattr(onboard, "pins", lambda: {**real, "torch": "2.99.0"})
-    with pytest.raises(onboard.NotOnboarded, match="other pins"):
+    asked = []
+
+    def another_build():
+        asked.append("pins")
+        return {**real, "torch": real["torch"].split("+", 1)[0] + "+another_build"}
+
+    with patched(onboard, pins=another_build):
+        assert onboard.require(model, "fp32")["passed"]
+    assert asked
+    another_release = {**real, "torch": "2.99.0"}
+    with patched(onboard, pins=lambda: another_release), pytest.raises(onboard.NotOnboarded,
+                                                                       match=r"other pins than .*'torch': '2\.99\.0'"):
         onboard.require(model, "fp32")
 
 
