@@ -465,7 +465,7 @@ module kilearn.w2
   butterfly: def kilearn.w2.rotation.butterfly(angles: 'torch.Tensor', block: 'int') -> 'torch.Tensor'
   check_shared_signs: def kilearn.w2.training.check_shared_signs(model: 'nn.Module') -> 'None'
   decode: def kilearn.w2.codec.decode(packed: 'Packed') -> 'torch.Tensor'
-  dense_weight: def kilearn.w2.convert.dense_weight(module: 'W2Linear') -> 'torch.Tensor'
+  dense_weight: def kilearn.w2.convert.dense_weight(module: 'W2Linear', on: 'str | torch.device | None' = None) -> 'torch.Tensor'
   export: def kilearn.w2.convert.export(module: 'W2Linear') -> 'Packed'
   fix_rotation: def kilearn.w2.training.fix_rotation(model: 'nn.Module') -> 'int'
   fix_signs: def kilearn.w2.training.fix_signs(model: 'nn.Module') -> 'int'
@@ -490,7 +490,7 @@ module kilearn.w2
   table_scale_names: def kilearn.w2.training.table_scale_names(model: 'nn.Module') -> 'tuple[str, ...]'
   tables: def kilearn.w2.training.tables(model: 'nn.Module') -> 'dict[str, W2Linear]'
   to_bytes: def kilearn.w2.codec.to_bytes(packed: 'Packed') -> 'bytes'
-  to_plain: def kilearn.w2.convert.to_plain(model: 'nn.Module') -> 'tuple[str, ...]'
+  to_plain: def kilearn.w2.convert.to_plain(model: 'nn.Module', on: 'str | torch.device | None' = None) -> 'tuple[str, ...]'
   train_rotation: def kilearn.w2.training.train_rotation(model: 'nn.Module', reading: 'str' = 'basis') -> 'tuple[str, ...]'
   train_signs: def kilearn.w2.training.train_signs(model: 'nn.Module') -> 'tuple[str, ...]'
 
@@ -555,7 +555,7 @@ module kilearn.w2.policy
   ROLLOUTS: str = 'kiln.rollout_step/1'
   RUN: str = 'kiln.rollout_run/1'
   decode_in_graphs: def kilearn.w2.policy.decode_in_graphs(model: 'nn.Module', on: 'bool' = True) -> 'None'
-  evaluate: def kilearn.w2.policy.evaluate(student: 'nn.Module', precision: 'str', teacher: 'nn.Module', teacher_precision: 'str', prompts: 'Prompts', *, count: 'int', samples: 'int', max_new_tokens: 'int', eos_token_id: 'int | Sequence[int] | None', reward: 'Reward | None', stop_loops: 'bool' = False, staging: 'dict | None' = None) -> 'dict'
+  evaluate: def kilearn.w2.policy.evaluate(student: 'nn.Module', precision: 'str', teacher: 'nn.Module', teacher_precision: 'str', prompts: 'Prompts', *, count: 'int', samples: 'int', max_new_tokens: 'int', eos_token_id: 'int | Sequence[int] | None', reward: 'Reward | None', stop_loops: 'bool' = False, staging: 'dict | None' = None, sampler=None) -> 'dict'
   hold_for_good: def kilearn.w2.policy.hold_for_good(model: 'nn.Module', dtype: 'torch.dtype | None' = None, *, rotation: 'bool' = False, product: 'str' = 'fp32') -> 'int'
   main: def kilearn.w2.policy.main(argv=None) -> 'int'
   parser: def kilearn.w2.policy.parser() -> 'argparse.ArgumentParser'
@@ -566,7 +566,7 @@ module kilearn.w2.policy
   responses: def kilearn.w2.policy.responses(batch: 'ks.Batch', eos_token_id: 'int | Sequence[int] | None') -> 'list[Response]'
   reverse_kl: def kilearn.w2.policy.reverse_kl(student: 'nn.Module', precision: 'str', teacher: 'nn.Module', teacher_precision: 'str', batch: 'ks.Batch') -> 'tuple[torch.Tensor, torch.Tensor]'
   rewards_of: def kilearn.w2.policy.rewards_of(reward, prompts: 'Prompts', groups: 'Sequence[tuple[int, Sequence[Response]]]') -> 'list[list[float]]'
-  rollouts: def kilearn.w2.policy.rollouts(student: 'nn.Module', precision: 'str', teacher: 'nn.Module', teacher_precision: 'str', prompts: 'Prompts', picks: 'Sequence[int]', *, stage: 'str', samples: 'int', max_new_tokens: 'int', eos_token_id: 'int | Sequence[int] | None', seed: 'int', coef: 'float' = 1.0, anchor: 'float' = 0.0, k: 'int' = 128, temperature: 'float' = 1.0, reward: 'Reward | None' = None, shuffle_rewards: 'bool' = False, stop_loops: 'bool' = False, staging: 'dict | None' = None) -> 'tuple[list[ks.Batch], dict]'
+  rollouts: def kilearn.w2.policy.rollouts(student: 'nn.Module', precision: 'str', teacher: 'nn.Module', teacher_precision: 'str', prompts: 'Prompts', picks: 'Sequence[int]', *, stage: 'str', samples: 'int', max_new_tokens: 'int', eos_token_id: 'int | Sequence[int] | None', seed: 'int', coef: 'float' = 1.0, anchor: 'float' = 0.0, k: 'int' = 128, temperature: 'float' = 1.0, reward: 'Reward | None' = None, shuffle_rewards: 'bool' = False, stop_loops: 'bool' = False, staging: 'dict | None' = None, sampler=None) -> 'tuple[list[ks.Batch], dict]'
   sample_groups: def kilearn.w2.policy.sample_groups(model: 'nn.Module', prompts: 'Sequence[torch.Tensor]', rows: 'int', max_new_tokens: 'int', *, seed: 'int', precision: 'str', eos_token_id: 'int | Sequence[int] | None' = None, stop_loops: 'bool' = False) -> 'list[ks.Batch]'
   sample_staged: def kilearn.w2.policy.sample_staged(model: 'nn.Module', prompts: 'Sequence[torch.Tensor]', rows: 'int', limits: 'Sequence[int]', *, seed: 'int', precision: 'str', eos_token_id: 'int | Sequence[int] | None' = None, stop_loops: 'bool' = False, first: 'int' = 1024, positions: 'int' = 0, together: 'int' = 0) -> 'list[ks.Batch]'
   staging_of: def kilearn.w2.policy.staging_of(args, prompts: 'Prompts') -> 'dict | None'
@@ -580,6 +580,27 @@ module kilearn.w2.policy
 module kilearn.w2.reference
 
 module kilearn.w2.rotation
+
+module kilearn.w2.served
+  ENGINES: dict
+  Job: class kilearn.w2.served.Job(object)(order: 'tuple', key: 'tuple', prompt: 'list[int]', limit: 'int', seed: 'int') -> None
+  LlamaServer: class kilearn.w2.served.LlamaServer(kilearn.w2.served._Engine)(url: 'str', *, model: 'str' = '', timeout: 'float' = 7200.0, stream: 'bool' = True)
+    .generate(self, prompt: 'Sequence[int]', limit: 'int', seed: 'int', ends: 'Sequence[int]', stop_loops: 'bool') -> 'Reply'
+  OpenAICompletions: class kilearn.w2.served.OpenAICompletions(kilearn.w2.served._Engine)(url: 'str', *, model: 'str' = '', timeout: 'float' = 7200.0, stream: 'bool' = True)
+    .generate(self, prompt: 'Sequence[int]', limit: 'int', seed: 'int', ends: 'Sequence[int]', stop_loops: 'bool') -> 'Reply'
+  REPLIES: str = 'kiln.served_replies/1'
+  Reply: class kilearn.w2.served.Reply(object)(tokens: 'list[int]', logprobs: 'list[float]', ended: 'bool', halted: 'bool', stop: 'str', seconds: 'float' = 0.0) -> None
+  SERVED: str = 'served'
+  ServedSampler: class kilearn.w2.served.ServedSampler(object)(path: 'Path', *, expect: 'dict', wait_minutes: 'float')
+  batches_of: def kilearn.w2.served.batches_of(prompts: 'kpol.Prompts', picks: 'Sequence[int]', samples: 'int', replies: 'Sequence[Reply]', device) -> 'list[ks.Batch]'
+  generate: def kilearn.w2.served.generate(engines: 'Sequence', slots: 'int', jobs: 'Sequence[Job]', ends: 'Sequence[int]', stop_loops: 'bool', done: 'Callable[[tuple, Reply], None]', *, retries: 'int' = 2, say: 'Callable[[dict], None] | None' = None) -> 'None'
+  held_file: def kilearn.w2.served.held_file(folder: 'str | Path', version: 'int') -> 'Path'
+  loop_cut: def kilearn.w2.served.loop_cut(tokens: 'Sequence[int]', ends: 'Iterable[int]' = ()) -> 'int | None'
+  read_replies: def kilearn.w2.served.read_replies(path: 'str | Path') -> 'tuple[list[int], list[Reply], dict]'
+  replies_file: def kilearn.w2.served.replies_file(folder: 'str | Path', step: 'int', part: 'int') -> 'Path'
+  request_seed: def kilearn.w2.served.request_seed(base: 'int', row: 'int') -> 'int'
+  serve: def kilearn.w2.served.serve(args, *, engines: 'Sequence | None' = None, reload: 'Callable[[int, Path], None] | None' = None) -> 'list[dict]'
+  write_replies: def kilearn.w2.served.write_replies(path: 'str | Path', picks: 'Sequence[int]', samples: 'int', replies: 'Sequence[Reply]', header: 'dict') -> 'None'
 
 module kilearn.w2.sft
   ChatRows: class kilearn.w2.sft.ChatRows(object)(rows: 'torch.Tensor', trained: 'torch.Tensor', length: 'torch.Tensor', part: 'torch.Tensor', parts: 'tuple[str, ...]') -> None
