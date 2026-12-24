@@ -75,9 +75,15 @@ recipe (`Recipe.digest`) identifies the experiment.
 - **Fields added later may be left out,** and their absence means what a recipe meant before they existed, so the
   recipes and digests of earlier runs stay what they were: `run_options` (below), `params.ranks`, `params.init`, and
   `beta` and `ce`, which only the pair signal takes (and requires), `smoothing` and `avoid`, which only the closed_set
-  signal takes (and requires), and its optional `avoid_floor`, and any signal's `coefficient` (its loss times that,
-  kilearn's `Weighted`). A recorded recipe is read with `from_record`, which fills a field the schema
-  gained after the run with the value that reproduces what the run did.
+  signal takes (and requires), and its optional `avoid_floor`, any signal's `coefficient` (its loss times that,
+  kilearn's `Weighted`), and `eval.draw` (below). A recorded recipe is read with `from_record`, which fills a field
+  the schema gained after the run with the value that reproduces what the run did.
+- **The held-out rows** are the `eval.rows` first rows of `eval.split`, in id order, unless `eval.draw` (`{by: <a
+  meta key>, seed: <a whole number>}`) draws them across that key (`compiled.draw`, as a probe draws by a task's
+  `STRATUM`: MATH's first test rows by id are all algebra, `by: subject` gives each subject its share). The rows are
+  the same at every evaluation; each evaluation's event records the draw and its strata, a shuffled-labels control
+  is paired with its run only when they drew alike, and a key the held-out rows lack is refused before the model
+  loads (`draw.by`). A pair set draws pairs, by their chosen rows' records.
 - **The signal kinds are a registry.** `ce`, `pair`, `soft` and `closed_set` are built in. A project that trains another kind
   through its own loop registers it, `register_signal_kind("name", by="project")`; a recipe then names it like the
   others, and its digest is the one it would have had were the kind built in. `signal_kinds()` lists them with who
@@ -170,7 +176,7 @@ whether the run learned:
 | C1 train trend | the last window's mean is below the first window's by more than twice the standard error of the difference, and log-loss over the second half does not trend upward (Mann–Kendall, two-sided 5%) |
 | C2 held-out | the paired bootstrap interval of (last − first) per-example held-out losses lies below zero |
 | C3 health | every gradient norm finite, nothing quarantined, the learning rate followed its schedule, no failure in training |
-| C4 task probe | (when a probe ran) the paired interval of (after − before) excludes zero |
+| C4 task probe | (when a probe ran) the paired interval of (after − before) excludes zero; a before and an after are paired only when they drew their items the same way |
 
 CONVERGING when C1–C3 pass; DIVERGING when the loss rises, a held-out loss is not finite (recorded as null) or C3
 fails; FLAT when nothing moved beyond noise; INCONCLUSIVE with too little to decide, or when a shuffled-labels control
@@ -225,14 +231,18 @@ the same data compiled elsewhere has the same digest. `read()` verifies the dige
   the project that compiled it registers its consent check before reading it.
 - **Tasks:** a task is a source that is also a benchmark: a module with every name in `sources.REQUIRED` (`NAME`,
   `REPO`, `REVISION`, `FILES`, `ANSWER_LINE`, `APART`, `verify`, `source_record`, `conversations`, `read_answer`,
-  `same_answer`; `cluster` is optional). GSM8K, GSM-Plus and MATH are built in, with a teacher's-answers source over
-  any task; a project adds its own with `sources.register(module, by=)`. A task's name may not end in `-answers`
-  (`compile <task>-answers` names its teacher's answers), and one repository is read by one task (`task_of` finds a
-  compiled set's task by it).
+  `same_answer`; `cluster` and `STRATUM`, the meta key a probe draws its items across, are optional). GSM8K, GSM-Plus
+  and MATH are built in, with a teacher's-answers source over any task; a project adds its own with
+  `sources.register(module, by=)`. A task's name may not end in `-answers` (`compile <task>-answers` names its
+  teacher's answers), and one repository is read by one task (`task_of` finds a compiled set's task by it).
+- **Teacher's answers:** `answers` records each shard's teacher (its digest, and its base's for an adapter) and
+  decoding setting in `asked-<split>-<K>of<N>.json` before the shard's first row, and checks them before the model
+  loads: a shard begun or resumed with another teacher or setting than any shard of the split records is refused,
+  naming what differs (`answers.asked`), and so are rows no record speaks for (`answers.unrecorded`).
 - **Connectors:** `sources.register_connector(name, connect, by=)`, a named function from a project's export to kilearn
   records, for a command line to call by name.
 
-## The runner (`kilearn_run.run.runner`) and rollouts (`kilearn_run.stages.rollout`)
+## The runner (`kilearn_run.run.runner`)
 
 `Runner(recipe, out_root, backend=, records_dir=)` runs one recipe on one backend into one run folder (schema
 `kiln.run/1`): the manifest before step 0, a metrics line per step, evaluations and checkpoints as events, the
@@ -242,7 +252,10 @@ registered for its own loop is refused with what the project said it trains on. 
 `closed_set` (kilearn's ClosedSet: a cross-entropy over each loss position's candidate tokens, listed in the batch's
 teacher), which the runner does not train: a compiled set has no candidates, so a project's loop builds its batches. A recipe whose signals the set
 cannot train is refused before the model loads, and a run's `name` is one folder under `out_root` (nonempty, no
-`/`, not `.` or `..`). Admission and the environment record come from the site. `Runner.conclude` finishes a run
+`/`, not `.` or `..`); `Runner.check()` takes those refusals, and the folder already there or a compiled set missing,
+edited or corrupted, for a caller that says where a run is written before it starts (`kilearn-run train`).
+`plan(recipe, dataset)` is what a run makes of a compiled set, as its manifest records it and `kilearn-run plan` prints
+it. Admission and the environment record come from the site. `Runner.conclude` finishes a run
 whose training completed and whose conclusion did not; `judged` computes a run's verdict again as the run judges it
 (its recorded control, its recipe's schedule for C3), and `rejudge` records it. `kilearn-run verdict` prints it (and
 records it with `--record`), with exit status 2 unless it is CONVERGING, as `train` exits.
@@ -251,7 +264,9 @@ A main run whose training stopped before its final checkpoint (it failed, or its
 folder from its latest checkpoint: `Runner.resume(run_dir)`, or `kilearn-run resume RUN_DIR`, which exits as `train`
 does. The recipe is the one in its manifest, on the same base and compiled set; the weights, the optimizer's state, the
 step counts, the data position and the global generators are taken back (an adapter's checkpoint keeps the fp32
-masters of a base held in bf16, and the generators, beside it), so on the same backend the steps from there are the
+masters of a base held in bf16, and the generators, beside it, in the train state `kilearn_run.run.state` writes and
+reads for the runner and the RL trainer alike; a backend's `save` refuses a train state for an adapter rather than
+drop it), so on the same backend the steps from there are the
 ones the run would have made, to the bit. What the stopped attempt wrote after that checkpoint (its metrics, its
 events, a checkpoint it did not finish) is set aside under `resumes/NNN/`, a `resumed` event records the resume, and
 the run goes on to its final checkpoint, controls and verdict as a run does. Refused before anything is loaded or
@@ -264,10 +279,39 @@ Every draw a run makes is from a generator of its own, seeded from the recipe, s
 on them; a checkpoint captures them for a resume. Library calls (a `Runner` used in someone else's process, loading,
 attaching) leave the caller's globals alone; only the command-line entries, `kilearn-run train`, `conclude` and
 `resume` (or a project's program running them), which own their process, seed them from the recipe's `seed` before
-the backend is built. The manifest of a run they train (a control, for `conclude`) records that, and from what
-(`global_rng`); two runs of one recipe then save the same RNG state.
+the backend is built, and say so to the runner (`Runner(global_rng=)`, `Runner.conclude(global_rng=)`,
+`Runner.resume(global_rng=)`). The manifest of a run they train (a control, for `conclude`) records that, and from
+what (`global_rng`); two runs of one recipe then save the same RNG state.
 
-`stages.rollout` is one policy step on rollouts: `Row` (ids, the sampled positions, the sampler's log-probabilities,
+`kilearn_run.testing` holds the helpers kilearn-run's own tests share (a valid recipe and its variants, the copy task, a
+bf16 base, an admission through gated support records, the signal kinds and the environments put back after a block
+with `isolated_signal_kinds` and `isolated_environments`); it is part of the package, as `kilearn.testing` is of
+kilearn's.
+
+## RL (`kilearn_run.rl`)
+
+Reinforcement learning on environments. An environment (`kilearn_run.envs`) runs an episode: the policy, served by an
+OpenAI-compatible server, is called as often as the episode needs, and each call is recorded as the server saw it
+(`kilearn_run.serve.Call`). A step's groups (`rl.groups`) try each task the curriculum draws K times, grade the tries
+and turn the calls of the groups that count into rows (`rl.rows`); the curriculum (`rl.curriculum`) learns which tasks
+to draw from how their groups went. Each of these modules' docstrings says how. A suite whose tasks are played in
+different ways is one environment through `envs.dispatch.Dispatch`: each task is played, classified and graded on the
+environment that suits it, under the sampling and timeout its case asks for, and `describe` records the routing.
+`rl.trainer` is the only RL module that imports torch, so the sampling side runs without a training stack. The
+trainer and the rows were `kilearn_run.stages.rollout` and `kilearn_run.stages.rows`, which still export the names they
+did.
+
+A step draws its tasks in waves by default: each wave's tries all end before the next wave is drawn.
+`GroupSampler(window=True)` draws them in a sliding window instead, so the workers do not wait on a wave's slowest
+try.
+- It holds a task for each mixed group the step still lacks and, past them, at most `ahead` tries (2 x `workers` by
+  default) of tasks the step may not need. It draws more as each group settles.
+- What it draws and keeps depends on the groups' outcomes in draw order, never on timing.
+- Each round's record counts what it drew and dropped: `dropped_groups`, `dropped_tries` and `dropped_ms`.
+- The sampler's settings record "window" only when it is on. So a run recorded before the window existed resumes with
+  waves, and is refused a window.
+
+`rl.trainer` is one policy step on rollouts: `Row` (ids, the sampled positions, the sampler's log-probabilities,
 a reward and an advantage), `collate` and `pack` into kilearn batches, and `RLTrainer`, which keeps the base loaded and one
 LoRA adapter with its optimizer across rounds. Turning a rollout system's own records into rows is the caller's. Its
 `pg_form` picks the policy gradient's form ("masked", "ppo" with `pg_band`, "tis" with `pg_cap`), and `gate` (a
@@ -286,8 +330,31 @@ weighted mean of saved adapters' updates, such as the run's own rounds, as one a
 the model it holds, which then trains on as it was.
 
 The two sides of an RL run (`rl.rounds`: the sampling side, `Rollouts.run`, and the training side, `train_rounds`) each
-run in a process of their own and share only a rounds folder.
+run in a process of their own and share only a rounds folder. Their code is in `rl.sampling` and `rl.training`, and
+the folder's protocol in `rl.folder`, `rl.resume` and `rl.parts`; every name stays importable from `rl.rounds`.
+What the training side calls on its trainer is `rl.rounds.RoundTrainer`: `begin` (a round's update, a
+`TrainerUpdate`: `add` each part, then `finish` or `discard`), `gap`, `save` and `soup`. `RLTrainer` is one, and so is
+`testing.rl.FakeTrainer`. What it reads only where a trainer has it is `StatefulTrainer` (`save_state` and `resume`:
+a train state beside each adapter, and a resume) and `TrainerDetails` (`settings`, `facts`, `seconds` and `init` for
+the run's records, `refusals`, and the `signal` and `recipe` a run's arguments are checked against).
 
+- **What each side ran on.** `init/run.json` holds each side's settings and, beside them, what each side ran on:
+  - "environment", by side: its software (`site.environment()`: Python, the platform, the pinned packages, and the
+    code by commit and digest). The two sides may run on different machines.
+  - "backend": the trainer's `facts()`: its device, memory and library versions. A trainer without `facts` records
+    None.
+  - "server": what the server says it is (`Server.info()`) and what it was started with (`Rollouts(startup=)`, the
+    record `serve.vllm.check_startup` returned to whoever started the server and checked it).
+  - A resume compares the settings only. What each side runs on may change across a resume, and each resume records
+    its own: `resumes/NNN/resume.json` for the training side, `resumes/NNN/sampling.json` for the sampling side.
+
+- **A round's adapter before its record.** The training side marks a round's adapter `SAVED` as soon as it is
+  saved. It then saves the trainer's state and the round's record (`step.json`) and marks the round `TRAINED`.
+  - The sampling side serves the adapter at `SAVED`, so its next round starts while the rest is saved. `TRAINED`
+    still means all a resume needs of the round is on disk.
+  - A run whose training side writes no `SAVED` (one recorded before it) is served at `TRAINED`.
+  - A run that ends between the two resumes after the round before. The resume sets aside the adapter served early,
+    the record of serving it (`next.json`) and any round sampled from it. A server that kept running unloads it.
 - **Heartbeats.** Each side holds a heartbeat there while it runs: `ALIVE.<side>`, with its process (a token, pid,
   host and start time) and its last beat.
   - A thread of the side's own refreshes it every `Folder(beat=)` seconds (5 polls by default). A side blocked in a
@@ -301,10 +368,29 @@ run in a process of their own and share only a rounds folder.
     mount may cache a file's attributes, and leaves room for a stalled file system or a paused process.
   - The other side marks it ended, "lost" (`ENDED.<side>`), and STOPs the run. It stops waiting within that bound
     rather than the folder's `timeout` (2 h).
+- **A normal end.** A side that ends after all its rounds writes `ENDED.<side>` "rounds", then `STOP`.
+  - If the other side was asked for more rounds, it stops at once rather than wait out the folder's `timeout` for a
+    round that never comes. A training side so stopped ends "stopped"; a sampling side's `done.json` says
+    "training ended".
+  - A `STOP` after `done.json` whose "ended" is "rounds" is a normal end, not a stopped run.
+  - On a shared file system the training side's `STOP` may show before the last `TRAINED` it wrote. The sampling side
+    keeps waiting for a round that `ENDED.training` counts as trained, so it still serves the last adapter.
+- **A stop in the middle of a round.** A side that sees `STOP` or `FAILED` stops at once, the sampling side in the
+  middle of a round too.
+  - While it rolls a round, a thread looks for them at every poll, and for its own heartbeat taken by another process.
+  - The round ends where it is (`GroupSampler.collect(stop=)`): no try starts and no group settles after it. The tries
+    already running end first, since an environment's try cannot be cut short.
+  - The round is not rolled: no records, no `ROLLED`, and `done.json` counts the rounds before it. A resume sets it
+    aside and rolls it again.
 
 An RL run that ended before its last round (a side died, or was stopped) resumes in its rounds folder: each side is
-started again with `resume=True` (`rl.rounds.train_rounds`, `Rollouts.run`), built as it was. The training side waits
-for both sides of the earlier run to have ended.
+started again with `resume=True` (`rl.rounds.train_rounds`, `Rollouts.run`), built as it was. Each side's settings are
+checked against those init/run.json holds, and a side whose settings differ is refused before it writes anything.
+A callable or class the record names by module and name (`rl.groups.described`: a publish step, the probe, the
+signal, the curriculum's class or its evolver's, the refusals) is the same where the name it recorded imports to
+today's: one moved behind a re-export at its old name still resumes. A partial's arguments are compared as they are,
+and a function's local (`<locals>`) by its name alone; a name is imported only where the two differ. The training
+side waits for both sides of the earlier run to have ended.
 
 - A side has ended once it has written `ENDED.<side>` and taken its heartbeat away. A side whose heartbeat has gone
   stale was killed without a word: the resume marks it lost, with no marking by hand.
@@ -318,13 +404,22 @@ evolver keeps its own state with `state` and `restore`) and serves the last adap
 The resumed run then makes the steps the run would have made, to the bit, where the server samples the same for the
 same request (`test_rl_rounds.py`).
 
-`kilearn_run.testing` holds the helpers kilearn-run's own tests share (a valid recipe and its variants, the copy task, a
-bf16 base, an admission through gated support records); it is part of the package, as `kilearn.testing` is of kilearn's.
+`kilearn_run.testing.rl` holds the RL tests' harness:
+- `WordsRun`: both sides of a whole run on the tiny model, built as a run's processes build them, on `words_recipe`'s
+  recipe. kilearn's trainer runs on the CPU, on a device, or on replicas, and a vLLM stand-in (`LocalServer`) serves
+  the toy `words_env`.
+- Fakes of a run's parts, with no model and no server: a trainer (`FakeTrainer`), a server (`FakeServer`), and both
+  sides on a scripted environment (`both_sides`).
 
 ## Evals (`kilearn_run.evals`)
 
 - **The task probe** (`evals.probes`): exact match on a task's items before and after a run, for the verdict's C4.
-  `items(set_dir, split=, n=)` takes the first items of a compiled set's split; `exact_match` renders each question
+  `items(set_dir, split=, n=)` takes the first items of a compiled set's split; `drawn(set_dir, split=, n=, by=,
+  seed=)` draws them across a task's `STRATUM` instead (MATH's first items by id are all algebra): each subject its
+  share of n by largest remainder, within it the items whose SHA-256 of seed and id is smallest (`compiled.draw`).
+  `kilearn-run probe` draws so for a task with a `STRATUM` (`--draw-seed`, 0 by default) and records the draw in the
+  probe's setting, its cache key and its event, so a before and an after drawn differently are never paired; a task
+  without one takes the first items, and its records are what they were. `exact_match` renders each question
   through the artifact's codec, decodes greedily with the model's own `generate` (`greedy`; `stage=` decodes that
   many tokens at a time and drops finished rows), reads the reply by the task's rule and records every reply;
   `record` writes the probe event the verdict reads. `answer` is the same decoding for any `(id, question, gold)`
@@ -384,6 +479,11 @@ A backend owns where and how kilearn's step runs, never what it computes (`base.
 - `profiling` reads a step two ways, per operator and per module class; `passes.spread` shares a step's passes out
   over devices that run at once; `torch_backend.read_through` reads a weights file through once before it is mapped.
 - `import kilearn_run.device` loads no torch: its names are imported on first use.
+
+**Checking a device before it trains** (`kilearn_run.selfcheck`): `python -m kilearn_run.selfcheck --backend
+torch:cuda:0,1 --out selfcheck.json` runs the device tier, cases shipped in the wheel, on the devices a recipe's
+backend names (`make t1 DEVICE=mps` from a checkout) and writes a record of each case; see
+[VERIFICATION.md](../VERIFICATION.md#the-device-tier-t1).
 
 ## The dashboard (`kilearn_run.run.dashboard`)
 

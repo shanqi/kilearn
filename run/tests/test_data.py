@@ -2,6 +2,7 @@
 (`kilearn_run.data.stream`): what carries loss, what a set's digest holds, how a stream orders, resumes, groups by length
 and packs under a positions budget. Moved from a downstream project (their names are kept)."""
 
+import dataclasses
 from pathlib import Path
 
 import pytest
@@ -266,6 +267,36 @@ def test_a_step_under_a_positions_budget_holds_the_rows_of_the_step_without_one(
     rows = [(lab[m].tolist()) for b in under for lab, m in zip(b.labels, b.loss_mask)]
     assert [rows[order.index(i)] for i in range(20)] == [lab[m].tolist() for b in plain
                                                          for lab, m in zip(b.labels, b.loss_mask)]
+
+
+def test_the_held_out_rows_may_be_drawn_across_a_key_and_are_the_same_rows_under_a_budget(word_tokenizer, tmp_path):
+    """`eval.draw`: a split sorted by id is not read from its first stratum only. The rows are `compiled.draw`'s,
+    batched in canonical order, or packed under a positions budget as the first rows are; a key the split lacks is
+    refused."""
+    codec = Codec.load(word_tokenizer)
+    out = tmp_path / "set"
+    held = [dataclasses.replace(c, meta={"part": "early" if i < 12 else "late"})
+            for i, c in enumerate(conversations(16, "test"))]
+    chat.compile(conversations(4, "train") + held, codec, chat.ChatSpec(seq_len=64, max_drop_rate=0.0), out,
+                 source={})
+    stream = Stream(out, split="test", batch_size=4, seed=0)
+    draw = {"by": "part", "seed": 0}
+    positions, record = Stream.drawn(out, stream.manifest, "test", 8, draw)
+    assert record == {"kind": "stratified", "by": "part", "seed": 0, "strata": {"early": 6, "late": 2}}
+    assert positions == compiled.draw(compiled.metas_of(out, stream.manifest, "test"), 8, by="part")[0]
+    assert positions == sorted(positions) and positions[-1] >= 12  # the first 8 rows would all be early
+    assert stream.fixed_order(8, draw=draw) == positions and stream.fixed_order(8) == list(range(8))
+    assert sorted(stream.fixed_order(8, positions=64, draw=draw)) == positions
+
+    def targets(batches):
+        return sorted(tuple(lab[m].tolist()) for b in batches for lab, m in zip(b.labels, b.loss_mask))
+
+    rows = [stream.row(r)[:2] for r in positions]
+    assert targets(stream.fixed(8, draw=draw)) == targets([collate(rows[:4]), collate(rows[4:])])
+    assert targets(stream.fixed(8, positions=64, draw=draw)) == targets(stream.fixed(8, draw=draw))
+    assert targets(stream.fixed(8, draw=draw)) != targets(stream.fixed(8))
+    with pytest.raises(compiled.DatasetError, match="has no 'subject' to be drawn by"):
+        stream.fixed(8, draw={"by": "subject", "seed": 0})
 
 
 def test_the_same_data_compiled_from_another_folder_has_the_same_digest(word_tokenizer, tmp_path):

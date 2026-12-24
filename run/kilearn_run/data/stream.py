@@ -41,7 +41,7 @@ from kilearn_run.device.passes import spread
 
 from kilearn_run.data import checks, compiled
 
-__all__ = ["PAIR_ROLE", "PairStream", "SOFT_WEIGHT", "SoftStream", "Stream", "shuffled_labels"]
+__all__ = ["PAIR_ROLE", "PairStream", "SOFT_WEIGHT", "SoftStream", "Stream", "collate", "shuffled_labels"]
 
 
 PAIR_ROLE = "pair_role"  # batch field: +1 at one position of a chosen row, -1 at one of a rejected row, else 0
@@ -204,13 +204,15 @@ class Stream:
         self.position += len(rows)
         return [(ids, mask) for ids, mask, _ in rows]
 
-    def fixed(self, n: int, *, positions: int | None = None) -> list[Batch]:
-        """The first `n` examples of the split, as batches: the same items at every evaluation. Without a
-        `positions` budget they are in canonical order, `batch_size` rows a batch. With one they are packed as a
-        step's rows are (`pack`), so an evaluation holds no more padded positions at a time than a training pass:
-        32 rows padded to a 940-token row is 19 times a 1600-position budget, enough to run a 27B recipe out of
-        memory in an evaluation. `fixed_order` says which item each row is."""
-        order = self.fixed_order(n, positions=positions)
+    def fixed(self, n: int, *, positions: int | None = None, draw: Mapping | None = None) -> list[Batch]:
+        """`n` examples of the split, as batches: the same items at every evaluation. They are the first `n`, or with
+        `draw` ({"by": a meta key, "seed"}) a draw stratified by that key (`compiled.draw`), so a held-out split
+        sorted by id is not read from its first stratum only. Without a `positions` budget they are in canonical
+        order, `batch_size` rows a batch. With one they are packed as a step's rows are (`pack`), so an evaluation
+        holds no more padded positions at a time than a training pass: 32 rows padded to a 940-token row is 19 times
+        a 1600-position budget, enough to run a 27B recipe out of memory in an evaluation. `fixed_order` says which
+        item each row is."""
+        order = self.fixed_order(n, positions=positions, draw=draw)
         rows = [self.row(r)[:2] for r in order]
         if positions is not None:
             return pack(rows, positions=max(positions // self.rows_per_unit, 1), seq_len=self.seq_len,
@@ -218,15 +220,27 @@ class Stream:
         return [collate(rows[i:i + self.batch_size], seq_len=self.seq_len)
                 for i in range(0, len(rows), self.batch_size)]
 
-    def fixed_order(self, n: int, *, positions: int | None = None) -> list[int]:
-        """The item each row of `fixed(n, positions=positions)` is, batch after batch: canonical order, or under a
-        budget longest first, as `pack` takes them."""
+    def fixed_order(self, n: int, *, positions: int | None = None, draw: Mapping | None = None) -> list[int]:
+        """The item each row of `fixed(n, positions=positions, draw=draw)` is, batch after batch: canonical order,
+        or under a budget longest first, as `pack` takes them."""
         if n < 1:
             raise ValueError("n must be positive")
-        order = list(range(min(n, self.n)))
+        order = list(range(min(n, self.n))) if draw is None else \
+            self.drawn(self.set_dir, self.manifest, self.split, n, draw)[0]
         if positions is not None:
             order.sort(key=lambda r: self._width(self.row(r)), reverse=True)  # stable, as the sort in `pack`
         return order
+
+    @classmethod
+    def drawn(cls, set_dir: str | Path, manifest: Mapping, split: str, n: int, draw: Mapping) -> tuple[list[int], dict]:
+        """Which `n` units of a split a draw ({"by", "seed"}) takes, in canonical order, and its record: `compiled.draw`
+        over the units' meta records, read from the sidecars. A class method, so a runner refuses a draw by a key the
+        set lacks (`draw.by`) before its model loads."""
+        return compiled.draw(cls._unit_metas(set_dir, manifest, split), n, by=draw["by"], seed=draw["seed"])
+
+    @staticmethod
+    def _unit_metas(set_dir: str | Path, manifest: Mapping, split: str) -> list[dict]:
+        return compiled.metas_of(set_dir, manifest, split)
 
 
 class PairStream(Stream):
@@ -251,6 +265,10 @@ class PairStream(Stream):
     @staticmethod
     def _width(row) -> int:
         return max(len(row[0]), len(row[0].alt[0]))
+
+    @staticmethod
+    def _unit_metas(set_dir: str | Path, manifest: Mapping, split: str) -> list[dict]:
+        return compiled.metas_of(set_dir, manifest, split)[0::2]  # a pair is drawn by its chosen row's record
 
     def row(self, row: int) -> tuple[list[int], list[bool], dict]:
         ids, mask, meta = super().row(2 * row)
@@ -282,8 +300,8 @@ class SoftStream(Stream):
         ids.soft = soft
         return ids, mask, meta
 
-    def fixed(self, n: int, *, positions: int | None = None) -> list[Batch]:
-        order = self.fixed_order(n, positions=positions)
+    def fixed(self, n: int, *, positions: int | None = None, draw: Mapping | None = None) -> list[Batch]:
+        order = self.fixed_order(n, positions=positions, draw=draw)
         rows = [Stream.row(self, r)[:2] for r in order]
         if positions is not None:
             return pack(rows, positions=positions, seq_len=self.seq_len)

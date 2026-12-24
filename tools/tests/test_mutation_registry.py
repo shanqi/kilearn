@@ -45,3 +45,27 @@ def test_every_kilearn_run_mutation_changes_exactly_one_place_in_its_source():
         if not old or old == new or count != 1:
             stale.append(f"{rel}: {label!r} (found {count})")
     assert not stale, "\n".join(stale)
+
+
+def test_every_device_tier_mutation_changes_exactly_one_place_in_its_source():
+    """The same rule for the device tier's registry (`--t1`), whose paths name kilearn's package or kilearn-run's."""
+    krm = _tool("run_mutation_check")
+
+    stale = []
+    for label, rel, old, new in krm.T1 + krm.T1_CUDA + krm.T1_MPS:
+        count = krm.source(rel).read_text(encoding="utf-8").count(old)
+        if not old or old == new or count != 1:
+            stale.append(f"{rel}: {label!r} (found {count})")
+    assert not stale, "\n".join(stale)
+    assert {rel.split("/")[0] for _, rel, _, _ in krm.T1 + krm.T1_CUDA + krm.T1_MPS} <= {"kilearn", "kilearn_run"}
+
+
+def test_a_device_runs_the_tier_registry_and_only_its_own_kind_of_device_entries():
+    """`--t1` on a CUDA card adds the CUDA-only entries, on MPS the MPS-only ones, and on the CPU neither: an entry
+    caught on one kind of device would survive on the other."""
+    krm = _tool("run_mutation_check")
+
+    assert krm.t1_mutations("cpu") == krm.T1
+    assert krm.t1_mutations("mps") == krm.T1 + krm.T1_MPS
+    assert krm.t1_mutations("cuda:0") == krm.t1_mutations("cuda:0,1") == krm.T1 + krm.T1_CUDA
+    assert krm.T1_MPS and krm.T1_CUDA and not {e[0] for e in krm.T1_MPS} & {e[0] for e in krm.T1 + krm.T1_CUDA}

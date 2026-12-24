@@ -80,7 +80,12 @@ def bootstrap(values: Sequence[float], *, clusters: Sequence[Hashable] | None = 
     """(standard error, low, high) of the mean of `values` over `resamples` resamples with replacement: of the values,
     or, with `clusters` (one label per value), of whole clusters, each resample's mean then its drawn values' sum over
     their count. The interval is the sorted means at int(a (B - 1)) and int((1 - a) (B - 1)), a = (1 - level) / 2;
-    the error their population standard deviation. No value: (0, 0, 0); one cluster: (0, mean, mean)."""
+    the error their population standard deviation. No value: (0, 0, 0); one cluster: (0, mean, mean).
+
+    One of three bootstraps, kept apart so the intervals already recorded stay comparable: this one draws
+    `random.Random(seed).randrange` one index at a time; `run.convergence.paired_bootstrap` (the verdict's C2 and C4)
+    draws numpy's `default_rng(seed).integers` and interpolates (`np.percentile`); `evals.text.share_interval` draws
+    `random.Random(seed).choice` and takes the sorted means at int(0.025 B) and int(0.975 B) - 1. Do not merge them."""
     if resamples < 1 or not 0.0 < level < 1.0:
         raise ValueError(f"resamples is at least 1 and level in (0, 1): {resamples}, {level}")
     values = [float(v) for v in values]

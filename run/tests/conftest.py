@@ -5,6 +5,8 @@ tests run as, whose admission a runner or a rollout trainer gets through `kilear
 from __future__ import annotations
 
 import functools
+import importlib.util
+from pathlib import Path
 
 import pytest
 import torch
@@ -17,8 +19,17 @@ from kilearn.testing import tiny_config, word_level_tokenizer
 from kilearn_run import site, testing
 
 
+# The records guard (tools/records_guard.py), as kilearn's tests register it: for a run of this suite alone.
+GUARD = Path(__file__).resolve().parents[2] / "tools" / "records_guard.py"
+
+
 def pytest_configure(config):
     config.addinivalue_line("markers", "slow: an end-to-end run on the tiny model (tens of seconds)")
+    if GUARD.is_file():
+        spec = importlib.util.spec_from_file_location("records_guard", GUARD)
+        guard = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(guard)
+        guard.register(config, onboard.RECORDS)
 
 
 def _admit(model, precision, *, records):

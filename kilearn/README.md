@@ -23,7 +23,7 @@ Around them:
 
 | Module | What it is |
 |---|---|
-| `kilearn.signals` | `Batch`, `Signal`; `CrossEntropy` (SFT, CPT) and `PolicyGradient` (OPD, RL: the masked ratio band, the "ppo" clip, or "tis", truncated importance sampling); `MismatchGate`, bounds on the trainer against the sampler that `loop.step(gate=)` holds a step to before its update; `ForwardKL`, `MixedKL`, `Weighted` and `distillation()` for distillation; `ReferenceKL`, a KL penalty to the base with the adapter off (exact over the vocabulary, or k3). `CrossEntropy`, `PolicyGradient` and `ReferenceKL` average by token (the default) or by sequence (`aggregation="sequence"`: each sequence's token mean, then the mean over sequences) |
+| `kilearn.signals` | `Batch`, `Signal` (what a signal may declare besides, read where the loop uses it: `TeacherSignal`, `ReferenceSignal`, `MismatchSignal`); `CrossEntropy` (SFT, CPT) and `PolicyGradient` (OPD, RL: the masked ratio band, the "ppo" clip, or "tis", truncated importance sampling); `MismatchGate`, bounds on the trainer against the sampler that `loop.step(gate=)` holds a step to before its update; `ForwardKL`, `MixedKL`, `Weighted` and `distillation()` for distillation; `ReferenceKL`, a KL penalty to the base with the adapter off (exact over the vocabulary, or k3). `CrossEntropy`, `PolicyGradient` and `ReferenceKL` average by token (the default) or by sequence (`aggregation="sequence"`: each sequence's token mean, then the mean over sequences) |
 | `kilearn.routing` | routing replay for mixture-of-experts models: a batch's `routed_experts` field (the experts a sampler chose, [B, T, layers, k]) is replayed in the step's forward and backward, the weights recomputed from the trainer's own router so it keeps its gradient; -1 leaves a position to the model; `check` refuses a recording the model or batch cannot take before any forward pass; registered routers only (`ROUTERS`: Qwen 4's) |
 | `kilearn.advantages` | where OPD and RL differ: `opd` (per token, a teacher) and `grpo` (per sequence, rewards; Dr.GRPO by default, `scale="std"` divides by each group's population standard deviation) |
 | `kilearn.params` | `Full`, `Subset`, and the four questions every `params` choice answers; precision contracts (fp32 masters, bf16 matmuls, fp32 islands) |
@@ -38,7 +38,7 @@ Around them:
 | `kilearn.records` | the data people provide: the records schema (F10), the validator, purposes and deletion |
 | `kilearn.teacher` | teacher targets for distillation: top-K IDs, log-probabilities and the tail, taken from a frozen model and kept in a sidecar bound to its token rows and its teacher |
 | `kilearn.rollout` | a reference sampler for CPU; a serving engine replaces it behind the same interface |
-| `kilearn.testing` | the deterministic tiny models and tokenizers the suites, the examples and the onboarding command use |
+| `kilearn.testing` | the deterministic tiny models and tokenizers the suites, the examples and the onboarding command use; the seams tests change kilearn's hooks and registries through (`patched`, `kilearn_records`, `isolated_onboarding`, `isolated_contracts`: docs/CONTRIBUTING.md, "Test seams") |
 
 Two-bit weights, a precision contract with its own training recipes:
 

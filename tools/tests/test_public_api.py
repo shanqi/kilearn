@@ -9,10 +9,12 @@ tools/verify_installation.py --require-wheels (typed_problems).
 These tests are in tools/tests, not kilearn/tests: the mutation runner runs kilearn/tests on every mutant, and a test that
 compares the source's signatures with a file would catch mutants for the wrong reason."""
 
+import dataclasses
 import importlib.util
 import tomllib
 import types
 from pathlib import Path
+from typing import Protocol
 
 import pytest
 
@@ -84,6 +86,35 @@ def test_negative_control_a_method_change_shows(api, monkeypatch):
     expected = api.render()
     monkeypatch.setattr(adapters.LoRA, "rank_of", lambda self, name: 0, raising=False)
     assert "+    .rank_of(self, name)" in api.diff(expected, api.render())
+
+
+def test_a_protocols_attributes_show_with_their_annotations_and_a_dataclasss_fields_in_its_constructor_only(api):
+    class Shaped(Protocol):
+        name: str
+        sides: "tuple[int, ...]"
+        _hidden: int
+
+        def area(self) -> float: ...
+
+    @dataclasses.dataclass
+    class Square:
+        name: str
+        side: float = 1.0
+
+    assert api.describe("Shaped", Shaped)[1:] == ["    .area(self) -> float", "    .name: str",
+                                                  "    .sides: 'tuple[int, ...]'"]
+    line, = api.describe("Square", Square)
+    assert line.endswith("Square(object)(name: str, side: float = 1.0) -> None")
+
+
+def test_negative_control_a_changed_protocol_attribute_shows_in_the_diff(api, monkeypatch):
+    import kilearn.signals as signals
+
+    expected = api.render()
+    monkeypatch.setitem(signals.Signal.__annotations__, "aggregation", "int")
+    changed = [line for line in api.diff(expected, api.render()).splitlines()
+               if line[:1] in "+-" and not line.startswith(("+++", "---"))]
+    assert changed == ["-    .aggregation: 'str'", "+    .aggregation: 'int'"]
 
 
 def test_negative_control_a_module_without_all_is_refused(api, monkeypatch):

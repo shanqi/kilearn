@@ -14,7 +14,8 @@ Computed from the run folder alone, against numbers it names. Four checks:
   C3 health          every gradient norm finite, nothing quarantined, the learning rate followed its schedule, no
                      failure during training (a failure after the final checkpoint that `conclude` later resumed is a
                      failure of the conclusion, counted and printed apart: the training it judges had ended)
-  C4 task probe      (optional, when probe events exist) the paired interval of (after − before) excludes zero
+  C4 task probe      (optional, when probe events exist) the paired interval of (after − before) excludes zero;
+                     a before and an after are paired only when they drew the same items the same way
 
 Verdict: CONVERGING when C1–C3 pass; DIVERGING when the loss rises, a held-out loss is not finite or C3 fails; FLAT
 when nothing moved beyond noise; INCONCLUSIVE when there is too little to decide (fewer than MIN_STEPS steps, fewer
@@ -24,6 +25,7 @@ measures something other than learning, and the main run's verdict waits until t
 
 from __future__ import annotations
 
+import json
 import math
 import statistics
 from typing import Any, Mapping, Sequence
@@ -72,7 +74,12 @@ def mann_kendall_z(y: Sequence[float], max_points: int = 400) -> float | None:
 
 def paired_bootstrap(after: Sequence[float], before: Sequence[float], *, draws: int = BOOTSTRAP,
                      seed: int = SEED) -> dict:
-    """The mean of (after − before) with a 95% percentile bootstrap interval over the pairs."""
+    """The mean of (after − before) with a 95% percentile bootstrap interval over the pairs.
+
+    One of three bootstraps, kept apart so the C2 and C4 intervals runs have recorded stay comparable: this one
+    draws numpy's `default_rng(seed).integers` and interpolates its ends (`np.percentile`); `evals.stats.bootstrap`
+    draws `random.Random(seed).randrange` and takes the sorted means at int(a (B - 1)); `evals.text.share_interval`
+    draws `random.Random(seed).choice` and takes them at int(0.025 B) and int(0.975 B) - 1. Do not merge them."""
     if len(after) != len(before) or len(after) < 2:
         raise ValueError("paired samples of one length, at least two")
     diff = np.asarray(after, dtype=float) - np.asarray(before, dtype=float)
@@ -153,6 +160,8 @@ def task_probe(events: Sequence[Mapping]) -> dict | None:
     if not before or not after:
         return {"passed": None, "reason": "a probe needs a before and an after on the same items"}
     b, a = before[-1], after[-1]
+    if b.get("draw") != a.get("draw"):  # a probe's items are drawn one way or another (`probes.drawn`)
+        return {"passed": None, "reason": "before and after drew their items differently"}
     if b.get("items") != a.get("items") or len(b["scores"]) != len(a["scores"]):
         return {"passed": None, "reason": "before and after scored different items"}
     boot = paired_bootstrap(a["scores"], b["scores"])
@@ -188,8 +197,9 @@ def verdict(folder: RunFolder, *, control: RunFolder | None = None,
             cevs = control_evals.get(split, [])
             ends = evs[:1] + evs[-1:] + cevs[:1] + cevs[-1:]
             sizes = {len(e["losses"]) for e in ends}
+            draws = {json.dumps(e.get("draw"), sort_keys=True) for e in ends}  # item by item: drawn alike
             finite = all(x is not None for e in ends for x in e["losses"])
-            if len(evs) >= 2 and len(cevs) >= 2 and len(sizes) == 1 and finite:
+            if len(evs) >= 2 and len(cevs) >= 2 and len(sizes) == 1 and len(draws) == 1 and finite:
                 main_change = np.asarray(evs[-1]["losses"]) - np.asarray(evs[0]["losses"])
                 control_change = np.asarray(cevs[-1]["losses"]) - np.asarray(cevs[0]["losses"])
                 boot = paired_bootstrap(main_change.tolist(), control_change.tolist())
@@ -197,8 +207,9 @@ def verdict(folder: RunFolder, *, control: RunFolder | None = None,
                                                    "main_change": float(main_change.mean()),
                                                    "control_change": float(control_change.mean())}
             else:
-                why = "the control's evaluations do not pair with the main run's" if finite else \
-                    "a held-out loss is not finite"
+                why = "a held-out loss is not finite" if not finite else \
+                    "the control drew its held-out rows otherwise than the main run" if len(draws) > 1 else \
+                    "the control's evaluations do not pair with the main run's"
                 control_result["excess"][split] = {"passed": None, "reason": why}
         control_result["learned_heldout"] = any(r.get("passed") for r in control_result["heldout"].values())
         excess = control_result["excess"]

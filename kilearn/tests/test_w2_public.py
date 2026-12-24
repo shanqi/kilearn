@@ -19,7 +19,7 @@ from torch import nn
 from kilearn import model as km
 from kilearn import onboard, w2
 from kilearn import params as kp
-from kilearn.testing import tiny_config
+from kilearn.testing import patched, tiny_config
 
 pytestmark = pytest.mark.t0
 
@@ -201,10 +201,10 @@ def test_a_schemes_dense_block_takes_the_route_the_global_would(reading, line, d
 def test_a_schemes_dense_block_decides_how_dense_weight_takes_the_rotation_back(line, default, monkeypatch):
     """`dense_weight` takes the hard weight back through the linear's rotation by the scheme's route: one product
     with the transposed matrix up to the line, the stages in reverse past it."""
-    monkeypatch.setattr(w2, "DENSE_BLOCK", default)
+    monkeypatch.setattr(w2, "DENSE_BLOCK", default)  # read through the package where it is used: one binding
     taken = []
-    for name in ("_turned", "_staged"):
-        monkeypatch.setattr(w2, name, (lambda f, n: lambda *a, **k: (taken.append(n), f(*a, **k))[1])(getattr(w2, name), name))
+    spies = {name: (lambda f, n: lambda *a, **k: (taken.append(n), f(*a, **k))[1])(getattr(w2, name), name)
+             for name in ("_turned", "_staged")}
 
     def route(module):
         taken.clear()
@@ -212,5 +212,6 @@ def test_a_schemes_dense_block_decides_how_dense_weight_takes_the_rotation_back(
         return list(taken)
 
     expected = ["_turned"] if BLOCK <= line else ["_staged"]
-    assert route(_linear(dense_block=line, moved=0.0)) == expected
-    assert route(_linear(moved=0.0)) != expected  # the negative control: the default scheme takes the global's route
+    with patched(w2, **spies):
+        assert route(_linear(dense_block=line, moved=0.0)) == expected
+        assert route(_linear(moved=0.0)) != expected  # the negative control: the default scheme takes the global's route

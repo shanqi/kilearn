@@ -25,7 +25,7 @@ from kilearn.w2 import distill
 from kilearn.cli import onboard as onboard_cli
 from kilearn.cli import w2_pilot as pilot
 
-from kilearn.testing import tiny_config, two_bit_start, write_ternary_gguf
+from kilearn.testing import kilearn_records, tiny_config, two_bit_start, write_ternary_gguf
 
 pytestmark = [pytest.mark.t0, pytest.mark.usefixtures("two_bit_shapes")]  # the study shapes (conftest.py)
 
@@ -60,28 +60,28 @@ def files(tmp_path_factory):
 @pytest.fixture
 def ternary(tmp_path, monkeypatch):
     """A published ternary model for a small teacher: a GGUF file folded in blocks of 128, and the two contracts of
-    that block width with support records gated into a records folder of this test's own."""
+    that block width with support records gated into a records folder of this test's own (`records`)."""
     records = tmp_path / "support"
     shutil.copytree(onboard.RECORDS, records)
-    monkeypatch.setattr(onboard, "RECORDS", records)
-    checkpoint = onboard_cli.write_tiny(tmp_path / "tiny")
-    for name, grid in (("w2-h128s-fp32", "w2"), ("t128-h128s-fp32", "t128"), ("w2-h128s-v4-fp32", "w2"), ("w2-h128s-bf16", "w2")):
-        bf16 = name.endswith("bf16")
-        monkeypatch.setitem(kp.CONTRACTS, name, kp.Contract(torch.float32, torch.bfloat16 if bf16 else None, narrow=bf16,
-                                                            w2=w2.Scheme(grid, "signed-fwht128", True),
-                                                            tables=w2.V4 if "-v4-" in name else None))
-        assert onboard.gate(checkpoint, name, source=onboard_cli.TINY_SOURCE, records=records)["passed"]
-    config = Qwen3_5TextConfig(vocab_size=64, hidden_size=128, intermediate_size=256, num_hidden_layers=4,
-                               num_attention_heads=4, num_key_value_heads=2, head_dim=32, linear_key_head_dim=32,
-                               linear_value_head_dim=32, linear_num_key_heads=2, linear_num_value_heads=4)
-    teacher = _teacher(tmp_path / "teacher", config, steps=10)
-    write_ternary_gguf(tmp_path / "ternary.gguf", teacher)
-    paths = {"teacher": tmp_path / "teacher", "gguf": tmp_path / "ternary.gguf",
-             "rows": _rows(tmp_path / "train.safetensors", 16, 64, 1), "held_out": _rows(tmp_path / "held.safetensors", 8, 64, 2)}
-    for name in ("rows", "held_out"):
-        paths[f"{name}_targets"] = tmp_path / f"{name}.teacher.safetensors"
-        distill.take_targets(paths["teacher"], paths[name], paths[f"{name}_targets"], k=16)
-    return paths
+    with kilearn_records(records):
+        checkpoint = onboard_cli.write_tiny(tmp_path / "tiny")
+        for name, grid in (("w2-h128s-fp32", "w2"), ("t128-h128s-fp32", "t128"), ("w2-h128s-v4-fp32", "w2"), ("w2-h128s-bf16", "w2")):
+            bf16 = name.endswith("bf16")
+            monkeypatch.setitem(kp.CONTRACTS, name, kp.Contract(torch.float32, torch.bfloat16 if bf16 else None, narrow=bf16,
+                                                                w2=w2.Scheme(grid, "signed-fwht128", True),
+                                                                tables=w2.V4 if "-v4-" in name else None))
+            assert onboard.gate(checkpoint, name, source=onboard_cli.TINY_SOURCE, records=records)["passed"]
+        config = Qwen3_5TextConfig(vocab_size=64, hidden_size=128, intermediate_size=256, num_hidden_layers=4,
+                                   num_attention_heads=4, num_key_value_heads=2, head_dim=32, linear_key_head_dim=32,
+                                   linear_value_head_dim=32, linear_num_key_heads=2, linear_num_value_heads=4)
+        teacher = _teacher(tmp_path / "teacher", config, steps=10)
+        write_ternary_gguf(tmp_path / "ternary.gguf", teacher)
+        paths = {"teacher": tmp_path / "teacher", "gguf": tmp_path / "ternary.gguf", "records": records,
+                 "rows": _rows(tmp_path / "train.safetensors", 16, 64, 1), "held_out": _rows(tmp_path / "held.safetensors", 8, 64, 2)}
+        for name in ("rows", "held_out"):
+            paths[f"{name}_targets"] = tmp_path / f"{name}.teacher.safetensors"
+            distill.take_targets(paths["teacher"], paths[name], paths[f"{name}_targets"], k=16)
+        yield paths
 
 
 def test_the_offsets_drift_and_adams_push_are_measured_as_their_definitions_say():
@@ -120,6 +120,41 @@ def test_the_offsets_drift_and_adams_push_are_measured_as_their_definitions_say(
     assert distill.offset_adam_parts(model, empty) == (0.0, 0, 0)
 
 
+@pytest.mark.parametrize("device", ["mps", "cuda"])
+def test_the_offsets_drift_and_adams_push_on_a_device_are_the_cpus(device):
+    """Both are reduced in float64, which MPS does not hold: there each tensor goes to the host first
+    (`codec._float64`, moved, then cast), elsewhere it stays where it is; and on any device the parts are the CPU's,
+    to AdamW's own arithmetic there."""
+    if not (torch.backends.mps.is_available() if device == "mps" else torch.cuda.is_available()):
+        pytest.skip(f"no {device} here")
+    from kilearn.w2.codec import _float64
+
+    x = torch.randn(3, 5, generator=torch.Generator().manual_seed(0))
+    taken = _float64(x.to(device))
+    assert taken.device.type == ("cpu" if device == "mps" else device) and torch.equal(taken.cpu(), x.double())
+
+    def model() -> nn.ModuleList:
+        torch.manual_seed(0)
+        out = nn.ModuleList([w2.W2Linear(nn.Linear(64, 4, bias=False),
+                                         w2.Scheme("w2", "signed-fwht32", offset_bits=4), w2.seeded_signs(64, 1))])
+        with torch.no_grad():
+            out[0].w2_init_scale[0, 0] = 0.0  # a structurally zero group: left out on both
+            out[0].w2_offset.copy_(torch.tensor([[0.9, 0.0], [0.25, 0.3], [-0.6, 1.0], [0.0, 0.05]]))
+        return out
+
+    cpu, on = model(), model().to(device)
+    assert distill.offset_drift_parts(on) == pytest.approx(distill.offset_drift_parts(cpu), rel=1e-6)
+    gradients = torch.randn(6, 4, 2, generator=torch.Generator().manual_seed(1))
+    parts = []
+    for held in (cpu, on):
+        optimizer = torch.optim.AdamW([held[0].w2_offset], lr=1e-3, weight_decay=0.0)
+        for gradient in gradients:
+            held[0].w2_offset.grad = gradient.to(held[0].w2_offset.device)
+            optimizer.step()
+        parts.append(distill.offset_adam_parts(held, optimizer))
+    assert parts[1] == pytest.approx(parts[0], rel=1e-5) and parts[0][2] == 7
+
+
 def test_the_correlations_of_the_probe_are_pearsons_and_the_one_its_signs_imply():
     """`_correlation` on jointly normal pairs of known correlation 0, 0.3 and 0.8 (200,000 pairs): both readings
     within 0.01 of it. Scaling some pairs by a thousand moves Pearson's and not the sign reading, which counts every
@@ -143,13 +178,14 @@ def test_the_correlations_of_the_probe_are_pearsons_and_the_one_its_signs_imply(
 
 @pytest.fixture
 def ternary_offsets(ternary, tmp_path, monkeypatch):
-    """`ternary` with the offset contracts of its block width, 1 and 4 bits, gated into its records."""
+    """`ternary` with the offset contracts of its block width, 1 and 4 bits, gated into its records folder, named: not
+    through `onboard.RECORDS`, which is that folder only while `ternary`'s redirect holds."""
     checkpoint = tmp_path / "tiny"
     for bits in (1, 4):
         name = f"w2m{bits}-h128s-v4-fp32"
         monkeypatch.setitem(kp.CONTRACTS, name, kp.Contract(torch.float32, None, tables=w2.V4,
                                                             w2=w2.Scheme("w2", "signed-fwht128", True, offset_bits=bits)))
-        assert onboard.gate(checkpoint, name, source=onboard_cli.TINY_SOURCE, records=onboard.RECORDS)["passed"]
+        assert onboard.gate(checkpoint, name, source=onboard_cli.TINY_SOURCE, records=ternary["records"])["passed"]
     return ternary
 
 

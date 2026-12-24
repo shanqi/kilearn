@@ -35,9 +35,10 @@ from kilearn_run.recipe import from_record as recipe_from_record
 from kilearn_run.run import convergence
 from kilearn_run.run.folder import RunFolder, run_id
 from kilearn_run.run.schedule import lr_at
+from kilearn_run.run.state import adapter_masters, load_init_adapter, load_train_state, save_train_state, train_state
 
-__all__ = ["Runner", "adapter_masters", "build_signal", "build_signals", "judged", "load_train_state", "rejudge",
-           "save_train_state", "stream_class", "take_back_full", "train_state"]
+__all__ = ["Runner", "adapter_masters", "build_signal", "build_signals", "judged", "load_train_state", "plan",
+           "rejudge", "save_train_state", "stream_class", "take_back_full", "train_state"]
 
 
 SIGNALS = {"ce": lambda spec: ks.CrossEntropy(),
@@ -91,6 +92,21 @@ def stream_class(recipe: Recipe, dataset: Mapping):
     return PairStream if pairs else SoftStream if soft else Stream
 
 
+def plan(recipe: Recipe, dataset: Mapping) -> dict:
+    """What a recipe's run makes of a compiled set (its manifest, `compiled.read`): the steps, rows and examples it
+    sees, its epochs, an estimate of its tokens, and how many evaluations and checkpoints it writes. The run records it
+    in its manifest; `kilearn-run plan` prints it."""
+    split = dataset["splits"]["train"]
+    avg = split["tokens"] / max(split["examples"], 1)
+    rows = recipe.batch.rows
+    return {"steps": recipe.steps, "rows_per_step": rows, "micro_batches": recipe.batch.micro_batches,
+            "positions": recipe.batch.positions, "examples_seen": recipe.steps * rows,
+            "epochs": recipe.steps * rows / max(split["examples"], 1),
+            "tokens_estimate": int(recipe.steps * rows * avg), "avg_example_tokens": avg,
+            "evaluations": (recipe.steps // recipe.eval.every + 1) if recipe.eval.every else 1,
+            "checkpoints": (recipe.steps // recipe.checkpoint.every) if recipe.checkpoint.every else 0}
+
+
 def expected_lrs(recipe: Recipe) -> dict[int, float]:
     return {s: lr_at(s, recipe.schedule, lr=recipe.optimizer.lr, total_steps=recipe.steps) for s in range(recipe.steps)}
 
@@ -133,7 +149,10 @@ def rejudge(run_dir: str | Path, *, reason: str, control: str | Path | None = No
 class Runner:
     def __init__(self, recipe: Recipe, out_root: str | Path, *, backend: Backend | None = None,
                  records_dir: Path | None = None, name: str | None = None, control_of: str | None = None,
-                 control: str | None = None):
+                 control: str | None = None, global_rng: Mapping | None = None):
+        """`global_rng`: how a command that owns its process seeded the global generators before the backend was built
+        (`kilearn-run train`), recorded in the run's manifest and its control's; None, as library calls leave it: the
+        generators are as the caller left them, and a runner never changes them."""
         self.recipe = recipe
         self.out_root = Path(out_root)
         if name is not None and (not name or "/" in name or name in (".", "..")):  # one folder under out_root
@@ -146,16 +165,21 @@ class Runner:
         self.control_of = control_of  # the main run's folder, when this is a control
         self.folder: RunFolder | None = None
         self._dataset: dict | None = None  # the compiled set's manifest, once `_ready` has read and verified it
-        # how the process's global generators were seeded, by a command that owns the process (`kilearn-run train`);
-        # None: as the caller left them, which a runner never changes
-        self._global_rng: dict | None = None
+        self._eval_drawn: dict | None = None  # how the held-out items were drawn (`_held_out_draw`); None: first rows
+        self.global_rng = None if global_rng is None else dict(global_rng)
 
     # --- setup -------------------------------------------------------------------------------------------------------
 
+    def check(self) -> None:
+        """The refusals a run takes before anything loads or is written, for a caller to take before it says where
+        the run is written (`kilearn-run train`): the run's folder there already; its compiled set missing, edited
+        or corrupted; a set the recipe's signals do not train on; a held-out draw by a key the set lacks. The set is
+        read and verified once: `run` takes the same refusals again without reading it twice."""
+        dataset = self._ready()[1]
+        self._held_out_draw(stream_class(self.recipe, dataset), dataset)
+
     def _ready(self) -> tuple[Path, dict]:
-        """The run's folder and its compiled set, or the refusals that come before anything loads or is written: the
-        folder there already, the set missing, edited or corrupted. `kilearn-run train` takes them before it says
-        where the run is written; the set is read and verified once."""
+        """The run's folder and its compiled set, or the refusals of either (`check`)."""
         folder_path = self.out_root / self.name
         if folder_path.exists():
             raise FileExistsError(f"{folder_path} exists; runs are immutable")
@@ -163,8 +187,8 @@ class Runner:
             self._dataset = compiled.read(self.recipe.data)
         return folder_path, self._dataset
 
-    def _manifest(self, session: Session, dataset: Mapping, plan: Mapping) -> dict:
-        seeded = {"global_rng": self._global_rng} if self._global_rng is not None else {}  # absent: left as found
+    def _manifest(self, session: Session, dataset: Mapping, planned: Mapping) -> dict:
+        seeded = {"global_rng": self.global_rng} if self.global_rng is not None else {}  # absent: left as found
         return {
             "schema": "kiln.run/1", "name": self.name, "recipe": self.recipe.to_dict(),
             "recipe_digest": self.recipe.digest,
@@ -177,20 +201,8 @@ class Runner:
             "backend": self.backend.facts(), "environment": site.environment(), "admission": session.admission,
             "trainable_parameters": sum(p.numel() for p in session.loaded.model.parameters() if p.requires_grad),
             "total_parameters": sum(p.numel() for p in session.loaded.model.parameters()),
-            "plan": dict(plan), "control": self.control, "control_of": self.control_of, **seeded,
+            "plan": dict(planned), "control": self.control, "control_of": self.control_of, **seeded,
         }
-
-    def _plan(self, dataset: Mapping) -> dict:
-        split = dataset["splits"]["train"]
-        avg = split["tokens"] / max(split["examples"], 1)
-        rows = self.recipe.batch.rows
-        return {"steps": self.recipe.steps, "rows_per_step": rows, "micro_batches": self.recipe.batch.micro_batches,
-                "positions": self.recipe.batch.positions, "examples_seen": self.recipe.steps * rows,
-                "epochs": self.recipe.steps * rows / max(split["examples"], 1),
-                "tokens_estimate": int(self.recipe.steps * rows * avg), "avg_example_tokens": avg,
-                "evaluations": (self.recipe.steps // self.recipe.eval.every + 1) if self.recipe.eval.every else 1,
-                "checkpoints": (self.recipe.steps // self.recipe.checkpoint.every) if self.recipe.checkpoint.every
-                else 0}
 
     # --- the run -----------------------------------------------------------------------------------------------------
 
@@ -222,9 +234,17 @@ class Runner:
         heldout = kind(recipe.data, split=recipe.eval.split, batch_size=micro, seed=recipe.seed,
                        seq_len=recipe.batch.seq_len, model_manifest=loaded.manifest, manifest=dataset)
         # under a positions budget the evaluation is packed to it too; its losses go back to the items' order
-        eval_batches = heldout.fixed(recipe.eval.rows, positions=recipe.batch.positions)
-        self._eval_order = heldout.fixed_order(recipe.eval.rows, positions=recipe.batch.positions)
+        eval_batches = heldout.fixed(recipe.eval.rows, positions=recipe.batch.positions, draw=recipe.eval.draw)
+        self._eval_order = heldout.fixed_order(recipe.eval.rows, positions=recipe.batch.positions,
+                                               draw=recipe.eval.draw)
         return train, eval_batches
+
+    def _held_out_draw(self, kind, dataset: Mapping) -> None:
+        """How the held-out items are drawn (`eval.draw`), its record kept for every evaluation's event: None for the
+        split's first rows. Read before the model loads, so a draw by a key the set lacks is refused first."""
+        recipe = self.recipe
+        self._eval_drawn = None if recipe.eval.draw is None else \
+            kind.drawn(recipe.data, dataset, recipe.eval.split, recipe.eval.rows, recipe.eval.draw)[1]
 
     def run(self) -> RunFolder:
         recipe = self.recipe
@@ -232,14 +252,15 @@ class Runner:
         # which stream the set is read through, and so a recipe whose signals it cannot train refused, before the
         # model loads: on a node that load is minutes of a 27B
         Stream = stream_class(recipe, dataset)  # noqa: N806  for a pair set, rows and positions count pairs
+        self._held_out_draw(Stream, dataset)
         session, loaded, before = self._session()
         train, eval_batches = self._streams(Stream, loaded, dataset)
         signals = build_signals(recipe)
         codec = {k: dataset["codec"][k] for k in ("tokenizer_sha256", "chat_codec_sha256")}
-        plan = self._plan(dataset)
+        planned = plan(recipe, dataset)
         # the backend facts in the manifest are taken after prepare: they show the settings the run used
-        folder = self.folder = RunFolder.create(folder_path, self._manifest(session, dataset, plan))
-        folder.event("start", step=0, plan=plan, seconds=before)
+        folder = self.folder = RunFolder.create(folder_path, self._manifest(session, dataset, planned))
+        folder.event("start", step=0, plan=planned, seconds=before)
         try:
             self._preflight_save(session, folder, data_sha256=dataset["digest"], codec=codec)
             self._evaluate(session, folder, eval_batches, step=0, split=recipe.eval.split)
@@ -319,18 +340,13 @@ class Runner:
             raise
 
     @classmethod
-    def conclude(cls, run_dir: str | Path, *, backend: Backend | None = None,
-                 records_dir: Path | None = None) -> RunFolder:
+    def conclude(cls, run_dir: str | Path, *, backend: Backend | None = None, records_dir: Path | None = None,
+                 global_rng: Mapping | None = None) -> RunFolder:
         """Finish a main run whose training completed and whose conclusion did not: the final checkpoint is on disk
         and a control or the verdict failed after it. The recipe is the one in the run's manifest; the controls run
-        again under a new name (the failed control's folder stays, runs are immutable); nothing is trained twice."""
-        return cls._concluding(run_dir, backend=backend, records_dir=records_dir)
-
-    @classmethod
-    def _concluding(cls, run_dir: str | Path, *, backend: Backend | None = None, records_dir: Path | None = None,
-                    global_rng: dict | None = None) -> RunFolder:
-        """`conclude`, with how a command that owns its process seeded the global generators (`global_rng`), which a
-        control it trains records in its manifest; None: as the caller left them."""
+        again under a new name (the failed control's folder stays, runs are immutable); nothing is trained twice.
+        `global_rng` is how a command that owns its process seeded the global generators, which a control it trains
+        records in its manifest (as `Runner`'s); None: as the caller left them."""
         folder = RunFolder(run_dir)
         manifest = folder.manifest
         if manifest.get("control"):
@@ -345,8 +361,9 @@ class Runner:
         recipe = recipe_from_record(manifest["recipe"])
         if sha256_json(manifest["recipe"]) != manifest["recipe_digest"]:
             raise ValueError(f"the recipe in {folder.path}'s manifest no longer has the digest recorded beside it")
-        runner = cls(recipe, folder.path.parent, backend=backend, records_dir=records_dir, name=folder.path.name)
-        runner.folder, runner._global_rng = folder, global_rng
+        runner = cls(recipe, folder.path.parent, backend=backend, records_dir=records_dir, name=folder.path.name,
+                     global_rng=global_rng)
+        runner.folder = folder
         final_step = finals[-1]["step"]
         failures = [e for e in folder.events() if e["kind"] == "failure"]
         folder.event("conclude_resumed", step=final_step, after=failures[-1]["error"][:300] if failures else None)
@@ -355,7 +372,7 @@ class Runner:
 
     @classmethod
     def resume(cls, run_dir: str | Path, *, backend: Backend | None = None, records_dir: Path | None = None,
-               gone: bool = False) -> RunFolder:
+               gone: bool = False, global_rng: Mapping | None = None) -> RunFolder:
         """Continue a main run whose training stopped before its final checkpoint (it failed, or its process is gone),
         in its own folder, from its latest checkpoint: the recipe is the one in its manifest, on the same base and
         compiled set; the weights, the optimizer's state, the step counts, the data position and the global
@@ -365,14 +382,7 @@ class Runner:
         final checkpoint, controls and verdict as `run` does. Refused, before anything is loaded or written: a control
         (it is trained again by concluding its main run), a run that has its final checkpoint (`conclude` it), one
         without a checkpoint, one whose recorded recipe no longer has its digest, and one whose status says it is
-        running unless `gone` says its process is gone."""
-        return cls._resuming(run_dir, backend=backend, records_dir=records_dir, gone=gone)
-
-    @classmethod
-    def _resuming(cls, run_dir: str | Path, *, backend: Backend | None = None, records_dir: Path | None = None,
-                  gone: bool = False, global_rng: dict | None = None) -> RunFolder:
-        """`resume`, with how a command that owns its process seeded the global generators (`global_rng`), which a
-        control it trains records in its manifest."""
+        running unless `gone` says its process is gone. `global_rng` is as `conclude`'s."""
         folder = RunFolder(run_dir)
         manifest, events, status = folder.manifest, folder.events(), folder.status
         if manifest.get("control"):
@@ -391,8 +401,9 @@ class Runner:
         if not made:
             raise ValueError(f"{folder.path} has no checkpoint to resume from: run the recipe again")
         recipe = recipe_from_record(manifest["recipe"])
-        runner = cls(recipe, folder.path.parent, backend=backend, records_dir=records_dir, name=folder.path.name)
-        runner.folder, runner._global_rng = folder, global_rng
+        runner = cls(recipe, folder.path.parent, backend=backend, records_dir=records_dir, name=folder.path.name,
+                     global_rng=global_rng)
+        runner.folder = folder
         return runner._resume(folder, made[-1])
 
     def _resume(self, folder: RunFolder, checkpoint: Mapping) -> RunFolder:
@@ -412,6 +423,7 @@ class Runner:
             raise ValueError(f"{recipe.data} is not the compiled set the run trained on: digest "
                              f"{dataset['digest'][:12]}, recorded {manifest['data']['digest'][:12]}")
         kind = stream_class(recipe, dataset)
+        self._held_out_draw(kind, dataset)
         session, loaded, before = self._session()
         if loaded.manifest["digest"] != manifest["base"]["digest"]:
             raise ValueError(f"{recipe.base} is not the base the run trained: digest {loaded.manifest['digest'][:12]}, "
@@ -422,8 +434,6 @@ class Runner:
             if masters is None and adapter_masters(model):
                 raise ValueError(f"{target}'s train state keeps no masters (an earlier kilearn-run saved it): on a "
                                  "base held in bf16 the run cannot be resumed to the bit")
-            from kilearn_run.stages.rollout import load_init_adapter
-
             load_init_adapter(model, target / "artifact", loaded.manifest, recipe.params)
             live = ka.adapter_state(model)
             if not set(masters or {}) <= set(live):
@@ -487,8 +497,9 @@ class Runner:
             losses = losses[0::2]
         losses = [loss for _, loss in sorted(zip(self._eval_order, losses))]
         mean = sum(losses) / len(losses)
+        drew = {} if self._eval_drawn is None else {"draw": self._eval_drawn}  # absent: the first rows, as before
         folder.event("eval", step=step, split=split, mean=mean, losses=losses, items=len(losses),
-                     seconds=time.perf_counter() - t0, **extra)
+                     seconds=time.perf_counter() - t0, **extra, **drew)
 
     def _preflight_save(self, session: Session, folder: RunFolder, *, data_sha256: str, codec: Mapping) -> None:
         """Save the adapter once before step 0 and discard it. An adapter save proves the base against its manifest
@@ -546,8 +557,8 @@ class Runner:
             attempt += 1
             name = f"{base}-{attempt}"
         runner = Runner(self.recipe, self.out_root, backend=self.backend, records_dir=self.records_dir,
-                        name=name, control=control, control_of=str(main.path))
-        runner._global_rng = self._global_rng  # the same process, seeded once
+                        name=name, control=control, control_of=str(main.path),
+                        global_rng=self.global_rng)  # the same process, seeded once
         main.event("control_start", control=control, run=runner.name)
         folder = runner.run()
         main.event("control_done", control=control, run=str(folder.path),
@@ -624,15 +635,6 @@ def _set_aside(folder: RunFolder, step: int) -> tuple[int, list[str], dict | Non
     return k, aside, failures[-1] if failures else None
 
 
-def adapter_masters(model) -> dict:
-    """Each LoRA A and B that trains in a wider dtype than the adapter is written in (on a base held in bf16, its fp32
-    master), by its name in `kilearn.adapters.adapter_state`, on the CPU: what a saved adapter alone does not hold to
-    resume from exactly. Empty on an fp32 base."""
-    return {f"{name}.{ab}.weight": getattr(m, ab).weight.detach().cpu().clone()
-            for name, m in ka.adapted_modules(model).items() for ab in ("lora_A", "lora_B")
-            if getattr(m, ab).weight.dtype != m.weight.dtype}
-
-
 def take_back_full(model, artifact_dir: str | Path, *, parent: str) -> dict:
     """A full checkpoint's weights copied into `model` in place, so its optimizer keeps its parameters: the artifact
     verified as kilearn loads one (its header, then every tensor as read), a checkpoint of base `parent`, with
@@ -660,33 +662,3 @@ def take_back_full(model, artifact_dir: str | Path, *, parent: str) -> dict:
                                  f"{live[name].dtype} {tuple(live[name].shape)}")
             live[name].copy_(t.to(live[name].device))
     return manifest
-
-
-def train_state(session: Session, *, step: int, run: str | Path, data_position: Any = None) -> dict:
-    """What resumes a session's training beside its weights: the optimizer's state, where its data had got to, the
-    step, the partitions quarantined, and the run's folder. A full checkpoint's save takes it; an adapter's does not
-    (kilearn's adapters.save), so it is written beside the adapter (`save_train_state`), by the runner and by the RL
-    trainer (kilearn_run.stages.rollout.RLTrainer.save_state) alike."""
-    return {"optimizer": session.optimizer.state_dict(), "data_position": data_position, "step": step,
-            "quarantined": sorted(session.run.quarantined), "run": str(run)}
-
-
-def save_train_state(state: Mapping, path: str | Path) -> dict:
-    """`state` (`train_state`) written to `path` (torch.save, the sidecar `load_train_state` reads); its file, sha256
-    and byte count. Written beside `path` and renamed into place, so a process that dies while writing leaves the
-    state it had there before, not half of the new one."""
-    path = Path(path)
-    tmp = path.with_name(path.name + ".tmp")
-    torch.save(state, tmp)
-    os.replace(tmp, path)
-    return {"file": str(path), **sha256_file(path)}
-
-
-def load_train_state(checkpoint_dir: str | Path) -> dict:
-    """The resume state of a checkpoint folder written by the runner: inside the artifact for a full checkpoint,
-    beside it for an adapter (its hash is in the run's events)."""
-    checkpoint_dir = Path(checkpoint_dir)
-    sidecar = checkpoint_dir / "train_state.pt"
-    if sidecar.exists():
-        return torch.load(sidecar, map_location="cpu", weights_only=True)
-    return ck.load_train_state(checkpoint_dir / "artifact")

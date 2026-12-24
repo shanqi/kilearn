@@ -1,4 +1,4 @@
-"""T0: one policy step on rollouts (`kilearn_run.stages.rollout`): rows collated and packed into kilearn batches, and the
+"""T0: one policy step on rollouts (`kilearn_run.rl.trainer`): rows collated and packed into kilearn batches, and the
 trainer's update, warm step and starting adapter on kilearn's tiny model (CPU). Moved from a downstream project (their
 names are kept); turning a rollout system's records into rows stays there."""
 
@@ -13,8 +13,8 @@ import torch
 
 from kilearn_run import recipe as rc
 from kilearn_run.device import backend_for
-from kilearn_run.stages import rollout as rl
-from kilearn_run.testing import adapter_recipe
+from kilearn_run.rl import trainer as rl
+from kilearn_run.testing import adapter_recipe, isolated_signal_kinds
 
 pytestmark = pytest.mark.t0
 
@@ -23,14 +23,9 @@ pytestmark = pytest.mark.t0
 def pg_kind():
     """The `pg` signal kind, registered for each test as a project that trains it through its own loop registers it
     (the trainer steps kilearn's PolicyGradient whatever the recipe names); the registry as it was afterwards."""
-    held, held_on = rc.signal_kinds(), dict(rc._TRAINS_ON)
-    rc.register_signal_kind("pg", by="kilearn-run-tests")
-    yield
-    rc._SIGNAL_KINDS.clear()
-    rc._SIGNAL_KINDS.update(held)
-    rc.SIGNAL_KINDS = tuple(held)
-    rc._TRAINS_ON.clear()
-    rc._TRAINS_ON.update(held_on)
+    with isolated_signal_kinds():
+        rc.register_signal_kind("pg", by="kilearn-run-tests")
+        yield
 
 
 def test_collate_puts_each_sampled_token_at_the_position_that_predicts_it():
@@ -50,6 +45,9 @@ def test_pack_respects_the_positions_budget_and_drops_rows_without_signal():
     assert sum(b.input_ids.shape[0] for b in batches) == 3
     assert all(b.input_ids.numel() <= 20 for b in batches)
     assert sum(b.input_ids.shape[0] for b in rl.pack(rows, positions=20, drop_zero=False)) == 4
+    for bad in (None, True, 20.0):  # a recipe's null batch.positions among them: named, not a TypeError mid-pack
+        with pytest.raises(ValueError, match=r"a whole number \(a recipe's batch.positions\)"):
+            rl.pack(rows, positions=bad)
 
 
 def own_logprobs(trainer, ids, sampled):
@@ -765,3 +763,59 @@ def test_on_two_replicas_a_refused_round_and_a_replica_that_fails_midway_move_no
         assert out["streamed"] and backend.fingerprints(trainer.session) != start
     finally:
         backend.close()
+
+
+def _imported(path: Path) -> set[str]:
+    """Every module a file imports, at its top or inside a function, and each `from` import's module.name."""
+    import ast
+
+    named: set[str] = set()
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        if isinstance(node, ast.ImportFrom):
+            named |= {node.module or ""} | {f"{node.module}.{a.name}" for a in node.names}
+        elif isinstance(node, ast.Import):
+            named |= {a.name for a in node.names}
+    return named
+
+
+def test_the_rl_trainer_builds_on_the_train_state_not_on_the_sft_runner():
+    """The RL trainer (kilearn_run.rl.trainer) writes the train state the runner writes (kilearn_run.run.state) and
+    imports nothing of the SFT runner that drives a recipe (kilearn_run.run.runner), at its top or inside a function;
+    nor does any other RL module, or the re-exports left at kilearn_run.stages. The other way round, nothing in
+    kilearn_run.run imports RL: the adapter a run resumes from is loaded by kilearn_run.run.state."""
+    import kilearn_run.rl
+    import kilearn_run.run
+    import kilearn_run.stages
+
+    rl_files = [p for package in (kilearn_run.rl, kilearn_run.stages)
+                for p in sorted(Path(package.__file__).parent.glob("*.py"))]
+    found = {f"{p.parent.name}/{p.name}" for p in rl_files}
+    assert {"rl/trainer.py", "rl/rows.py", "stages/rollout.py", "stages/rows.py"} <= found  # the globs found them
+    for path in rl_files:
+        assert "kilearn_run.run.runner" not in _imported(path), f"{path.name} imports the runner"
+    run_files = sorted(Path(kilearn_run.run.__file__).parent.glob("*.py"))
+    assert "runner.py" in [p.name for p in run_files]
+    for path in run_files:
+        rl = sorted(n for n in _imported(path) if n.startswith(("kilearn_run.rl", "kilearn_run.stages")))
+        assert not rl, f"run/{path.name} imports {rl}"
+
+
+def test_the_old_stages_paths_import_the_same_objects_as_rl():
+    """The trainer and the rows moved from kilearn_run.stages to kilearn_run.rl. The old modules stay, as re-exports
+    (not aliases of the new modules), of every name their __all__ listed, as the same objects: code and type checks
+    written against the old paths still work."""
+    from kilearn_run.rl import rows, trainer
+    from kilearn_run.run import state
+    from kilearn_run.stages import rollout as old_rollout
+    from kilearn_run.stages import rows as old_rows
+
+    for name in ("RLTrainer", "RoundUpdate", "WholeRound", "load_init_adapter", "Row", "RoundRows"):
+        assert getattr(old_rollout, name) is getattr(trainer, name), name
+    assert trainer.Row is rows.Row and trainer.RoundRows is rows.RoundRows
+    assert trainer.load_init_adapter is state.load_init_adapter
+    assert old_rollout.__all__ == ["ADV", "RLTrainer", "RoundRows", "RoundUpdate", "Row", "SLP", "WholeRound",
+                                   "collate", "load_init_adapter", "pack"]
+    assert old_rows.__all__ == ["COUNTS", "RoundRows", "Row", "episode_rows"]
+    for old, new in ((old_rollout, trainer), (old_rows, rows)):
+        assert old is not new and old.__name__.startswith("kilearn_run.stages.")
+        assert [n for n in old.__all__ if getattr(old, n) is not getattr(new, n)] == []

@@ -1,7 +1,6 @@
 """Importing a release into a kilearn artifact (kilearn_run.hub.release), on kilearn's tiny model saved as a release with the
 word-level tokenizer: what is loaded, how it is stored, what the record says, and what is refused."""
 
-import copy
 import hashlib
 import json
 import shutil
@@ -13,7 +12,7 @@ from kilearn import checkpoint as ck
 from kilearn import model as km
 from kilearn import onboard
 from kilearn.codec import Codec
-from kilearn.testing import WORD_LEVEL_TEMPLATE, tiny_config, word_level_tokenizer
+from kilearn.testing import WORD_LEVEL_TEMPLATE, isolated_onboarding, tiny_config, word_level_tokenizer
 from safetensors.torch import load_file, save_file
 
 from kilearn_run.hub import release, templates
@@ -44,11 +43,11 @@ def sha256(path: Path) -> str:
 
 
 @pytest.fixture
-def own_registry(monkeypatch):
-    """kilearn's onboarding tables as copies, so a declaration a test registers leaves the process as it was."""
-    monkeypatch.setattr(onboard, "DECLARATIONS", dict(onboard.DECLARATIONS))
-    monkeypatch.setattr(onboard, "RELEASES", dict(onboard.RELEASES))
-    monkeypatch.setattr(onboard, "REGISTERED", copy.deepcopy(onboard.REGISTERED))
+def own_registry():
+    """kilearn's onboarding tables as they were after the test, so a declaration a test registers leaves the process
+    as it was."""
+    with isolated_onboarding():
+        yield
 
 
 def test_an_fp32_import_loads_every_tensor_and_records_what_it_did(tmp_path):

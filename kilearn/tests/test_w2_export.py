@@ -17,7 +17,7 @@ from kilearn import model as km
 from kilearn import params as kp
 from kilearn import signals as ks
 from kilearn.cli import w2_export as export
-from kilearn.testing import sequences, tiny_config
+from kilearn.testing import patched, sequences, tiny_config
 
 pytestmark = [pytest.mark.t0, pytest.mark.usefixtures("two_bit_shapes")]  # the study shapes (conftest.py)
 
@@ -181,12 +181,11 @@ def test_the_weights_are_written_unrounded_unless_a_rounding_is_asked_for(saved)
     assert not (root / "x").exists()
 
 
-def test_an_export_that_is_not_the_students_function_is_refused(saved, pretrained, monkeypatch):
+def test_an_export_that_is_not_the_students_function_is_refused(saved, pretrained):
     _, _, root = saved
     with pytest.raises(ValueError, match="tolerance 0"):
         export.plain(root / "student", root / "refused", tolerance=0.0)
-    with monkeypatch.context() as patch:  # the weight left in the rotated basis
-        patch.setattr(w2, "signed_fwht_inverse", lambda y, signs, block: y)
+    with patched(w2, signed_fwht_inverse=lambda y, signs, block: y):  # the weight left in the rotated basis
         with pytest.raises(ValueError, match="did not give back the student's function"):
             export.plain(root / "student", root / "refused")
     assert not (root / "refused").exists()
@@ -410,3 +409,48 @@ def test_the_packed_command_reloads_and_scores_before_it_reports(saved, monkeypa
         patch.setattr(kpk, "load", other)
         with pytest.raises(ValueError, match="does not score the probe rows as the student does"):
             export.packed(root / "student", root / "third")
+
+
+@pytest.mark.parametrize("device", ["mps", "cuda"])
+def test_two_bit_weights_reach_the_host_in_float64_from_a_device_as_from_the_cpu(device):
+    """What the two-bit code takes to the host in float64 comes from a device as it comes from the CPU: moved, then
+    cast (codec._host_float64), since one move and cast to float64 of a tensor on MPS gives wrong values in torch
+    2.14, some of them 0. So a two-bit linear built on the device fits the CPU's scales and offsets (to the bit
+    where its master is the CPU's), its dense weight is the CPU's to the bit, with the Hadamard rotation and with
+    turned angles (each way the export takes them back), and the rotation's distance from the Hadamard matrix is
+    the CPU's. An example's paired gate decides the same from losses on the device."""
+    if not (torch.backends.mps.is_available() if device == "mps" else torch.cuda.is_available()):
+        pytest.skip(f"no {device} here")
+    from kilearn.examples.paired_gate import gate
+    from kilearn.w2.codec import _host_float64
+
+    x = torch.randn(5, 64, generator=torch.Generator().manual_seed(0))
+    assert torch.equal(_host_float64(x.to(device)), x.double())
+    torch.manual_seed(0)
+    base = nn.Linear(40, 6)
+    for scheme, offsets in ((w2.IDENTITY, "zero"), (w2.H32, "zero"), (WIDE, "zero"),
+                            (w2.Scheme("w2", "signed-fwht32", offset_bits=4), "fit")):
+        signs = None if scheme.transform == "identity" else w2.seeded_signs(scheme.layout(40)[0], 3)
+        here = w2.W2Linear(copy.deepcopy(base), scheme, signs, offsets=offsets)
+        there = w2.W2Linear(copy.deepcopy(base).to(device), scheme, None if signs is None else signs.to(device),
+                            offsets=offsets)
+        want, got = here.state_dict(), {k: v.cpu() for k, v in there.state_dict().items()}
+        assert want.keys() == got.keys()
+        if torch.equal(got["weight"], want["weight"]):
+            assert all(torch.equal(got[k], want[k]) for k in want), scheme
+        else:  # a transform taken on the device rounds otherwise: one FP16 step
+            torch.testing.assert_close(got["w2_init_scale"], want["w2_init_scale"], rtol=2.0 ** -10, atol=0.0)
+        with torch.no_grad():
+            assert torch.equal(w2.dense_weight(there).cpu(), w2.dense_weight(here)), scheme
+    for scheme in (w2.H32, WIDE):  # angles of one linear (its products in one matrix), and shared ones (in stages)
+        model = nn.Sequential(w2.W2Linear(copy.deepcopy(base), scheme, w2.seeded_signs(scheme.layout(40)[0], 3)))
+        with torch.no_grad():
+            for name in w2.train_rotation(model):
+                angles = model.get_parameter(name)
+                angles.copy_(0.3 * torch.randn(angles.shape, generator=torch.Generator().manual_seed(5)))
+        moved = copy.deepcopy(model).to(device)
+        with torch.no_grad():
+            assert torch.equal(w2.dense_weight(moved[0]).cpu(), w2.dense_weight(model[0])), scheme
+        assert w2.rotation_moved(moved) == w2.rotation_moved(model) != (0.0, 0.0)
+    losses = torch.rand(2, 64, generator=torch.Generator().manual_seed(7))
+    assert gate(losses[0].to(device), losses[1].to(device), effect=0.1) == gate(losses[0], losses[1], effect=0.1)

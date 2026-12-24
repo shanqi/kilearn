@@ -94,7 +94,7 @@ class Backend(Protocol):
         ...
 
     def restore(self, session: Session, state: Mapping) -> None:
-        """A saved train state (kilearn_run.run.runner.train_state: the optimizer's state, the partitions quarantined,
+        """A saved train state (kilearn_run.run.state.train_state: the optimizer's state, the partitions quarantined,
         the step count) taken back into the session, to resume its run; on every copy, for a replicated backend. The
         adapter's tensors are the caller's to load first, and `share`'s to copy."""
         ...
@@ -105,7 +105,9 @@ class Backend(Protocol):
 
     def save(self, session: Session, out_dir: str | Path, *, step: int, data_sha256: str | None,
              train_state: Mapping | None, codec: Mapping | None) -> dict:
-        """A kilearn artifact: a checkpoint for Full/Subset, an adapter for LoRA. Returns its manifest."""
+        """A kilearn artifact: a checkpoint for Full/Subset, with `train_state` inside it; an adapter for LoRA, whose
+        train state its caller writes beside it (kilearn_run.run.state), so one passed here is refused, not dropped.
+        Returns its manifest."""
         ...
 
     def synchronize(self) -> None: ...

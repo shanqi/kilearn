@@ -9,7 +9,7 @@ import pytest
 import torch
 from kilearn import model as km
 from kilearn import onboard
-from kilearn.testing import tiny_config
+from kilearn.testing import kilearn_records, tiny_config
 from safetensors.torch import save_file
 
 from kilearn_run.hub import admission
@@ -80,39 +80,39 @@ def test_kilearns_own_record_admits_before_a_contributed_one(tmp_path, contribut
         assert admitted["evidence"] == sorted(kilearns["evidence"])
 
 
-def test_a_contributed_record_is_recorded_with_the_folder_it_was_read_from(tmp_path, contributed, monkeypatch):
+def test_a_contributed_record_is_recorded_with_the_folder_it_was_read_from(tmp_path, contributed):
     """Where neither the project's folder nor kilearn's package holds a record, a contributed one admits, and the run's
     admission names the contributed folder, not the project's."""
-    monkeypatch.setattr(onboard, "RECORDS", tmp_path / "kilearn-has-none")
-    admitted = admission.admit(tiny(), "fp32", policy="strict", records=tmp_path / "empty", label="example")
-    assert admitted["records"] == "contributed" and admitted["directory"] == str(contributed)
-    assert all(source.startswith("contributed copy of ") for source in admitted["evidence"])
+    with kilearn_records(tmp_path / "kilearn-has-none"):
+        admitted = admission.admit(tiny(), "fp32", policy="strict", records=tmp_path / "empty", label="example")
+        assert admitted["records"] == "contributed" and admitted["directory"] == str(contributed)
+        assert all(source.startswith("contributed copy of ") for source in admitted["evidence"])
 
 
-def _kilearns_record_failed(tmp_path, monkeypatch):
-    """kilearn's package holding its fp32 record of the tiny architecture with failed evidence, as a gate after a pin
-    bump would write it."""
+def _kilearns_record_failed(tmp_path) -> Path:
+    """A folder for kilearn's package holding its fp32 record of the tiny architecture with failed evidence, as a gate
+    after a pin bump would write it."""
     name = "Qwen3_5ForCausalLM.fp32.json"
     record = json.loads((onboard.RECORDS / name).read_text(encoding="utf-8"))
     for evidence in record["evidence"].values():
         evidence["passed"] = False
     (tmp_path / "kilearns").mkdir()
     (tmp_path / "kilearns" / name).write_text(json.dumps(record), encoding="utf-8")
-    monkeypatch.setattr(onboard, "RECORDS", tmp_path / "kilearns")
+    return tmp_path / "kilearns"
 
 
-def test_a_contributed_record_never_admits_what_kilearns_own_record_refuses(tmp_path, contributed, monkeypatch):
+def test_a_contributed_record_never_admits_what_kilearns_own_record_refuses(tmp_path, contributed):
     """kilearn's own record decides for kilearn's package as require() reads it: a contributed copy that would pass comes
     after it and is not read, under strict and experimental alike, with the project's folder empty or none."""
-    _kilearns_record_failed(tmp_path, monkeypatch)
-    for records in (None, tmp_path / "empty"):
-        with pytest.raises(onboard.NotOnboarded, match="kilearn: .*failed onboarding gates"):
-            admission.admit(tiny(), "fp32", policy="strict", records=records, label="example")
-        refused = admission.admit(tiny(), "fp32", policy="experimental", records=records, label="example")
-        assert refused["admitted"] is False and not any(r.startswith("contributed") for r in refused["refused"])
+    with kilearn_records(_kilearns_record_failed(tmp_path)):
+        for records in (None, tmp_path / "empty"):
+            with pytest.raises(onboard.NotOnboarded, match="kilearn: .*failed onboarding gates"):
+                admission.admit(tiny(), "fp32", policy="strict", records=records, label="example")
+            refused = admission.admit(tiny(), "fp32", policy="experimental", records=records, label="example")
+            assert refused["admitted"] is False and not any(r.startswith("contributed") for r in refused["refused"])
 
 
-def test_a_project_record_that_refuses_still_falls_back_to_kilearns_own(tmp_path, project_records, monkeypatch):
+def test_a_project_record_that_refuses_still_falls_back_to_kilearns_own(tmp_path, project_records):
     """The project's folder first, then kilearn's package, as before: a project's record that refuses (its evidence
     failed) leaves kilearn's own record to admit, and with neither admitting, each says why (two refusals)."""
     name = "Qwen3_5ForCausalLM.fp32.json"
@@ -122,10 +122,10 @@ def test_a_project_record_that_refuses_still_falls_back_to_kilearns_own(tmp_path
     (tmp_path / "bad").mkdir()
     (tmp_path / "bad" / name).write_text(json.dumps(record), encoding="utf-8")
     assert admission.admit(tiny(), "fp32", policy="strict", records=tmp_path / "bad", label="example")["records"] == "kilearn"
-    monkeypatch.setattr(onboard, "RECORDS", tmp_path / "kilearn-has-none")  # the project's refuses, kilearn has none
-    refused = admission.admit(tiny(), "fp32", policy="experimental", records=tmp_path / "bad", label="example")
-    assert [r.split(":")[0] for r in refused["refused"]] == ["example", "kilearn"]
-    assert "failed onboarding gates" in refused["refused"][0] and "no support record" in refused["refused"][1]
+    with kilearn_records(tmp_path / "kilearn-has-none"):  # the project's refuses, kilearn has none
+        refused = admission.admit(tiny(), "fp32", policy="experimental", records=tmp_path / "bad", label="example")
+        assert [r.split(":")[0] for r in refused["refused"]] == ["example", "kilearn"]
+        assert "failed onboarding gates" in refused["refused"][0] and "no support record" in refused["refused"][1]
 
 
 def test_experimental_records_every_refusal_and_strict_raises_with_them(tmp_path):

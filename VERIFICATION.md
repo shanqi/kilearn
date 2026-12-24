@@ -14,7 +14,8 @@ pytest over `kilearn/tests`, `cloud/tests`, `run/tests` and `tools/tests` (`pyte
 GPU, no model weights, no dataset and no network: the models are tiny random ones with the real architectures, and
 the tokenizers and configurations it reads are fixtures in the repository. A gate's test feeds it a known-bad input
 that must be refused, beside the good one that must pass. `PYTEST_ARGS="--part N/M"` runs one part of the suite, split
-by test file (`tools/t0_halves.py`); the parts together run every test. The suite also compares the packages' public
+by test file (`tools/t0_halves.py`); the parts together run every test. A test that writes into kilearn's own support
+records fails, and so does the run (`tools/records_guard.py`). The suite also compares the packages' public
 names with the committed snapshot `docs/public-api.txt` (`make api` rewrites it, [PUBLIC-API.md](docs/PUBLIC-API.md)).
 
 ## Installed packages and built wheels
@@ -88,6 +89,38 @@ linear attention and the CPU cases fail by design. A CUDA accelerator gate needs
 set before launch. On Linux with CUDA and vLLM, `python -m kilearn.cli.check_engine` measures token-ID logprob parity,
 with a required known-bad artifact.
 
+## The device tier (t1)
+
+```bash
+make t1 DEVICE=mps                                        # or cpu, cuda:0, cuda:0,1 (two cards: the replica cases)
+python -m kilearn_run.selfcheck --backend torch:cuda:0,1  # the same, from the installed wheel, on a kit
+```
+
+The cases run under pytest: a kit installs `kilearn-run[selfcheck]` (a checkout's `dev` extras have it).
+
+About fifty cases marked `t1`, shipped with kilearn-run (`kilearn_run/selfcheck/t1/`, with their own `pytest.ini`
+and conftest) so that a kit checks its device with the code it is about to train with, before it trains. They hold
+the device to the bounds the CPU cases state (the accelerator gate's for a gradient against the CPU; a resume or
+the overlap to the bit off CUDA):
+
+- a step on the device is the CPU's step, and begin/accumulate/finish make that step; the chunked head is the
+  model's own forward; the sampler draws on the model's device; an RL step's largest tensor is a chunk of the head,
+  not every position's logits (4 rows × 128 positions × 16,384 vocabulary, and on CUDA the allocator's peak);
+- a checkpoint and an adapter saved from the device load back to the bit, and a trainer resumed from its saved state
+  makes the step it would have made, on an fp32 base and on a bf16 base with fp32 masters;
+- RL rounds with the overlap on the device end, record the device and score what the server sampled, and give each
+  round the adapter that waiting for the round gives; two replicas (two cards over NCCL, two CPU processes over
+  gloo) make the one card's updates, each process with its own card current, and a replica that drifted is found
+  before anything is saved;
+- two-bit linears and frozen-code grids compute, train and export on the device as on the CPU.
+
+No case is CPU-only, so the tier runs with flash-linear-attention installed: the cases that compare with the CPU use
+a model of full attention only, or a layer built on the CPU and moved. The record (`--out`, default
+`selfcheck.json`) holds each case's outcome and time, what it measured (the largest gap, the largest tensor), the
+devices and the software; the command exits 0 only when every case that ran passed. A known device defect is an
+expected failure that names it, strict, so the case fails once the fix lands and the mark is to come off. The suite
+runs the whole tier on the CPU (`run/tests/test_selfcheck.py`); the CUDA and two-card cases run where the cards are.
+
 ## Determinism and bit identity
 
 These are tests in the suite:
@@ -98,7 +131,9 @@ These are tests in the suite:
   every round's adapter, records and optimizer state of the run that never stopped, and a trainer on a bf16 base
   resumed from its saved state makes the steps it would have made, its fp32 masters included. A side killed without
   a word, its heartbeat left stale, is found lost, and the run resumes with nothing marked by hand to the records of
-  the run that never stopped (`test_rl_rounds.py`);
+  the run that never stopped. A round stopped midway is left unrolled, and a resume rolls it again to the same
+  records. Each side records what it ran on beside its settings (its software, the trainer's device, the server),
+  and a resume on other code, another device or a new server goes on and records its own (`test_rl_rounds.py`);
 - a run on CPU (an adapter on a bf16 base, or full parameters) that died after a checkpoint and resumed in its folder
   (`Runner.resume`) gives the metrics, evaluations, final weights, optimizer state, verdict and draws from the global
   generators of the run that never stopped (`test_train.py`);
@@ -115,5 +150,5 @@ These are tests in the suite:
 [`t0.yml`](.github/workflows/t0.yml) runs `make test` on every push to `main` and every pull request, and the built
 wheels with `--require-wheels` on every push to `main` and on pull requests that change what the packages ship
 (`tools/what_ships.py`). [`records.yml`](.github/workflows/records.yml) runs `make records` on the same events. No CI
-job has a GPU, so the CUDA and MPS cases skip there. The mutation registries, the accelerator gate and the engine
+job has a GPU, so the CUDA and MPS cases skip there, and the device tier runs on the CPU only. The mutation registries, the accelerator gate and the engine
 parity check run where the time or the hardware is.

@@ -76,3 +76,31 @@ served with thinking on (decided, not built).
 
 - **Every text read and write names `encoding="utf-8"`**, so a config or a history reads the same on every machine
   (the Mac for development, Linux on the GPU nodes). `tests/test_portability.py` enforces it.
+
+## Test seams
+
+A test that patches a module's global (`monkeypatch.setattr(onboard, "RECORDS", folder)`) reaches only the code that
+reads it in that module. Once that code moves, the patch reaches nothing, and the test fails, sleeps, or passes without
+checking anything. So a test changes what kilearn reads through a named seam in `kilearn.testing`:
+
+- **A hook** (a function a test breaks, counts or replaces): `patched(package, NAME=value)` sets it on every module of
+  the package that binds it, and refuses a name no module binds.
+- **A registry**: its own seam puts it back in place after the block (`kilearn_records`, `isolated_onboarding`,
+  `isolated_contracts`; kilearn-run's `isolated_signal_kinds`).
+- **A test that asserts something never runs**, by patching it to raise, also shows that the patch fires where it must.
+
+kilearn-run's environments and kilearn-cloud's providers have registry seams of their own too:
+`kilearn_run.testing.isolated_environments` and `kilearn_cloud.testing.isolated_providers`. kilearn-cloud does not
+depend on kilearn, so its seam has its own copy of `restored`.
+
+`monkeypatch.setitem` on a registry's own dict reaches every reader already, and so does a setting read through its
+package when it is used (`w2.DENSE_BLOCK`). What belongs to the process (`sys.argv`, `sys.path`, `torch.load`) is
+patched as before. Older tests that patch module globals are converted as their files are next touched.
+
+kilearn's own support records (`kilearn/support/`, `onboard.RECORDS`) are never a test's to write. A test that gates
+names a records folder of its own (`onboard.gate(..., records=folder)`), even where a fixture has redirected `RECORDS`
+there with `kilearn_records`, so that the write does not depend on the redirect. Only a test of the default itself
+(the gate command told no folder) writes through the redirect. The conftests check the folder after every test and
+at the end of the run (`tools/records_guard.py`): a test that writes, changes or deletes anything there fails at its
+tear-down, naming what it touched, and the run fails too. What the folder held when the run started (your own edits,
+committed or not) fails nothing.

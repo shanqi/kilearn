@@ -593,3 +593,73 @@ def test_a_rank_holds_its_own_rows_and_a_reshard_gives_back_the_whole_copies():
     assert [(s["start"], s["stop"]) for s in seen] == [(0, chunk), (chunk, n)]
     assert [s["stop"] - s["start"] for s in seen] == [s["held"] for s in seen]
     assert all(s["whole"] > 0 and s["after"] == 0 for s in seen)
+
+
+_ACROSS = (
+    "import json, os, torch\n"
+    "from kilearn import mesh as kmesh, model as km\n"
+    "from kilearn.testing import tiny_config\n"
+    "nodes = int(os.environ['NODES'])\n"
+    "mesh = kmesh.join('cpu', nodes=nodes)\n"
+    "model = km.build(tiny_config(), seed=0)\n"
+    "kmesh.shard(model, model.model.layers, mesh)\n"
+    "name, p = next((n, p) for n, p in model.named_parameters() if kmesh.sharded(p))\n"
+    "got = kmesh.rows(p, mesh)\n"
+    "optimizer = torch.optim.SGD(model.parameters(), lr=0.5)\n"
+    "rows = torch.randint(0, 256, (8, 17), generator=torch.Generator().manual_seed(4))\n"
+    "mine = rows[kmesh.share(torch.arange(8), mesh)]\n"
+    "for _ in range(2):\n"
+    "    logits = model(mine[:, :-1]).logits\n"
+    "    torch.nn.functional.cross_entropy(logits.flatten(0, 1), mine[:, 1:].flatten()).backward()\n"
+    "    optimizer.step(); optimizer.zero_grad()\n"
+    "state = kmesh.full_state(model, list(model.state_dict()), mesh)\n"
+    "if state is not None:\n"
+    "    torch.save(state, os.environ['OUT'])\n"
+    "print(json.dumps({'rank': kmesh.rank(mesh), 'world': kmesh.world(mesh), 'start': got.start, 'stop': got.stop,\n"
+    "                  'held': kmesh.local(p).shape[0], 'n': p.shape[0], 'rows': mine[:, 0].tolist(),\n"
+    "                  'total': float(kmesh.total([1.0], mesh)[0]), 'told': kmesh.gather(kmesh.rank(mesh), mesh)}))\n"
+    "kmesh.leave()\n")
+
+
+def test_a_mesh_across_machines_trains_as_one_machine_of_all_its_ranks(tmp_path, monkeypatch):
+    """Four ranks on gloo as two machines of two (hybrid: each machine holds the model sharded over its own two ranks)
+    against the same four ranks as one machine. Every rank takes its own quarter of a step's rows and the totals and
+    gathers are over all four; a parameter is cut in two, a machine's first rank holding the first half. Two SGD
+    steps leave the same weights, to float32 rounding (the gradient is averaged in another order). Not Adam: it
+    divides each entry's gradient by its own size, so where a gradient is near zero the order's rounding can become
+    a step of the whole rate (seen on Linux CI)."""
+    seen, states = {}, {}
+    for nodes in (1, 2):
+        out = tmp_path / f"state-{nodes}.pt"
+        monkeypatch.setenv("NODES", str(nodes))
+        monkeypatch.setenv("OUT", str(out))
+        results = testing.ranks([sys.executable, "-c", _ACROSS], 4)
+        assert [code for code, _, _ in results] == [0] * 4, results
+        seen[nodes] = [json.loads(o.strip().splitlines()[-1]) for _, o, _ in results]
+        states[nodes] = torch.load(out)
+    for nodes, ranks in seen.items():
+        assert [s["rank"] for s in ranks] == [0, 1, 2, 3] and all(s["world"] == 4 for s in ranks)
+        assert all(s["total"] == 4.0 and s["told"] == [0, 1, 2, 3] for s in ranks)
+        assert sorted(r for s in ranks for r in s["rows"]) == sorted(r for s in seen[1] for r in s["rows"])
+    assert [s["rows"] for s in seen[2]] == [s["rows"] for s in seen[1]]  # rank r takes the same rows either way
+    n = seen[2][0]["n"]
+    half, quarter = -(-n // 2), -(-n // 4)
+    assert [(s["start"], s["stop"]) for s in seen[2]] == [(0, half), (half, n)] * 2
+    assert [(s["start"], s["stop"]) for s in seen[1]] == [(min(n, r * quarter), min(n, (r + 1) * quarter)) for r in range(4)]
+    assert all(s["stop"] - s["start"] == s["held"] for ranks in seen.values() for s in ranks)
+    assert states[1].keys() == states[2].keys()
+    start = km.build(tiny_config(), seed=0).state_dict()
+    moved = [k for k in states[1] if not torch.equal(states[1][k], start[k])]
+    assert moved  # the steps changed the weights
+    for key in states[1]:
+        assert torch.allclose(states[1][key], states[2][key], rtol=1e-5, atol=1e-6), key
+
+
+def test_a_mesh_across_machines_is_refused_unless_they_share_the_ranks_equally(monkeypatch):
+    for bad in (0, -1, 1.5, True):
+        with pytest.raises(ValueError, match="whole number of machines"):
+            kmesh.join("cpu", nodes=bad)
+    script = ("from kilearn import mesh as kmesh\n"
+              "try:\n    kmesh.join('cpu', nodes=2)\nexcept ValueError as e:\n    print('refused:', e)\n")
+    results = testing.ranks([sys.executable, "-c", script], 3)
+    assert all("cannot be shared equally by 2 machines" in out for _, out, _ in results), results

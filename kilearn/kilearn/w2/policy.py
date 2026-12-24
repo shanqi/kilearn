@@ -68,6 +68,7 @@ from kilearn import signals as ks
 from kilearn import teacher as kt
 from kilearn import w2
 from kilearn.w2 import distill
+from kilearn.w2.codec import _float64
 from kilearn.w2.sft import _ratio
 
 __all__ = ["Prompts", "ROLLOUTS", "RUN", "decode_in_graphs", "evaluate", "hold_for_good", "main", "parser", "part_seed",
@@ -747,12 +748,12 @@ def drift(model: nn.Module, precision: str, passes: Sequence[ks.Batch], band: ks
         for row in range(len(logits)):
             mask = part.loss_mask[row]
             now = torch.log_softmax(logits[row][mask].float(), dim=-1).gather(-1, part.labels[row][mask][:, None])[:, 0]
-            log_ratio = (now - part.fields["sampler_logprobs"][row][mask]).double()
+            log_ratio = _float64(now - part.fields["sampler_logprobs"][row][mask])
             keep = (log_ratio.exp() >= band.low) & (log_ratio.exp() <= band.high)
             if bool(keep.any()):
                 count += float(keep.sum())
                 total += float(log_ratio[keep].abs().sum())
-                size += float(part.fields["advantages"][row][mask][keep].double().abs().sum())
+                size += float(_float64(part.fields["advantages"][row][mask])[keep].abs().sum())
                 largest = max(largest, float(log_ratio[keep].abs().max()))
     return [count, total, size, largest]
 

@@ -7,6 +7,7 @@ import pytest
 import yaml
 
 from kilearn_run import recipe as rc
+from kilearn_run.testing import isolated_signal_kinds
 
 pytestmark = pytest.mark.t0
 
@@ -113,6 +114,30 @@ def test_a_recorded_recipe_from_before_a_field_existed_is_read_as_the_run_did_it
     assert rc.from_record(budget.to_dict()) == budget and budget.digest != rc.from_dict(VALID).digest
 
 
+def test_a_held_out_draw_is_optional_and_a_recipe_without_one_keeps_its_digest():
+    plain = rc.from_dict(VALID)
+    assert plain.eval.draw is None and "draw" not in plain.to_dict()["eval"]
+    drawn = rc.from_dict(variant(eval={**VALID["eval"], "draw": {"by": "subject", "seed": 3}}))
+    assert drawn.eval.draw == {"by": "subject", "seed": 3} and drawn.to_dict()["eval"]["draw"] == drawn.eval.draw
+    assert rc.from_dict(drawn.to_dict()) == drawn and rc.from_record(drawn.to_dict()) == drawn
+    assert drawn.digest != plain.digest
+    assert rc.with_overrides(plain, {"eval.draw": {"by": "subject", "seed": 3}}) == drawn  # a sweep may draw
+    assert rc.with_overrides(drawn, {"eval.draw": None}).digest == plain.digest
+
+
+@pytest.mark.parametrize("draw, message", [
+    ("subject", "a mapping of by and seed"),
+    ({"by": "subject"}, "a mapping of by and seed"),
+    ({"by": "subject", "seed": 0, "rows": 3}, "a mapping of by and seed"),
+    ({"by": "", "seed": 0}, "names the meta key"),
+    ({"by": "subject", "seed": 1.5}, "a whole number"),
+    ({"by": "subject", "seed": True}, "a whole number"),
+])
+def test_a_held_out_draw_is_a_key_and_a_seed(draw, message):
+    with pytest.raises(rc.RecipeError, match=message):
+        rc.from_dict(variant(eval={**VALID["eval"], "draw": draw}))
+
+
 LORA = {"kind": "lora", "targets": ["q_proj", "v_proj", "up_proj"], "rank": 8, "alpha": 16.0}
 
 
@@ -186,11 +211,8 @@ def test_only_an_adapter_takes_ranks():
 @pytest.fixture
 def kinds():
     """The signal-kind registry as it was, back after the test: a registration lasts for the process."""
-    held = rc.signal_kinds()
-    yield
-    rc._SIGNAL_KINDS.clear()
-    rc._SIGNAL_KINDS.update(held)
-    rc.SIGNAL_KINDS = tuple(held)
+    with isolated_signal_kinds():
+        yield
 
 
 def test_a_project_registers_a_signal_kind_and_recipes_name_it_with_the_digest_of_a_built_in_one(kinds):
@@ -217,6 +239,20 @@ def test_a_project_registers_a_signal_kind_and_recipes_name_it_with_the_digest_o
             rc.register_signal_kind(bad, by="a-project")
     with pytest.raises(ValueError, match="needs `by`"):
         rc.register_signal_kind("other", by="")
+
+
+def test_a_kind_registered_inside_the_seam_is_gone_after_it_from_every_table_of_kinds():
+    """`kilearn_run.testing.isolated_signal_kinds`: the kinds, the tuple `register_signal_kind` binds anew, and what
+    each kind trains on are as they were after the block, and a recipe naming the kind is refused again."""
+    before = (rc.signal_kinds(), rc.SIGNAL_KINDS, rc.trains_on("seam_pg"))
+    data = variant(signals=[{"kind": "seam_pg"}], controls=[])
+    with isolated_signal_kinds():
+        rc.register_signal_kind("seam_pg", by="a-project", trains_on="its own rounds")
+        assert rc.from_dict(data).signals[0].kind == "seam_pg" and rc.SIGNAL_KINDS[-1] == "seam_pg"
+        assert rc.trains_on("seam_pg") == "its own rounds"
+    assert (rc.signal_kinds(), rc.SIGNAL_KINDS, rc.trains_on("seam_pg")) == before and before[1] is rc.SIGNAL_KINDS
+    with pytest.raises(rc.RecipeError, match=r"signals\[\]\.kind must be one of"):
+        rc.from_dict(data)
 
 
 def test_the_closed_set_signal_takes_its_smoothing_and_avoid_weight_and_any_signal_a_coefficient():

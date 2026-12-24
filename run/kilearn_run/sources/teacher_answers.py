@@ -9,8 +9,12 @@ the base's own (self-distillation) or a larger model's (distillation). The rejec
 
 An answers folder holds, per shard K of N of a split:
 
-    <split>-<K>of<N>.jsonl   one row per question: id, gold, got, correct, reply, stopped_at_end_of_turn
-    <split>-<K>of<N>.json    the teacher artifact's digest, the decoding setting, counts, the rows file's SHA-256
+    <split>-<K>of<N>.jsonl        one row per question: id, gold, got, correct, reply, stopped_at_end_of_turn
+    <split>-<K>of<N>.json         the teacher artifact's digest, the decoding setting, counts, the rows file's
+                                  SHA-256, written when the shard is finished
+    asked-<split>-<K>of<N>.json   the teacher and the setting, written before the shard's first row (`asked`): a
+                                  shard begun or resumed with another teacher or setting than any shard of the
+                                  split records is refused (one with no rows yet may begin again)
 
 A set compiled from it has three splits: `train` and `heldout` from the kept train rows (every `heldout_every`-th
 kept row is held out, so the held-out loss is on the same kind of target), and `test`, GSM8K's test split with the
@@ -25,9 +29,11 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Iterator
 
+from kilearn_run.files import write_json
 from kilearn_run.hashing import sha256_file
 
 from kilearn_run.data.chat import Conversation
@@ -38,10 +44,75 @@ __all__ = ["conversations", "read"]
 
 
 SHARD = re.compile(r"^(?P<split>[a-z]+)-(?P<k>\d+)of(?P<n>\d+)\.json$")
+ASKED = re.compile(r"^asked-(?P<split>[a-z]+)-(?P<k>\d+)of(?P<n>\d+)\.json$")
 
 
 def shard_name(split: str, k: int, n: int) -> str:
     return f"{split}-{k}of{n}"
+
+
+def asked_path(answers_dir: str | Path, shard: str) -> Path:
+    """Where a shard (`shard_name`) records the teacher and the setting it is answered with."""
+    return Path(answers_dir) / f"asked-{shard}.json"
+
+
+_ABSENT = object()
+
+
+def _who(teacher: Mapping) -> dict:
+    """What a teacher is: its digest, and with an adapter its base's; not where its folder was."""
+    base = teacher.get("base")
+    return {"digest": teacher.get("digest"), **({"base": base.get("digest")} if isinstance(base, Mapping) else {})}
+
+
+def _differences(recorded: Mapping, now: Mapping) -> list[str]:
+    """`teacher.digest 1a2b3c4d5e6f… → 9f8e7d6c5b4a…`, one per field that differs, the recorded value first."""
+    def shown(value) -> str:
+        if value is _ABSENT:
+            return "absent"
+        return f"{value[:12]}…" if isinstance(value, str) and len(value) == 64 else json.dumps(value)
+
+    out = []
+    for part, a, b in (("teacher", _who(recorded["teacher"]), _who(now["teacher"])),
+                       ("setting", recorded["setting"], now["setting"])):
+        for key in sorted(set(a) | set(b)):
+            if a.get(key, _ABSENT) != b.get(key, _ABSENT):
+                out.append(f"{part}.{key} {shown(a.get(key, _ABSENT))} → {shown(b.get(key, _ABSENT))}")
+    return out
+
+
+def asked(answers_dir: str | Path, split: str, shard: str, *, teacher: Mapping, setting: Mapping) -> None:
+    """Record, or check, the teacher and the setting a shard (`shard_name`) of a split is answered with, before it
+    answers a question: `asked-<split>-<K>of<N>.json`, written before its first row.
+
+    A shard begun or resumed is compared with its own record and with every other shard's of the split, begun or
+    finished, and refused with another teacher (its digest, and an adapter's base's) or another setting, naming each
+    difference: one shard's rows are never answered by two teachers, and a split's shards agree before they are
+    answered rather than when they are compiled. A shard begun before the record existed is checked against its
+    finished record; one that has rows and no record of either kind is refused, since nothing says who answered
+    them. A shard that has answered nothing under its own record (stopped before its first row) may begin again
+    with another teacher or setting, agreeing with the split's other shards: its record is replaced."""
+    answers_dir = Path(answers_dir)
+    now = json.loads(json.dumps({"teacher": dict(teacher), "setting": dict(setting)}))  # as a file reads back
+    own, finished, rows = asked_path(answers_dir, shard), answers_dir / f"{shard}.json", answers_dir / f"{shard}.jsonl"
+    answered = rows.exists() and bool(rows.read_text(encoding="utf-8").strip())
+    if not own.exists() and not finished.exists() and answered:
+        raise DatasetError("answers.unrecorded", f"{rows} has rows and nothing records the teacher and setting that "
+                                                 "answered them (it was begun before answers folders recorded "
+                                                 "them): move it away to answer the shard again")
+    unused = own.exists() and not finished.exists() and not answered  # recorded, and nothing answered under it
+    others = sorted(p for p in answers_dir.glob(f"*{split}-*of*.json")
+                    if (found := ASKED.match(p.name) or SHARD.match(p.name)) and found["split"] == split)
+    for path in [p for p in (own, finished) if p.exists() and not (p == own and unused)] + \
+            [p for p in others if p not in (own, finished)]:
+        differences = _differences(json.loads(path.read_text(encoding="utf-8")), now)
+        if differences:
+            raise DatasetError("answers.asked", f"{shard} differs from what {path} records: "
+                                                f"{'; '.join(differences)}. Answer into another folder, or with the "
+                                                "recorded teacher and setting")
+    if not own.exists() or unused:
+        answers_dir.mkdir(parents=True, exist_ok=True)
+        write_json(own, now, indent=1)
 
 
 def kept(row: dict, task=gsm8k) -> bool:

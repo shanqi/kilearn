@@ -21,7 +21,7 @@ from kilearn import teacher as kt
 from kilearn.w2 import distill
 from kilearn.w2 import policy
 
-from kilearn.testing import tiny_config, two_bit_start
+from kilearn.testing import patched, tiny_config, two_bit_start
 
 pytestmark = [pytest.mark.t0, pytest.mark.usefixtures("two_bit_shapes")]  # the study shapes (conftest.py)
 
@@ -399,7 +399,7 @@ def test_staged_decode_skips_only_tokens_past_every_limit_in_the_batch(files, mo
 
 @pytest.mark.parametrize("block,width,moved", [(32, 64, 0.3), (128, 256, 0.3), (1024, 2048, 0.3), (32, 64, 0.0), (1024, 2048, 0.0)],
                          ids=["matrix", "staged", "wide", "hadamard", "wide-hadamard"])
-def test_a_readers_held_rotation_is_the_forwards_own_in_one_product(block, width, moved, monkeypatch):
+def test_a_readers_held_rotation_is_the_forwards_own_in_one_product(block, width, moved):
     """`w2.hold_rotation`: a two-bit linear that only reads turns its input by one product with its block's matrix.
     Where a trained rotation is a matrix product already (a narrow block) the output is the forward's to the bit;
     for a wide block and for the fixed Hadamard rotation it is the staged rotation's to fp32 rounding, with the
@@ -435,11 +435,14 @@ def test_a_readers_held_rotation_is_the_forwards_own_in_one_product(block, width
     def never(*args, **kwargs):
         raise AssertionError("a stage of the transform ran in a held rotation's forward")
 
-    with torch.no_grad(), policy.held_weights(model):  # as a writer reads: the weight made once, in its basis
-        for name in ("_staged", "_fwht", "_butterfly", "_mix_stage"):
-            monkeypatch.setattr(w2, name, never)
+    stages = dict.fromkeys(("_staged", "_fwht", "_butterfly", "_mix_stage"), never)
+    # As a writer reads: the weight made once, in its basis. Every module of w2 that binds a stage has it patched.
+    with torch.no_grad(), policy.held_weights(model), patched(w2, **stages):
         assert torch.equal(model(x), held)
-        monkeypatch.undo()
+        holding = module.__dict__.pop(w2.HELD_ROTATION)  # the positive control: not held, a stage runs and is caught
+        with pytest.raises(AssertionError, match="a stage of the transform ran"):
+            model(x)
+        module.__dict__[w2.HELD_ROTATION] = holding
     with pytest.raises(ValueError, match="a reader's"):
         model(x)
     matrix, turn, was, mark = module.__dict__[w2.HELD_ROTATION]
@@ -1454,6 +1457,31 @@ def test_a_run_is_refused_unless_its_inputs_belong_together(files, tmp_path):
     with pytest.raises(ValueError, match="between 1 and 4 tokens"):
         policy.read_prompts(tmp_path / "bad.safetensors")
     assert not (tmp_path / "y.jsonl").exists()
+
+
+@pytest.mark.parametrize("device", ["mps", "cuda"])
+def test_the_drift_of_a_round_on_a_device_is_the_cpus(device):
+    """`drift` sums |log ratio| and |advantage| in float64, which MPS does not hold: there it takes them to the host
+    first (`codec._float64`), and on any device it counts the CPU's tokens, sums the same advantages, and gives the
+    log ratios to the forward's precision. The training run calls it only where it keeps its rollouts."""
+    if not (torch.backends.mps.is_available() if device == "mps" else torch.cuda.is_available()):
+        pytest.skip(f"no {device} here")
+    config = tiny_config()
+    config.layer_types = ["full_attention"] * config.num_hidden_layers  # the CPU side runs no linear attention
+    torch.manual_seed(0)
+    model = km.build(config, dtype=torch.float32)
+    g = torch.Generator().manual_seed(1)
+    ids, labels = (torch.randint(0, config.vocab_size, (3, 8), generator=g) for _ in range(2))
+    fields = {"sampler_logprobs": -6.0 * torch.rand(3, 8, generator=g), "advantages": torch.randn(3, 8, generator=g)}
+    batch = ks.Batch(ids, labels, torch.rand(3, 8, generator=g) < 0.8, fields)
+    band = ks.PolicyGradient(low=0.05, high=20.0)  # keeps some tokens and leaves out others
+    found = policy.drift(model, "fp32", [batch], band)
+    moved = ks.Batch(ids.to(device), labels.to(device), batch.loss_mask.to(device),
+                     {name: t.to(device) for name, t in fields.items()})
+    on = policy.drift(model.to(device), "fp32", [moved], band)
+    assert 0 < found[0] < int(batch.loss_mask.sum()) and on[0] == found[0]
+    assert on[2] == pytest.approx(found[2], rel=1e-12)
+    assert on[1] == pytest.approx(found[1], rel=1e-5) and on[3] == pytest.approx(found[3], rel=1e-5)
 
 
 @pytest.mark.parametrize("device", ["mps", "cuda"])

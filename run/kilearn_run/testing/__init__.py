@@ -11,17 +11,25 @@ tests may use them too; nothing at run time does.
 - `admit` and `admitter`: admission through kilearn's `onboard.require` and a folder of support records, under a
   recipe's policy; what a site's `admission` gives a backend (a partial of a module-level function, which pickles
   for replicas).
+- `isolated_signal_kinds` and `isolated_environments`: the signal kinds a recipe may name, and the environments a run
+  may name, as they are, back after the block (the seams beside `kilearn.testing.patched`).
+
+`kilearn_run.testing.rl` holds the RL tests' harness. `WordsRun` runs both sides of a whole run on the tiny model
+(kilearn's trainer on the CPU, a device or replicas; a vLLM stand-in; the toy `words_env`). Fakes of a run's parts
+(`FakeTrainer`, `FakeServer`, `both_sides` on a scripted environment) let a test run the rounds without a model.
 """
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import functools
 from pathlib import Path
 
 import torch
 
-__all__ = ["VALID", "adapter_recipe", "admit", "admitter", "bf16_base", "copy_task", "recorded_ranks", "variant"]
+__all__ = ["VALID", "adapter_recipe", "admit", "admitter", "bf16_base", "copy_task", "isolated_environments",
+           "isolated_signal_kinds", "recorded_ranks", "variant"]
 
 
 VALID = {
@@ -102,7 +110,8 @@ def bf16_base(tmp_path, word_tokenizer) -> Path:
 
 def adapter_recipe(tmp_path, word_tokenizer, **changes):
     """A LoRA recipe on `bf16_base` over a copy task compiled under tmp/compiled: four steps with activation
-    checkpointing, an evaluation and a checkpoint every two; `changes` as `variant` takes them."""
+    checkpointing, an evaluation and a checkpoint every two; `changes` as `variant` takes them. A `base` among them is
+    the recipe's, and no `bf16_base` is made (it is saved from the CPU, which a device check may not run)."""
     from kilearn.codec import Codec
 
     from kilearn_run import recipe as rc
@@ -112,8 +121,9 @@ def adapter_recipe(tmp_path, word_tokenizer, **changes):
     data = tmp_path / "compiled"
     chat.compile(copy_task(64, "train", 1) + copy_task(8, "test", 2), codec,
                  chat.ChatSpec(seq_len=32, max_drop_rate=0.0), data, source={"kind": "copy-task"})
-    settings = dict(base=str(bf16_base(tmp_path, word_tokenizer)), data=str(data), precision="bf16",
-                    base_dtype="bf16", steps=4, controls=[], activation_checkpointing=True,
+    base = changes["base"] if "base" in changes else str(bf16_base(tmp_path, word_tokenizer))
+    settings = dict(base=base, data=str(data), precision="bf16", base_dtype="bf16", steps=4, controls=[],
+                    activation_checkpointing=True,
                     params={"kind": "lora", "targets": ["q_proj", "v_proj", "in_proj_qkv"], "rank": 4, "alpha": 8.0},
                     batch={"rows": 4, "micro_batches": 2, "seq_len": 32, "positions": None},
                     schedule={"kind": "cosine", "warmup_steps": 1, "min_lr_ratio": 0.1},
@@ -153,3 +163,26 @@ def admitter(policy: str, records: Path) -> functools.partial:
     if policy not in ("strict", "experimental"):
         raise ValueError(f"admission policy must be strict or experimental, got {policy!r}")
     return functools.partial(admit, policy=policy, records=Path(records))
+
+
+@contextlib.contextmanager
+def isolated_signal_kinds():
+    """The signal kinds a recipe may name (`recipe.register_signal_kind`), and what each trains on, as they are now,
+    back after the block: a kind the block registers lasts for the block, not for the process."""
+    from kilearn.testing import patched, restored
+
+    from kilearn_run import recipe as rc
+
+    # register_signal_kind rebinds SIGNAL_KINDS: patched to itself, every binding of it is put back after the block
+    with restored(rc._SIGNAL_KINDS, rc._TRAINS_ON), patched(rc, SIGNAL_KINDS=rc.SIGNAL_KINDS):
+        yield
+
+
+def isolated_environments():
+    """The environments a run may name (`envs.register`), and who added which, as they are now, back in place after
+    the block: an environment the block registers lasts for the block, not for the process."""
+    from kilearn.testing import restored
+
+    from kilearn_run import envs
+
+    return restored(envs.ENVIRONMENTS, envs._BY)

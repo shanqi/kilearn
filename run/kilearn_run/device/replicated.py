@@ -407,6 +407,9 @@ class ReplicatedBackend(TorchBackend):
         if self._workers:
             _, others = self._everywhere("facts", self._same(), lambda: None)
             facts["replica_device_names"] = [facts.get("device_name")] + [o.get("device_name") for o in others]
+            if "current_device" in facts:  # on CUDA: each replica's process has its own card current
+                facts["replica_current_devices"] = [facts["current_device"]] + [o.get("current_device")
+                                                                                  for o in others]
         return facts
 
     def load(self, artifact_dir, *, base_dtype: str) -> Loaded:

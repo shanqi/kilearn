@@ -38,6 +38,7 @@ from kilearn import signals as ks
 from kilearn import teacher as kt
 from kilearn import w2
 from kilearn.w2 import vq
+from kilearn.w2.codec import _float64
 
 __all__ = ["CODES_FILE", "CodeLog", "GATHERED_FILE", "GATHERED_WEIGHTS", "WeightAverage", "angle_count", "assemble",
            "codes_changed", "confidence", "evaluate", "gather_student", "memory", "mesh_memory", "offset_line",
@@ -444,7 +445,7 @@ def offset_drift_parts(model: nn.Module, mesh=None) -> tuple[float, float, int]:
         if latent is None:
             continue
         active = module.w2_init_scale[rows] > 0
-        drift = (latent - w2._offset_value(latent, module.offset_spec))[active].double()
+        drift = _float64((latent - w2._offset_value(latent, module.offset_spec))[active])
         squares += float(drift.square().sum())
         largest = max(largest, float(drift.abs().max()) if drift.numel() else 0.0)
         count += drift.numel()
@@ -480,7 +481,7 @@ def offset_adam_parts(model: nn.Module, optimizer: torch.optim.Optimizer, mesh=N
         mean = kmesh.local(state["exp_avg"]) / (1 - beta1 ** step)
         root = (kmesh.local(state["exp_avg_sq"]) / (1 - beta2 ** step)).sqrt()
         active = module.w2_init_scale[rows] > 0
-        ratio = (mean.abs() / (root + epsilon))[active].double()
+        ratio = _float64((mean.abs() / (root + epsilon))[active])
         squares += float(ratio.square().sum())
         below += int((root[active] < epsilon).sum())
         count += ratio.numel()
@@ -769,10 +770,10 @@ def probe_offsets(model: nn.Module, precision: str, rows: torch.Tensor, targets:
             model.zero_grad(set_to_none=True)
             loop.step_loss(model, batches, signals, params, precision)  # the mean gradient over the set
             if mesh is None:
-                sums[part] = {n: m.w2_offset.grad.detach().double().cpu().clone() for n, m in sites.items()}
+                sums[part] = {n: m.w2_offset.grad.detach().cpu().double().clone() for n, m in sites.items()}
             else:  # this rank's rows of each gradient, and which rows they are (None where another rank counts it)
                 sums[part] = {n: _own_rows(m.w2_offset.grad.detach(), mesh) for n, m in sites.items()}
-                sums[part] = {n: (None if g is None else g.double().cpu().clone(), at) for n, (g, at) in sums[part].items()}
+                sums[part] = {n: (None if g is None else g.cpu().double().clone(), at) for n, (g, at) in sums[part].items()}
     finally:
         for n, p in model.named_parameters():
             p.grad = grads[n]

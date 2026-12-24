@@ -18,7 +18,7 @@ from kilearn.w2 import packed as kpk
 from kilearn import params as kp
 from kilearn import signals as ks
 from kilearn.cli import w2_export as export
-from kilearn.testing import sequences, tiny_config
+from kilearn.testing import patched, sequences, tiny_config
 
 pytestmark = [pytest.mark.t0, pytest.mark.usefixtures("two_bit_shapes")]  # the study shapes (conftest.py)
 
@@ -197,7 +197,7 @@ def test_a_latent_is_held_inside_its_bound():
         assert bool((held[outward] == 0).all()) and torch.equal(held[~outward], inside[~outward])
 
 
-def test_one_shared_latent_takes_the_sum_of_its_linears_gradients(monkeypatch):
+def test_one_shared_latent_takes_the_sum_of_its_linears_gradients():
     """Two linears of one input width under a shared-sign scheme read one vector at the model's root, and its
     gradient is the sum of what each linear's backward returns."""
     torch.manual_seed(0)
@@ -221,9 +221,9 @@ def test_one_shared_latent_takes_the_sum_of_its_linears_gradients(monkeypatch):
         latent.mul_(0.5)
         latent[[1, 9, 40]] *= -1
     parts, original = [], w2._sign_gradient
-    monkeypatch.setattr(w2, "_sign_gradient", lambda *a: (parts.append(original(*a).clone()), parts[-1])[1])
     x = torch.randn(4, 64, generator=torch.Generator().manual_seed(1))
-    model(x).pow(2).sum().backward()
+    with patched(w2, _sign_gradient=lambda *a: (parts.append(original(*a).clone()), parts[-1])[1]):
+        model(x).pow(2).sum().backward()
     assert len(parts) == 2 and float(parts[0].norm()) > 0 and float(parts[1].norm()) > 0
     assert torch.allclose(latent.grad, parts[0] + parts[1], rtol=1e-6, atol=0) and not torch.allclose(latent.grad, parts[0])
     w2.check_shared_signs(model)

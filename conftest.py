@@ -1,7 +1,11 @@
-"""Load the installed package before pytest assigns names to the test modules.
+"""Load the installed package before pytest assigns names to the test modules, and guard its support records.
 
 With importlib collection, kilearn/tests can otherwise create a synthetic `kilearn` namespace that hides the runtime.
 The installation verifier performs the same imports before collecting from an unrelated directory.
+
+The folder `support` of the kilearn imported here holds kilearn's own support records (`onboard.RECORDS`). A test that
+writes, changes or deletes anything in it fails, and so does the run (tools/records_guard.py; kilearn's and
+kilearn-run's tests register the same guard for a run of their suite alone, which does not load this file).
 """
 
 import importlib.util
@@ -24,10 +28,16 @@ def pytest_addoption(parser):
                      help="run part N of M of the collection, split by test file (tools/t0_halves.py)")
 
 
+def _tool(name: str):
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).parent / "tools" / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def pytest_configure(config):
-    """`--part N/M` runs the tests of the files in one part and deselects the rest; the T0 workflow runs eight parts."""
+    """`--part N/M` runs the tests of the files in one part and deselects the rest; the T0 workflow runs eight parts.
+    The records guard watches kilearn's own support records in every run."""
     if config.getoption("--part") is not None:
-        spec = importlib.util.spec_from_file_location("t0_halves", Path(__file__).parent / "tools" / "t0_halves.py")
-        halves = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(halves)
-        config.pluginmanager.register(halves.Part(config.getoption("--part")), "t0-part")
+        config.pluginmanager.register(_tool("t0_halves").Part(config.getoption("--part")), "t0-part")
+    _tool("records_guard").register(config, Path(kilearn.__file__).parent / "support")

@@ -3,8 +3,10 @@ full-attention layer), under its real HF parameter names, with random weights â€
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import shutil
+from pathlib import Path
 
 import pytest
 import torch
@@ -21,7 +23,7 @@ torch.set_num_threads(1)
 # decides how a sum is shared out, so a process on more threads than this one rounds apart from it.
 os.environ["OMP_NUM_THREADS"] = os.environ["MKL_NUM_THREADS"] = "1"
 
-from kilearn.testing import tiny_config
+from kilearn.testing import kilearn_records, tiny_config
 
 
 @pytest.fixture
@@ -34,9 +36,20 @@ def model(config):
     return km.build(config, dtype=torch.float32, seed=0)
 
 
+# The records guard: a test that writes into kilearn's own support records fails, and so does the run. The root conftest
+# registers it too; a run of this suite alone (a file, `make records`, the built wheels) does not load that one. A
+# source distribution has these tests without tools/, and runs them without it.
+GUARD = Path(__file__).resolve().parents[2] / "tools" / "records_guard.py"
+
+
 def pytest_configure(config):
     config.addinivalue_line("markers", "t0_records(cases): the cases of a per-record check that T0 runs; its other "
                                        "cases are deselected unless KILEARN_ALL_RECORDS=1 (`make records`)")
+    if GUARD.is_file():
+        spec = importlib.util.spec_from_file_location("records_guard", GUARD)
+        guard = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(guard)
+        guard.register(config, onboard.RECORDS)
 
 
 def pytest_collection_modifyitems(config, items):
@@ -131,10 +144,9 @@ def _shape_records(tmp_path_factory):
 def two_bit_shapes(_shape_records):
     """The study shapes defined for this test as kilearn defined them, and `onboard.RECORDS` the session's folder, which
     holds their records beside kilearn's own. Its own patches: a test that undoes its monkeypatch keeps the shapes."""
-    with pytest.MonkeyPatch.context() as patch:
+    with pytest.MonkeyPatch.context() as patch, kilearn_records(_shape_records[0]):
         for name, contract in TWO_BIT_SHAPES.items():
             patch.setitem(kp.CONTRACTS, name, contract)
-        patch.setattr(onboard, "RECORDS", _shape_records[0])
         yield _shape_records[0]
 
 
