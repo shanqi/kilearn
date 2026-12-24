@@ -73,11 +73,11 @@ def test_g0_a_mirror_that_disagrees_with_what_the_model_reads_fails(tmp_path):
     assert not g0["passed"] and "partial_rotary_factor=0.5" in g0["mirror_conflicts"][0]
 
 
-def test_g0_vacuous_tracking_is_caught(tmp_path, monkeypatch):
+def test_g0_vacuous_tracking_is_caught(tmp_path):
     """If something read every key (a to_dict() in a constructor), coverage would pass vacuously. The canary says so."""
     original = onboard._consumed
-    monkeypatch.setattr(onboard, "_consumed", lambda config: original(config) | set(vars(config)))
-    g0 = _gate(_hf_checkpoint(tmp_path))["gates"]["G0"]
+    with patched(onboard, _consumed=lambda config: original(config) | set(vars(config))):
+        g0 = _gate(_hf_checkpoint(tmp_path))["gates"]["G0"]
     assert not g0["passed"] and g0["tracking_vacuous"]
 
 
