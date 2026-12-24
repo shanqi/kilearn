@@ -11,6 +11,7 @@ signal crosses the interface, and a step's signals all train on the stream its b
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import ClassVar
 
@@ -19,6 +20,7 @@ import torch
 
 from kilearn import signals as ks
 from kilearn import spec
+from kilearn.testing import restored
 
 pytestmark = pytest.mark.t0
 
@@ -45,16 +47,27 @@ class ChosenOverRejected:
         return torch.zeros_like(batch.loss_mask)
 
 
+@contextmanager
+def kilearns_own():
+    """kilearn's own entries alone in the spec tables inside the block, and the tables as they were after it. What
+    another package imported in this process registered (kilearn-run's pair and soft signals, when one pytest runs
+    both) is out for the block, as in a process with kilearn alone, and back after it. In place (`restored`), never
+    rebound: whichever module reads or writes the tables, now or after a move, sees what the block does."""
+    with restored(spec.TYPES, spec.SIGNALS, spec.STREAMS, spec.REGISTERED):
+        for name in spec.REGISTERED["signals"]:
+            del spec.TYPES[name], spec.SIGNALS[name]
+        for name in spec.REGISTERED["streams"]:
+            del spec.STREAMS[name]
+        for theirs in spec.REGISTERED.values():
+            theirs.clear()
+        yield
+
+
 @pytest.fixture(autouse=True)
-def tables(monkeypatch):
-    """Each test registers into copies of kilearn's own tables, so nothing it registers outlives it. What another package
-    imported in this process registered (kilearn-run's pair and soft signals, when one pytest runs both) is left out of
-    the copies, as it would be in a process with kilearn alone."""
-    others = spec.REGISTERED
-    monkeypatch.setattr(spec, "TYPES", {k: v for k, v in spec.TYPES.items() if k not in others["signals"]})
-    monkeypatch.setattr(spec, "SIGNALS", {k: v for k, v in spec.SIGNALS.items() if k not in others["signals"]})
-    monkeypatch.setattr(spec, "STREAMS", {k: v for k, v in spec.STREAMS.items() if k not in others["streams"]})
-    monkeypatch.setattr(spec, "REGISTERED", {"signals": {}, "streams": {}})
+def tables():
+    """Each test registers into kilearn's own tables, and nothing it registers outlives it."""
+    with kilearns_own():
+        yield
 
 
 def _registered():
@@ -167,3 +180,19 @@ def test_register_refuses_what_it_cannot_mean():
             spec.register_stream(**kwargs)
     assert "ChosenOverRejected" not in spec.TYPES and "triples" not in spec.STREAMS
     assert spec.registered() == {"signals": {}, "streams": {"pairs": REVIEW}}
+
+
+def test_the_fixture_takes_another_package_s_entries_out_of_the_same_tables_and_puts_them_back():
+    def bound():
+        return spec.TYPES, spec.SIGNALS, spec.STREAMS, spec.REGISTERED
+
+    held = bound()
+    _registered()  # as another package's import would, before the block
+    with kilearns_own():
+        assert all(now is then for now, then in zip(bound(), held))  # emptied in place, not rebound to copies
+        assert "ChosenOverRejected" not in spec.TYPES | spec.SIGNALS and "pairs" not in spec.STREAMS
+        assert spec.registered() == {"signals": {}, "streams": {}}
+        spec.register_stream("triples", made_by=PAIRS, by=REVIEW)
+    assert all(now is then for now, then in zip(bound(), held)) and "triples" not in spec.STREAMS
+    assert spec.TYPES["ChosenOverRejected"] is ChosenOverRejected and spec.SIGNALS["ChosenOverRejected"] == ("pairs",)
+    assert spec.registered() == {"signals": {"ChosenOverRejected": REVIEW}, "streams": {"pairs": REVIEW}}
