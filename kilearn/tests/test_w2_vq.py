@@ -981,12 +981,13 @@ def test_held_parameters_sharded_over_two_ranks_take_the_step_one_rank_takes(tmp
         assert torch.equal(ck.load(tmp_path / "gathered")[0](ids).logits, logits)
 
 
-def test_the_largest_angle_of_a_sharded_model_is_reduced_over_every_rank(monkeypatch):
+def test_the_largest_angle_of_a_sharded_model_is_reduced_over_every_rank():
     """A rank holds the first rows of every set of angles, and the largest angle sits in the other rank's rows:
     with the mesh the reading is the whole model's, as one process reads it. Without the mesh a sharded model is
     refused, since this rank's own largest is not the model's. A set of angles that is whole on the rank (a fixed
     rotation's is a buffer) is read as it is."""
     from kilearn import mesh as kmesh
+    from kilearn.testing import patched
 
     torch.manual_seed(0)
     model = _Tiny()
@@ -1000,18 +1001,17 @@ def test_the_largest_angle_of_a_sharded_model_is_reduced_over_every_rank(monkeyp
     trained = model.b.weight_q.angles
     cut = trained.shape[0] // 2
     other = float(trained[cut:].abs().max())
-    monkeypatch.setattr(kmesh, "sharded", lambda t: t.shape == trained.shape)  # the trained angles, and nothing else
-    monkeypatch.setattr(kmesh, "local", lambda t: t[:cut])
-    monkeypatch.setattr(kmesh, "gather", lambda mine, mesh: [mine, other])
-    assert vq.rotation_moved(model, mesh=object()) == pytest.approx(whole)
-    assert float(trained[:cut].abs().max()) < 0.02  # this rank's own part would have said so
-    with pytest.raises(ValueError, match="give rotation_moved the run's mesh"):
-        vq.rotation_moved(model)
-    with pytest.raises(ValueError, match="the model is sharded"):
-        vq.to_plain(model)
-    with torch.no_grad():  # a fixed rotation's angles are whole on the rank: counted as they are
-        model.a.weight_q.angles[0, 0] = 0.9
-    assert vq.rotation_moved(model, mesh=object()) == pytest.approx(0.9)
+    with patched(kmesh, sharded=lambda t: t.shape == trained.shape,  # the trained angles, and nothing else
+                 local=lambda t: t[:cut], gather=lambda mine, mesh: [mine, other]):
+        assert vq.rotation_moved(model, mesh=object()) == pytest.approx(whole)
+        assert float(trained[:cut].abs().max()) < 0.02  # this rank's own part would have said so
+        with pytest.raises(ValueError, match="give rotation_moved the run's mesh"):
+            vq.rotation_moved(model)
+        with pytest.raises(ValueError, match="the model is sharded"):
+            vq.to_plain(model)
+        with torch.no_grad():  # a fixed rotation's angles are whole on the rank: counted as they are
+            model.a.weight_q.angles[0, 0] = 0.9
+        assert vq.rotation_moved(model, mesh=object()) == pytest.approx(0.9)
 
 
 # --- the precision a format keeps the trained parts in -----------------------------------------------------------
@@ -1583,15 +1583,13 @@ def test_a_round_refuses_what_it_cannot_reassign():
     assert model.a.weight_q.collected() == (None, 0) and rounds.turn == 0
 
 
-def test_ranks_that_hold_different_codes_after_a_round_stop_the_run(monkeypatch):
+def test_ranks_that_hold_different_codes_after_a_round_stop_the_run():
     """On a mesh each rank sums its gradients with the others', and after the round the ranks compare what they
     hold. Here the mesh is two ranks that saw the same passes; the other rank then reports other codes."""
     from kilearn import mesh as kmesh
+    from kilearn.testing import patched
 
     told = {}
-    monkeypatch.setattr(kmesh, "total_", lambda tensor, mesh: tensor.mul_(2))
-    monkeypatch.setattr(kmesh, "total", lambda values, mesh: torch.as_tensor(values, dtype=torch.float64) * 2)
-    monkeypatch.setattr(kmesh, "gather", lambda value, mesh: [value, told.get("other", value)])
 
     def run(mesh):
         model, _, steps = _moving()
@@ -1601,12 +1599,15 @@ def test_ranks_that_hold_different_codes_after_a_round_stop_the_run(monkeypatch)
         steps(2)
         return rounds
 
-    record, alone = run(object()).round(), run(None).round()
-    assert record["backwards"] == 4 and alone["backwards"] == 2  # both ranks' passes, and their mean is one rank's:
-    assert record["switched"] == alone["switched"] > 0 and record["checksum"] == alone["checksum"]
-    told["other"] = "0" * 64
-    with pytest.raises(RuntimeError, match="the ranks hold different codes for group 0"):
-        run(object()).round()
+    with patched(kmesh, total_=lambda tensor, mesh: tensor.mul_(2),
+                 total=lambda values, mesh: torch.as_tensor(values, dtype=torch.float64) * 2,
+                 gather=lambda value, mesh: [value, told.get("other", value)]):
+        record, alone = run(object()).round(), run(None).round()
+        assert record["backwards"] == 4 and alone["backwards"] == 2  # both ranks' passes, and their mean is one rank's:
+        assert record["switched"] == alone["switched"] > 0 and record["checksum"] == alone["checksum"]
+        told["other"] = "0" * 64
+        with pytest.raises(RuntimeError, match="the ranks hold different codes for group 0"):
+            run(object()).round()
 
 
 def test_a_round_on_two_ranks_leaves_the_codes_a_round_in_one_process_leaves(tmp_path):

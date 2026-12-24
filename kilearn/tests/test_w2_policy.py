@@ -13,6 +13,7 @@ from safetensors.torch import load_file, save_file
 
 from kilearn import checkpoint as ck
 from kilearn import loop
+from kilearn import mesh as kmesh
 from kilearn import model as km
 from kilearn import params as kp
 from kilearn import rollout as kr
@@ -773,13 +774,13 @@ def test_a_sharded_trainer_logs_the_largest_ranks_memory_beside_its_own(monkeypa
         asked.append((list(values), where, op))
         return torch.tensor([9.0, 4.0], dtype=torch.float64)
 
-    monkeypatch.setattr(distill.kmesh, "total", total)
-    assert distill.mesh_memory("cuda:0", mesh) == {"peak_memory_bytes": 5, "held_memory_bytes": 3,
-                                                 "peak_memory_bytes_largest_rank": 9, "held_memory_bytes_largest_rank": 4}
-    assert asked == [([5, 3], mesh, distill.kmesh.dist.ReduceOp.MAX)]
-    assert distill.mesh_memory("cuda:0") == {"peak_memory_bytes": 5, "held_memory_bytes": 3} and len(asked) == 1
-    monkeypatch.setattr(distill, "memory", lambda device: {"peak_memory_bytes": None, "held_memory_bytes": None})
-    assert distill.mesh_memory("cpu", mesh) == {"peak_memory_bytes": None, "held_memory_bytes": None} and len(asked) == 1
+    with patched(kmesh, total=total):
+        assert distill.mesh_memory("cuda:0", mesh) == {"peak_memory_bytes": 5, "held_memory_bytes": 3,
+                                                     "peak_memory_bytes_largest_rank": 9, "held_memory_bytes_largest_rank": 4}
+        assert asked == [([5, 3], mesh, kmesh.dist.ReduceOp.MAX)]
+        assert distill.mesh_memory("cuda:0") == {"peak_memory_bytes": 5, "held_memory_bytes": 3} and len(asked) == 1
+        monkeypatch.setattr(distill, "memory", lambda device: {"peak_memory_bytes": None, "held_memory_bytes": None})
+        assert distill.mesh_memory("cpu", mesh) == {"peak_memory_bytes": None, "held_memory_bytes": None} and len(asked) == 1
 
 
 def test_the_first_writer_reads_every_nth_version_and_the_runs_end():
