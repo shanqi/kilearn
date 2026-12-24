@@ -1895,7 +1895,7 @@ MUTATIONS = [
      "                found = drift(model, precision, passes, signals[0])  # a forward on every rank: a collective on a mesh"),
     # The stages of a two-bit run on a mesh: the frozen-code stage, targets in pieces, SFT, writers and trainers.
     ("mesh: a rank carries another rank's rows at the switch", "kilearn/mesh.py",
-     "    start = min(n, rank(mesh) * chunk)", "    start = 0"),
+     "    start = min(n, place * chunk)", "    start = 0"),
     ("mesh: whole copies are kept while parameters are changed in place", "kilearn/mesh.py",
      "            module.reshard()", "            pass"),
     ("w2: a rank's part of the master is not carried by its scales", "kilearn/w2/layer.py",

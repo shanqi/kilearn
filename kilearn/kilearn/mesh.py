@@ -1,6 +1,12 @@
 """The mesh, `shard` axis (DESIGN §4.3): one model's weights, gradients and optimizer state sharded across the devices
 of a process group, by torch's fully_shard.
 
+Across machines (`join(..., nodes=N)`) the mesh has two dimensions: the ranks of a machine shard the model among
+themselves as above, and the machines each hold the whole of it (torch's hybrid sharding). A step's gradients are then
+reduced within a machine and averaged across them, so only the trained state crosses between machines, once a step;
+the rows of a step are still shared by every rank. Rank r is on machine r // (WORLD_SIZE / N): a launcher numbers a
+machine's ranks consecutively.
+
 Every rank runs the same program. It holds 1/world of every parameter (rows of dim 0), of its gradient and of the
 optimizer's moments; before a block's forward its parameters are gathered whole from the ranks, and after its
 backward its gradient is averaged across them and scattered back to the shards. So a model whose trained state is
@@ -56,9 +62,10 @@ LEAVE_SECONDS = 60.0
 _held: dict = {}
 
 
-def join(device: str | torch.device) -> DeviceMesh:
+def join(device: str | torch.device, nodes: int = 1) -> DeviceMesh:
     """Join the run's process group and return the mesh of its ranks on `device`'s type: one dimension, every rank a
-    shard. The launcher gives each process RANK, WORLD_SIZE, MASTER_ADDR and MASTER_PORT, and on CUDA one visible
+    shard; or with `nodes` above 1, two (`replicate`, `shard`): `nodes` machines, each holding the whole model sharded
+    over its own WORLD_SIZE / `nodes` ranks. The launcher gives each process RANK, WORLD_SIZE, MASTER_ADDR and MASTER_PORT, and on CUDA one visible
     device; a process without them is refused here rather than left to train alone.
 
     Started without a launcher's agent (as the tests start their ranks, and as any launcher that is not torchrun
@@ -69,6 +76,8 @@ def join(device: str | torch.device) -> DeviceMesh:
     every other rank first, then its host. Under torchrun's agent the agent hosts the store and outlives every rank,
     so the group is made as torch makes it."""
     kind = torch.device(device).type
+    if isinstance(nodes, bool) or not isinstance(nodes, int) or nodes < 1:
+        raise ValueError(f"a mesh spans a whole number of machines, one or more; got {nodes!r}")
     if kind == "cuda" and torch.cuda.device_count() != 1:
         # A rank's whole model goes to "cuda" before it is sharded: with several cards visible every rank would
         # put it on the first one.
@@ -92,15 +101,37 @@ def join(device: str | torch.device) -> DeviceMesh:
                                   is_master=rank == 0, timeout=timeout)
             dist.init_process_group(backend, store=store, rank=rank, world_size=world, timeout=timeout)
             _held.update(store=store, rank=rank, world=world)
-    return init_device_mesh(kind, (dist.get_world_size(),))
+    size = dist.get_world_size()
+    if nodes == 1:
+        return init_device_mesh(kind, (size,))
+    if size % nodes:
+        raise ValueError(f"{size} ranks cannot be shared equally by {nodes} machines")
+    return init_device_mesh(kind, (nodes, size // nodes), mesh_dim_names=("replicate", "shard"))
+
+
+def _group(mesh: DeviceMesh):
+    """The process group of every rank of the mesh: what a step's rows are shared by and its totals reduced over."""
+    if mesh.ndim == 1:
+        return mesh.get_group()
+    if mesh.size() != dist.get_world_size():
+        raise ValueError(f"a mesh across machines spans the whole run: {mesh.size()} of {dist.get_world_size()} ranks")
+    return dist.group.WORLD
+
+
+def _shards(mesh: DeviceMesh) -> tuple[int, int]:
+    """(this rank's place, the count) among the ranks one parameter is sharded over: every rank of a one-dimensional
+    mesh, a machine's own ranks of one across machines."""
+    if mesh.ndim == 1:
+        return rank(mesh), world(mesh)
+    return mesh.get_local_rank("shard"), mesh.size(1)
 
 
 def rank(mesh: DeviceMesh) -> int:
-    return dist.get_rank(mesh.get_group())
+    return dist.get_rank(_group(mesh))
 
 
 def world(mesh: DeviceMesh) -> int:
-    return dist.get_world_size(mesh.get_group())
+    return dist.get_world_size(_group(mesh))
 
 
 def shard(model: nn.Module, blocks: Iterable[nn.Module], mesh: DeviceMesh) -> None:
@@ -139,7 +170,7 @@ def total(values: Sequence[float] | torch.Tensor, mesh: DeviceMesh, op=dist.Redu
     it at the same point with the same number of values."""
     kind = mesh.device_type
     out = torch.as_tensor(values, dtype=torch.float64).detach().clone().to(kind)
-    dist.all_reduce(out, op=op, group=mesh.get_group())
+    dist.all_reduce(out, op=op, group=_group(mesh))
     return out.cpu()
 
 
@@ -147,7 +178,7 @@ def total_(tensor: torch.Tensor, mesh: DeviceMesh, op=dist.ReduceOp.SUM) -> torc
     """`tensor` reduced over every rank in place, in its own dtype on its own device: `total` for what is too large
     to copy (a dense gradient). A collective: every rank calls it at the same point with a tensor of the same shape,
     and every rank is left holding the same values."""
-    dist.all_reduce(tensor, op=op, group=mesh.get_group())
+    dist.all_reduce(tensor, op=op, group=_group(mesh))
     return tensor
 
 
@@ -208,14 +239,16 @@ def local(tensor: torch.Tensor) -> torch.Tensor:
 
 def rows(tensor: torch.Tensor, mesh: DeviceMesh) -> slice:
     """The rows (first dimension) of a parameter of a sharded model that this rank holds: a parameter is cut along
-    its first dimension into `world` consecutive chunks, as `torch.chunk` cuts, and rank r holds the r-th. All of
+    its first dimension into one consecutive chunk for each rank it is sharded over (every rank; across machines, a
+    machine's own ranks), as `torch.chunk` cuts, and the r-th of them holds the r-th. All of
     it for a tensor that is not sharded. For what a rank must do to its own part with a buffer that is whole on
     every rank (the held codes of a frozen-code stage; the codes of a stacked parameter on a frozen-code grid,
     whose tables are cut by expert)."""
     if not isinstance(tensor, DTensor):
         return slice(0, tensor.shape[0])
-    n, chunk = tensor.shape[0], -(-tensor.shape[0] // world(mesh))
-    start = min(n, rank(mesh) * chunk)
+    place, count = _shards(mesh)
+    n, chunk = tensor.shape[0], -(-tensor.shape[0] // count)
+    start = min(n, place * chunk)
     stop = min(n, start + chunk)
     if tensor.to_local().shape[0] != stop - start:
         raise RuntimeError(f"rank {rank(mesh)} holds {tensor.to_local().shape[0]} rows of {n}, not rows {start} to {stop}: "
@@ -236,7 +269,7 @@ def gather(value, mesh: DeviceMesh) -> list:
     """`value` from every rank, in rank order, on every rank. A collective, and so also a point every rank waits at
     until all have reached it. Values are pickled: small records, not tensors."""
     out = [None] * world(mesh)
-    dist.all_gather_object(out, value, group=mesh.get_group())
+    dist.all_gather_object(out, value, group=_group(mesh))
     return out
 
 

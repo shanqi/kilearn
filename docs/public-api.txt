@@ -169,7 +169,7 @@ module kilearn.manifest
 module kilearn.mesh
   full_state: def kilearn.mesh.full_state(model: 'nn.Module', names: 'Sequence[str]', mesh: 'DeviceMesh') -> 'dict[str, torch.Tensor] | None'
   gather: def kilearn.mesh.gather(value, mesh: 'DeviceMesh') -> 'list'
-  join: def kilearn.mesh.join(device: 'str | torch.device') -> 'DeviceMesh'
+  join: def kilearn.mesh.join(device: 'str | torch.device', nodes: 'int' = 1) -> 'DeviceMesh'
   leave: def kilearn.mesh.leave() -> 'None'
   load_optimizer_shards: def kilearn.mesh.load_optimizer_shards(optimizer: 'torch.optim.Optimizer', state: 'dict', mesh: 'DeviceMesh') -> 'None'
   local: def kilearn.mesh.local(tensor: 'torch.Tensor') -> 'torch.Tensor'
