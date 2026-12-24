@@ -305,10 +305,10 @@ def finish_shared(steps, *, only: int | None = None, timeout: float = 120.0) -> 
 def patched(package, /, **values):
     """Each name in `values` set to its value inside the block, on `package` and on every loaded module under it that
     binds the same object, and put back after. A module that imports a name holds a binding of its own (`kilearn.w2`'s
-    `_fwht` is bound in four modules), so a patch of the package alone reaches none of the code that reads it, and a
-    test that breaks a hook or counts its calls would check nothing. A module that binds another object under the name
-    is left as it is. A name no module binds is refused, and so is a name the package does not bind that its modules
-    bind to more than one object. Yields the modules patched, by name, for each name."""
+    `_fwht` is in four), so a patch of the package alone reaches none of the code that reads it, and a test that breaks
+    a hook or counts its calls checks nothing. A module binding another object under the name is left as it is. Refused:
+    a name no module binds; one the package does not bind that its modules bind to two objects; and an object the
+    package defines that a module outside it, under the same top package, binds too. Yields {name: modules patched}."""
     found = {}
     for name, value in values.items():
         modules = [m for m in _package_modules(package) if name in vars(m)]
@@ -317,6 +317,10 @@ def patched(package, /, **values):
         held = vars(modules[0])[name]  # the package's own, when it binds the name
         if name not in vars(package) and any(vars(m)[name] is not held for m in modules):
             raise LookupError(f"the modules of {package.__name__} bind {name!r} to different objects: patch one module")
+        mine, top = _package_modules(package), _package_modules(sys.modules[package.__name__.split(".")[0]])
+        copies = [m.__name__ for m in top if m not in mine and any(v is held for v in vars(m).values())]
+        if copies and f"{getattr(held, '__module__', '')}.".startswith(f"{package.__name__}."):  # the package's own
+            raise LookupError(f"{', '.join(copies)} bind {package.__name__}.{name} themselves: a patch would miss them")
         found[name] = (held, value, [m for m in modules if vars(m)[name] is held])
     try:
         for name, (_, value, modules) in found.items():
