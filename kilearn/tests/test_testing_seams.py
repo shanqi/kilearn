@@ -76,6 +76,32 @@ def test_a_name_the_package_does_not_bind_is_patched_where_its_modules_bind_one_
             pass
 
 
+def test_what_the_package_defines_bound_by_a_module_outside_it_is_refused_by_name_and_nothing_is_patched(monkeypatch):
+    """A module outside the package, under the same top package, that binds a function the package defines holds a
+    copy a patch would miss, and a test of it would check nothing: refused, naming it, before anything is set. A
+    function the package imports from elsewhere is its own to patch, wherever else it is bound; and a function moved
+    into a module under the package, the package binding it again, is patched in both."""
+    top, inner, defs, outer, lib = (types.ModuleType(name) for name in (
+        "seam_top", "seam_top.inner", "seam_top.inner.defs", "seam_top.outer", "seam_top.lib"))
+    top.__path__ = inner.__path__ = []
+    hook, imported = (lambda: None), (lambda: None)
+    hook.__module__, imported.__module__ = defs.__name__, lib.__name__
+    inner.hook = defs.hook = outer.hook = hook
+    inner.imported = lib.imported = outer.imported = imported
+    for module in (top, inner, defs, outer, lib):
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+    with pytest.raises(LookupError, match=r"^seam_top\.outer bind seam_top\.inner\.hook themselves"):
+        with patched(inner, imported=None, hook=None):
+            pass
+    assert inner.hook is defs.hook is outer.hook is hook and inner.imported is imported
+    with patched(inner, imported=None) as where:
+        assert where == {"imported": ["seam_top.inner"]} and outer.imported is lib.imported is imported
+    del outer.hook
+    with patched(inner, hook=None) as where:
+        assert where == {"hook": ["seam_top.inner", "seam_top.inner.defs"]}
+    assert inner.hook is defs.hook is hook
+
+
 def test_a_w2_hook_is_bound_in_several_modules_and_patched_in_all_of_them(monkeypatch):
     """The case the seam is for. `_fwht` lives in `w2.codec` and is imported by `rotation` and `hard`, which call
     it: a patch of the package changes none of their bindings (the negative control), `patched` changes all four."""
@@ -146,8 +172,10 @@ def test_kilearn_reads_the_mesh_through_its_module_so_a_patch_of_the_mesh_reache
     every function it defines) or the setting a test changes itself (`from kilearn.mesh import gather`) would keep the
     real one under the patch, and a test of it would fail or check nothing. Every module of kilearn is imported, and
     none may; the probe, a module that does, is found."""
-    seen = _copies("kilearn", "kilearn.mesh", ["LEAVE_SECONDS"], ["kilearn.examples"],
-                   ["kilearn.w2.seam_probe", "gather"])
+    from kilearn import mesh
+
+    seen = _copies("kilearn", "kilearn.mesh", [*mesh.__all__, "LEAVE_SECONDS"], ["kilearn.examples"],
+                   ["kilearn.w2.seam_probe", "gather"])  # what it exports by name, so a move out is checked too
     readers = {"kilearn.w2.distill", "kilearn.w2.policy", "kilearn.w2.sft", "kilearn.w2.vq", "kilearn.cli.w2_pilot"}
     assert readers <= set(seen["loaded"])
     assert {"gather", "step", "LEAVE_SECONDS"} <= set(seen["checked"]) and any(n.startswith("_") for n in seen["checked"])
