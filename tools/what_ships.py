@@ -21,7 +21,7 @@ a package's path). So a pull request that adds or changes test files (`test_*.py
 `kilearn/tests/`, `cloud/tests/`, `run/tests/`) and ships nothing else runs just those files against the built wheels,
 in T0's `tests` job. Three kinds of test change run the whole `packages` job
 instead, since one job could not hold them in the twenty minutes: a `conftest.py` (it governs every test below it),
-the guards the conftests load (`tools/records_guard.py` and `tools/signal_kind_guard.py`, every test), and a file
+the guards the conftests load (`tools/records_guard.py` and `tools/registry_guard.py`, every test), and a file
 `tools/t0_halves.py` spreads over the parts by case (`BY_CASE`, each nearly a part by itself).
 Only the Python standard library is used.
 """
@@ -38,7 +38,7 @@ NAMES = ("pyproject.toml", "MANIFEST.in", "LICENSE")
 FILES = ("tools/verify_installation.py", "tools/t0_halves.py", "tools/t0_parts.json", "Makefile",
          ".github/workflows/t0.yml")
 GUARDS = {"tools/records_guard.py": "the records guard",  # the conftests load each into every test
-          "tools/signal_kind_guard.py": "the signal-kind guard"}
+          "tools/registry_guard.py": "the registry guard"}
 SUITES = ("kilearn", "cloud", "run")  # each suite's tests are <suite>/tests/
 TEST = re.compile(r"(kilearn|cloud|run)/tests/(?:.+/)?test_[^/]*\.py")
 
