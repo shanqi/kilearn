@@ -84,7 +84,10 @@ reads it in that module. Once that code moves, the patch reaches nothing, and th
 checking anything. So a test changes what kilearn reads through a named seam in `kilearn.testing`:
 
 - **A hook** (a function a test breaks, counts or replaces): `patched(package, NAME=value)` sets it on every module of
-  the package that binds it, and refuses a name no module binds.
+  the package that binds it, and refuses a name no module binds. A hook of a module inside a package such as
+  `kilearn.w2` is patched on the package (`patched(w2, sample_groups=...)` for `w2.policy`'s), so that the patch still
+  reaches every reader after the module's code is split or moved within the package. The test checks what the patch
+  changed (what a spy was asked, the slices a smaller bound cut), so that a patch that reaches no reader fails it.
 - **A registry**: its own seam puts it back in place after the block (`kilearn_records`, `isolated_onboarding`,
   `isolated_contracts`; kilearn-run's `isolated_signal_kinds`).
 - **The mesh** (`kilearn.mesh`): a test that plays a rank replaces what it reads of the mesh with `patched(kmesh,
