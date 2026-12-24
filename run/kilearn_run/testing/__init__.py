@@ -12,7 +12,8 @@ tests may use them too; nothing at run time does.
   recipe's policy; what a site's `admission` gives a backend (a partial of a module-level function, which pickles
   for replicas).
 - `isolated_signal_kinds` and `isolated_environments`: the signal kinds a recipe may name, and the environments a run
-  may name, as they are, back after the block (the seams beside `kilearn.testing.patched`).
+  may name, as they are, back after the block (the seams beside `kilearn.testing.patched`). `isolated_site`: the
+  process's site, back after a block that starts with none.
 
 `kilearn_run.testing.rl` holds the RL tests' harness. `WordsRun` runs both sides of a whole run on the tiny model
 (kilearn's trainer on the CPU, a device or replicas; a vLLM stand-in; the toy `words_env`). Fakes of a run's parts
@@ -30,7 +31,7 @@ from pathlib import Path
 import torch
 
 __all__ = ["VALID", "adapter_recipe", "admit", "admitter", "bf16_base", "copy_task", "isolated_environments",
-           "isolated_signal_kinds", "recorded_ranks", "variant"]
+           "isolated_signal_kinds", "isolated_site", "recorded_ranks", "variant"]
 
 
 VALID = {
@@ -196,3 +197,22 @@ def isolated_environments():
     from kilearn_run import envs
 
     return restored(envs.ENVIRONMENTS, envs._BY)
+
+
+@contextlib.contextmanager
+def isolated_site():
+    """The process's site (`site.register`), as it is now, back in place after the block, which starts with none: a
+    site the block registers, another project's too, lasts for the block, not for the process."""
+    from kilearn_run import site
+
+    # register fills its list in place and refuses another project's site. The block starts with the list empty, so it
+    # may register any project's, and the list gets back what it held, in place: every module that binds the list (a
+    # split of the site, say) reads the block's site in the block and the one before after it, where a test that bound
+    # `site._SITE` to a list of its own would reach only the module it named.
+    registry = site._SITE
+    held = list(registry)
+    registry.clear()
+    try:
+        yield
+    finally:
+        registry[:] = held

@@ -82,12 +82,11 @@ def _admission(policy, records_dir, *, records):
 def site_of_the_tests(tiny_records):
     """The tests run as a project: a site whose admission goes through support records, so that a runner or a rollout
     trainer given `records_dir=tiny_records` admits through them. The site there was before is back afterwards (a
-    registration lasts for the process)."""
-    held = list(site._SITE)
-    site._SITE.clear()
-    site.register(site.Site(name="kilearn-run-tests", admission=functools.partial(_admission, records=tiny_records)))
-    yield site.current()
-    site._SITE[:] = held
+    registration lasts for the process): it is registered inside `testing.isolated_site()`."""
+    with testing.isolated_site():
+        site.register(site.Site(name="kilearn-run-tests",
+                                admission=functools.partial(_admission, records=tiny_records)))
+        yield site.current()
 
 
 @pytest.fixture

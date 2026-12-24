@@ -180,20 +180,25 @@ def test_a_runner_builds_its_backend_through_kilearn_run_device_so_a_patch_of_it
 
 
 @pytest.fixture
-def site_allocator(monkeypatch):
-    """A project whose site sets the CUDA allocator for its cards (a RunOptions field, as `device_defaults` may)."""
+def site_allocator():
+    """A project whose site sets the CUDA allocator for its cards (a RunOptions field, as `device_defaults` may),
+    registered inside `isolated_site()`: the site's list is filled in place, so every module that reads it sees it."""
     from kilearn_run import site
+    from kilearn_run.testing import isolated_site
 
-    monkeypatch.setattr(site, "_SITE", [site.Site(name="a-project",
-                                                  device_defaults=lambda kind: {"allocator": EXPANDABLE}
-                                                  if kind == "cuda" else {})])
+    with isolated_site():
+        site.register(site.Site(name="a-project",
+                                device_defaults=lambda kind: {"allocator": EXPANDABLE} if kind == "cuda" else {}))
+        yield
 
 
 def test_a_projects_allocator_is_set_when_the_backend_is_built_and_a_recipes_wins(cuda, site_allocator):
     """A site's allocator is read when CUDA starts too, so it is applied as the backend is built, before the load; at
-    prepare it would only be refused ("CUDA has started"), on every run. A recipe that gives its own still wins."""
+    prepare it would only be refused ("CUDA has started"), on every run. A recipe that gives its own still wins. The
+    site's setting is kilearn-run's default too, so where it came from is what shows the site was read."""
     backend = backend_for("torch:cuda:0")
     assert backend.start_allocator == EXPANDABLE and "allocator" in backend.start_applied["applied"]
+    assert backend.allocator_from == "project"  # without the site: "kilearn-run", the same setting
     assert EXPANDABLE in {os.environ.get(name) for name in ko.ALLOC_ENV}  # set before anything started CUDA
     for name in ko.ALLOC_ENV:
         os.environ.pop(name, None)
