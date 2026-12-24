@@ -16,6 +16,7 @@ from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
 from kilearn import model as km
 from kilearn import onboard
 from kilearn import params as kp
+from kilearn import spec  # noqa: F401 - loaded before the registry guard, which compares from here
 from kilearn import w2
 
 # Tiny models: many threads only contend. One thread is also fully deterministic across runs.
@@ -37,10 +38,19 @@ def model(config):
     return km.build(config, dtype=torch.float32, seed=0)
 
 
-# The records guard: a test that writes into kilearn's own support records fails, and so does the run. The root conftest
-# registers it too; a run of this suite alone (a file, `make records`, the built wheels) does not load that one. A
-# source distribution has these tests without tools/, and runs them without it.
+# The records guard: a test that writes into kilearn's own support records fails, and so does the run. The registry
+# guard: a test that leaves a registry changed (onboard's tables, the contracts, spec's) fails, and so does the run. The
+# root conftest registers both too; a run of this suite alone (a file, `make records`, the built wheels) does not load
+# that one. A source distribution has these tests without tools/, and runs them without either.
 GUARD = Path(__file__).resolve().parents[2] / "tools" / "records_guard.py"
+REGISTRY_GUARD = GUARD.with_name("registry_guard.py")
+
+
+def _load(path: Path):
+    found = importlib.util.spec_from_file_location(path.stem, path)  # not `spec`: that is kilearn.spec here
+    module = importlib.util.module_from_spec(found)
+    found.loader.exec_module(module)
+    return module
 
 
 def pytest_configure(config):
@@ -50,10 +60,9 @@ def pytest_configure(config):
                                        "records the test's admissions read; two_bit_shapes gates each the first time "
                                        "a test names it")
     if GUARD.is_file():
-        spec = importlib.util.spec_from_file_location("records_guard", GUARD)
-        guard = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(guard)
-        guard.register(config, onboard.RECORDS)
+        _load(GUARD).register(config, onboard.RECORDS)
+    if REGISTRY_GUARD.is_file():
+        _load(REGISTRY_GUARD).register(config)
 
 
 def pytest_collection_modifyitems(config, items):

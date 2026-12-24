@@ -18,13 +18,14 @@ from kilearn.codec import Codec
 from kilearn.testing import patched, tiny_config, word_level_tokenizer
 
 from kilearn_run import serve, site, testing
+from kilearn_run import envs, recipe, signals  # noqa: F401 - loaded before the registry guard, which compares from here
 
 
-# The records guard (tools/records_guard.py), as kilearn's tests register it, and the signal-kind guard
-# (tools/signal_kind_guard.py), as the root conftest registers both: for a run of this suite alone. A source
+# The records guard (tools/records_guard.py), as kilearn's tests register it, and the registry guard
+# (tools/registry_guard.py), as the root conftest registers both: for a run of this suite alone. A source
 # distribution has these tests without tools/, and runs them without either.
 GUARD = Path(__file__).resolve().parents[2] / "tools" / "records_guard.py"
-KINDS_GUARD = GUARD.with_name("signal_kind_guard.py")
+REGISTRY_GUARD = GUARD.with_name("registry_guard.py")
 
 
 def _load(path: Path):
@@ -38,8 +39,8 @@ def pytest_configure(config):
     config.addinivalue_line("markers", "slow: an end-to-end run on the tiny model (tens of seconds)")
     if GUARD.is_file():
         _load(GUARD).register(config, onboard.RECORDS)
-    if KINDS_GUARD.is_file():
-        _load(KINDS_GUARD).register(config)
+    if REGISTRY_GUARD.is_file():
+        _load(REGISTRY_GUARD).register(config)
 
 
 def _admit(model, precision, *, records):

@@ -144,7 +144,7 @@ def test_negative_control_what_is_not_a_test_file_to_run_is_not_listed(line):
     ("M\tkilearn/tests/conftest.py", "a conftest, every test it governs"),
     ("M\tconftest.py", "a conftest, every test it governs"),
     ("M\ttools/records_guard.py", "the records guard, every test it governs"),
-    ("A\ttools/signal_kind_guard.py", "the signal-kind guard, every test it governs"),
+    ("A\ttools/registry_guard.py", "the registry guard, every test it governs"),
     ("M\tkilearn/tests/test_w2_pilot.py", "a test file spread over the parts by case"),
 ])
 def test_a_conftest_or_a_file_split_by_case_runs_the_whole_wheels_job(line, why):
