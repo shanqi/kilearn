@@ -1,10 +1,12 @@
 """The seams tests change kilearn through (kilearn.testing). `patched` sets a hook on every module of a package that
 binds it, where a patch of the package alone reaches none of the code that reads it; the registry seams put a registry
 back in place, so every module that reads it, wherever it lives, sees what the test did and then what was there. kilearn
-reads its mesh through the module, so a patch of the mesh reaches every reader."""
+reads its mesh through the module, so a patch of the mesh reaches every reader; kilearn-run reads `backend_for` through
+kilearn_run.device the same way."""
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import subprocess
 import sys
@@ -90,35 +92,50 @@ def test_a_w2_hook_is_bound_in_several_modules_and_patched_in_all_of_them(monkey
     assert w2._fwht is original and all(module._fwht is original for module in readers)
 
 
-# Run in a process of its own: it imports every module of kilearn, and the probe is a module it adds.
-_MESH_COPIES = r"""
-import importlib, json, pkgutil, sys, types
-import kilearn
-from kilearn import mesh
+# Run in a process of its own: it imports every module of a package (`package`), and the probe is a module it adds.
+# It checks every name of `home` given in `names`, and every function `home` binds that it or a module under it
+# defines (what it exports included, a name it imports on first use too), against every global of every module of the
+# package outside `home`.
+_COPIES = r"""
+import importlib, inspect, json, pkgutil, sys, types
 
-own = {name: value for name, value in vars(mesh).items() if name in (*mesh.__all__, "LEAVE_SECONDS")
-       or callable(value) and getattr(value, "__module__", "").split(".")[:2] == ["kilearn", "mesh"]}
+package, home, names, skip, (probe, probed) = json.loads(sys.argv[1])
+under = lambda name, top: name == top or name.startswith(top + ".")
+module = importlib.import_module(home)
+for name in getattr(module, "__all__", ()):
+    getattr(module, name)  # what it imports on first use (kilearn_run.device's), bound in it from here on
+own = {name: value for name, value in vars(module).items() if name in names or inspect.isfunction(value)
+       and not name.startswith("__") and under(value.__module__, home)}
 
 
 def copies():
     found = []
-    for name, module in sorted(sys.modules.copy().items()):
-        if module is None or name.split(".")[0] != "kilearn" or name.split(".")[:2] == ["kilearn", "mesh"]:
+    for name, loaded in sorted(sys.modules.copy().items()):
+        if loaded is None or not under(name, package) or under(name, home):
             continue
-        found += [f"{name}.{bound} is kilearn.mesh.{held}" for bound, value in list(vars(module).items())
+        found += [f"{name}.{bound} is {home}.{held}" for bound, value in list(vars(loaded).items())
                   for held, mine in own.items() if value is mine]
     return found
 
 
-for info in pkgutil.walk_packages(kilearn.__path__, "kilearn."):
-    if not info.name.startswith("kilearn.examples."):
+for info in pkgutil.walk_packages(importlib.import_module(package).__path__, package + "."):
+    if not any(under(info.name, s) for s in skip):
         importlib.import_module(info.name)
 found = copies()
-probe = types.ModuleType("kilearn.w2.seam_probe")
-probe.gather = mesh.gather  # what `from kilearn.mesh import gather` binds
-sys.modules[probe.__name__] = probe
+fake = types.ModuleType(probe)
+setattr(fake, probed, own[probed])  # what `from <home> import <probed>` binds
+sys.modules[probe] = fake
 print(json.dumps({"loaded": sorted(sys.modules), "checked": sorted(own), "copies": found, "probe": copies()}))
 """
+
+
+def _copies(package: str, home: str, names: list, skip: list, probe: list) -> dict:
+    """What `_COPIES` saw: the modules loaded, the names it checked, the copies of them bound outside `home`, and the
+    copies once the probe (`[module, name]`) is added."""
+    done = subprocess.run([sys.executable, "-c", _COPIES, json.dumps([package, home, names, skip, probe])],
+                          capture_output=True, text=True, timeout=600)
+    assert done.returncode == 0, done.stderr[-3000:]
+    return json.loads(done.stdout.strip().splitlines()[-1])
 
 
 def test_kilearn_reads_the_mesh_through_its_module_so_a_patch_of_the_mesh_reaches_every_reader():
@@ -129,14 +146,34 @@ def test_kilearn_reads_the_mesh_through_its_module_so_a_patch_of_the_mesh_reache
     every function it defines) or the setting a test changes itself (`from kilearn.mesh import gather`) would keep the
     real one under the patch, and a test of it would fail or check nothing. Every module of kilearn is imported, and
     none may; the probe, a module that does, is found."""
-    done = subprocess.run([sys.executable, "-c", _MESH_COPIES], capture_output=True, text=True, timeout=600)
-    assert done.returncode == 0, done.stderr[-3000:]
-    seen = json.loads(done.stdout.strip().splitlines()[-1])
+    seen = _copies("kilearn", "kilearn.mesh", ["LEAVE_SECONDS"], ["kilearn.examples"],
+                   ["kilearn.w2.seam_probe", "gather"])
     readers = {"kilearn.w2.distill", "kilearn.w2.policy", "kilearn.w2.sft", "kilearn.w2.vq", "kilearn.cli.w2_pilot"}
     assert readers <= set(seen["loaded"])
     assert {"gather", "step", "LEAVE_SECONDS"} <= set(seen["checked"]) and any(n.startswith("_") for n in seen["checked"])
     assert seen["copies"] == []
     assert seen["probe"] == ["kilearn.w2.seam_probe.gather is kilearn.mesh.gather"]
+
+
+def test_kilearn_run_reads_backend_for_through_its_device_package_so_a_patch_of_it_reaches_every_reader():
+    """The same for kilearn-run, which depends on kilearn: a test that replaces how a backend is built does
+    `patched(kilearn_run.device, backend_for=...)`, which reaches the package and its modules. kilearn-run's other
+    modules import `backend_for` inside the function that calls it (`from kilearn_run.device import backend_for`), so
+    they read the patched one; a module that bound it at import (the runner and the RL test harness did) would build a
+    real backend under the patch. Every module of kilearn-run is imported, and none may bind `backend_for`, or another
+    function kilearn_run.device defines or exports, itself; what it exports that is not a function (`Backend`,
+    `Session`) is a type, which a module may import for its annotations. The probe, a module that binds `backend_for`,
+    is found. Without kilearn-run installed there is nothing to check."""
+    if importlib.util.find_spec("kilearn_run") is None:
+        pytest.skip("kilearn-run is not installed")
+    seen = _copies("kilearn_run", "kilearn_run.device", ["backend_for"], [],
+                   ["kilearn_run.run.seam_probe", "backend_for"])
+    readers = {"kilearn_run.cli", "kilearn_run.run.runner", "kilearn_run.rl.trainer", "kilearn_run.testing.rl"}
+    assert readers <= set(seen["loaded"])
+    assert {"backend_for", "first_device", "compile_modules"} <= set(seen["checked"])
+    assert not {"Backend", "Session", "__getattr__"} & set(seen["checked"])
+    assert seen["copies"] == []
+    assert seen["probe"] == ["kilearn_run.run.seam_probe.backend_for is kilearn_run.device.backend_for"]
 
 
 def test_a_restored_table_is_the_same_object_with_what_it_held(probe):

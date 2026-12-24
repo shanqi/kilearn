@@ -2030,6 +2030,26 @@ def pg_kind():
         yield
 
 
+def test_a_words_run_builds_its_backends_through_kilearn_run_device_so_a_patch_of_it_reaches_both(
+        pg_kind, tmp_path, word_tokenizer, tiny_base, tiny_records):
+    """A test that replaces how a backend is built does `patched(kilearn_run.device, backend_for=...)`. WordsRun reads
+    `backend_for` through the package when it is made, so the patch reaches the trainer's backend and the server's;
+    a WordsRun that bound it at import would build both with the real one. Here the patch counts what it builds."""
+    import kilearn_run.device
+    from kilearn.testing import patched
+
+    real, built = kilearn_run.device.backend_for, []
+
+    def counted(name, *, run_options=None):
+        built.append(name)
+        return real(name, run_options=run_options)
+
+    with patched(kilearn_run.device, backend_for=counted):
+        with WordsRun(tmp_path, words_recipe(tmp_path, word_tokenizer, base=tiny_base), word_tokenizer, tiny_records):
+            pass
+    assert built == ["torch:cpu", "torch:cpu"]  # the trainer's, then the server's
+
+
 def run_on_cpu(tmp_path, word_tokenizer, tiny_base, tiny_records, *, rounds, lr, null=False, publish=None,
                soup=None, overlap=True, slow=0.0, early=None, replicas=1, updates=1, trainer_kw=None,
                keep_train_states=False):

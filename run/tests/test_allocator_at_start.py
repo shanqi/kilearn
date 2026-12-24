@@ -158,6 +158,27 @@ def test_the_runner_and_the_rollout_trainer_build_their_backend_for_the_recipe(t
     assert Runner(rc.from_dict(VALID), tmp_path / "runs").backend.start_allocator is None
 
 
+def test_a_runner_builds_its_backend_through_kilearn_run_device_so_a_patch_of_it_reaches_the_runner(tmp_path):
+    """A test that replaces how a backend is built does `patched(kilearn_run.device, backend_for=...)`. The runner
+    reads `backend_for` through the package when it is made, so the patch reaches it; a runner that bound it at import
+    would build a real backend under the patch. A runner given a backend builds none."""
+    import kilearn_run.device
+    from kilearn.testing import patched
+    from kilearn_run.run.runner import Runner
+    from kilearn_run.testing import VALID
+
+    recipe, built = rc.from_dict({**VALID, "run_options": {"allocator": EXPANDABLE}}), []
+
+    def backend_for(name, *, run_options=None):
+        built.append((name, run_options))
+        return "built"
+
+    with patched(kilearn_run.device, backend_for=backend_for):
+        assert Runner(recipe, tmp_path / "runs").backend == "built"
+        assert Runner(recipe, tmp_path / "runs", backend="given").backend == "given"
+    assert built == [(recipe.backend, recipe.run_options)]
+
+
 @pytest.fixture
 def site_allocator(monkeypatch):
     """A project whose site sets the CUDA allocator for its cards (a RunOptions field, as `device_defaults` may)."""

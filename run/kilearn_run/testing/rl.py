@@ -37,7 +37,6 @@ import torch
 
 from kilearn import loop
 from kilearn import rollout as kr
-from kilearn_run.device import backend_for
 from kilearn_run.envs import Episode, Grade
 from kilearn_run.rl import rounds as rd
 from kilearn_run.rl.curriculum import Curriculum
@@ -278,6 +277,8 @@ class WordsRun:
     def __init__(self, root, recipe, tokenizer_dir, records_dir, *, devices=("cpu",), trainer_kw=None,
                  curriculum_kw=None, sampler_kw=None, slow: float = 0.0, publish=None, dies: str | None = None,
                  at: int = 2, server_device: str = "cpu"):
+        from kilearn_run.device import backend_for
+
         self.root, self.recipe, self.devices = Path(root), recipe, tuple(devices)
         if len(self.devices) > 1:
             from kilearn_run.device.replicated import ReplicatedBackend
