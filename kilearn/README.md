@@ -14,7 +14,7 @@ The core is five modules (model, loop, mesh, checkpoint, data); the rest are bui
 | Module | What it is |
 |---|---|
 | `kilearn.model` | HF classes under HF names; strict load |
-| `kilearn.loop` | `train(model, params, data, signals, precision)`, the one loop: `start()`, then `step()` |
+| `kilearn.loop` | `train(model, params, data, signals, precision)`, the one loop: `start()`, then `step()`; its scorers (`scores`, `token_logprobs`) and the chunked head are kept in the internal `kilearn.scoring` |
 | `kilearn.mesh` | the mesh's shard axis: one model's weights, gradients and optimizer state sharded across a process group by torch's `fully_shard`; `step` is the loop's step on each rank, with the step's totals shared |
 | `kilearn.checkpoint` | artifacts on disk: HF layout, manifest written last, verify, load |
 | `kilearn.data` | `TokenStream` over raw sequences and `ShardStream` over compiled sets: order = f(seed, index); every drop counted; packing and routing where certified; consent checked when a set is read |
