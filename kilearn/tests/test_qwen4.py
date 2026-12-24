@@ -103,7 +103,7 @@ def test_the_selector_is_declared_to_receive_no_gradient_and_g8_names_it_otherwi
     declared = onboard.no_gradient(model)
     assert declared and all(".self_attn.indexer." in n for n in declared)
     assert onboard.g8(model, steps=5)["no_gradient"] == []
-    monkeypatch.setattr(onboard, "NO_GRADIENT", {})  # negative control: without the declaration G8 fails on it
+    monkeypatch.delitem(onboard.NO_GRADIENT, QWEN4)  # negative control: without the declaration G8 fails on it
     result = onboard.g8(model, steps=5)
     assert not result["passed"] and result["no_gradient"] == sorted(declared)
 

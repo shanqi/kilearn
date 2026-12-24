@@ -17,7 +17,7 @@ from kilearn import onboard
 from kilearn import params as kp
 from kilearn import signals as ks
 
-from kilearn.testing import VOCAB
+from kilearn.testing import VOCAB, patched
 
 pytestmark = pytest.mark.t0
 
@@ -128,10 +128,10 @@ def test_distillation_against_a_sparse_teacher_is_the_models_own_step(model, rev
     _same(model, [batch], list(ks.distillation(0.5, 2.0, reverse=reverse)), 4)
 
 
-def test_packed_rows_are_the_models_own_step(model, monkeypatch):
+def test_packed_rows_are_the_models_own_step(model):
     # Qwen3.5's segments leak through its linear attention (its records fail G7) and packing is refused for it; both
-    # heads are given the same packed inputs all the same, and must compute the same function of them.
-    monkeypatch.setattr(onboard, "certifies_packing", lambda record: True)
+    # heads are given the same packed inputs all the same, and must compute the same function of them. step_loss takes
+    # packing as a run's admission allows it, and asks no record (onboard.certifies_packing is asked at admission).
     batch = _batch(rows=2, length=12, prompt=0)
     segments = torch.tensor([[0] * 5 + [1] * 7, [0] * 8 + [1] * 4])
     mask = torch.ones(2, 12, dtype=torch.bool)
@@ -325,14 +325,14 @@ def test_g9_passes_the_declared_split_and_fails_one_that_misses_the_logit_cap(tm
     assert not missed["passed"] and missed["loss"] > 1e-2
 
 
-def test_g9_under_bf16_allows_the_contracts_own_rounding_and_no_more(model, monkeypatch):
+def test_g9_under_bf16_allows_the_contracts_own_rounding_and_no_more(model):
     """Under bf16 the output layer's weight gradient is summed chunk by chunk, each partial rounded: G9 allows twice
     what the contract itself moves each gradient against fp32. Allowed nothing, the same step fails."""
     bf16 = km.build(model.config, dtype=torch.float32, seed=0)
     measured = onboard.g9(bf16, precision="bf16")
     assert measured["passed"] and measured["twin"] == "fp32" and 0 < measured["gradient"] and measured["margin"] <= 1
-    monkeypatch.setattr(onboard, "G9_ROUNDING", 0.0)
-    assert not onboard.g9(bf16, precision="bf16")["passed"]
+    with patched(onboard, G9_ROUNDING=0.0):
+        assert not onboard.g9(bf16, precision="bf16")["passed"]
 
 
 
