@@ -124,7 +124,8 @@ Run what you touched, then the suite:
 .venv/bin/python -m pytest -q -p no:cacheprovider
 ```
 
-Run the anchors that cover your change (a label substring picks them; `-x` stops each mutant at its first failure):
+Run the anchors that cover your change (a label substring picks them; `-x` stops each mutant at its first failure;
+with no `timeout`, the baseline, the whole suite, may take up to four hours and each anchor three times what it took):
 
 ```bash
 .venv/bin/python - <<'PY'
@@ -134,7 +135,7 @@ sys.path.insert(0, "tools")  # the runner is a tool of the checkout, not part of
 import mutation_check as m
 chosen = [t for t in m.MUTATIONS if "quarantin" in t[0]]
 raise SystemExit(m.run(Path(m.ROOT), chosen, pytest_args=("-x", "-p", "no:cacheprovider"),
-                       log_dir=Path("artifacts/mutations"), timeout=900))
+                       log_dir=Path("artifacts/mutations")))
 PY
 ```
 

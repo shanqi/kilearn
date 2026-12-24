@@ -55,7 +55,9 @@ behaviour a test is meant to protect. The runner copies the source, requires the
 one entry at a time and runs pytest. An entry counts as caught only when a test fails; a collection, setup or
 infrastructure error, a timeout or a missing report invalidates the run instead. An entry whose text is no longer in
 its file is stale and also invalidates it, and `tools/tests/test_mutation_registry.py` holds every entry's text to
-exactly one occurrence. Exit status: 0 every entry caught, 1 one survived, 2 an invalid run.
+exactly one occurrence. Exit status: 0 every entry caught, 1 one survived, 2 an invalid run. With no `--timeout`, the
+baseline, the whole suite, may take up to four hours, and each entry three times what the baseline took (at least
+300 s); the summary keeps both. A `--timeout` given bounds the baseline and every entry alike.
 
 ```bash
 make mutation                                      # kilearn's registry, tools/mutation_check.py
