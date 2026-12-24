@@ -9,7 +9,7 @@ import pytest
 import torch
 from kilearn import model as km
 from kilearn import onboard
-from kilearn.testing import kilearn_records, tiny_config
+from kilearn.testing import kilearn_records, patched, tiny_config
 from safetensors.torch import save_file
 
 from kilearn_run.hub import admission
@@ -55,7 +55,7 @@ def test_kilearns_own_records_admit_when_the_projects_folder_has_none(tmp_path):
 
 
 @pytest.fixture
-def contributed(tmp_path, monkeypatch):
+def contributed(tmp_path):
     """A records directory an installed package contributes (kilearn.contributions), holding a copy of kilearn's own fp32
     record of the tiny architecture with its evidence renamed, so the record read can be told apart."""
     from kilearn import contributions
@@ -66,8 +66,8 @@ def contributed(tmp_path, monkeypatch):
     record = json.loads((onboard.RECORDS / name).read_text(encoding="utf-8"))
     record["evidence"] = {f"contributed copy of {source}": e for source, e in record["evidence"].items()}
     (folder / name).write_text(json.dumps(record), encoding="utf-8")
-    monkeypatch.setattr(contributions, "records", lambda: [folder])
-    return folder
+    with patched(contributions, records=lambda: [folder]):
+        yield folder
 
 
 def test_kilearns_own_record_admits_before_a_contributed_one(tmp_path, contributed):

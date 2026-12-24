@@ -6,6 +6,7 @@ shadows kilearn's records or the directory asked for, and nothing that fails to 
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import json
 import os
@@ -26,7 +27,7 @@ from kilearn import model as km
 from kilearn import onboard
 from kilearn import params as kp
 from kilearn.contributions import Contribution, ContributionError
-from kilearn.testing import isolated_contracts, isolated_onboarding, kilearn_records, tiny_config
+from kilearn.testing import isolated_contracts, isolated_onboarding, kilearn_records, patched, tiny_config
 
 pytestmark = pytest.mark.t0
 
@@ -53,18 +54,23 @@ class _EntryPoint:
         return self._given
 
 
-@pytest.fixture(autouse=True)
-def fresh(monkeypatch):
-    """Each test starts from kilearn's own tables and nothing loaded, and leaves no definition behind."""
-    monkeypatch.setattr(contributions, "_LOADED", None)
-    monkeypatch.setattr(contributions, "_RECORDS", [])
-    monkeypatch.setattr(contributions, "_entry_points", lambda: [])
-    with isolated_contracts():
+@contextlib.contextmanager
+def installed(*entry_points):
+    """Inside the block the group's installed entry points are `entry_points` and nothing is loaded yet, as in a
+    process that has just started; after it the loader holds what it held before. `_LOADED` is patched in the module
+    `loaded()` reads it from: a load binds it anew there, so a copy bound elsewhere (a re-export, after a split of the
+    module) keeps the value it was imported with, and once anything has loaded a patch found through it would miss."""
+    loader = sys.modules[contributions.loaded.__module__]
+    with patched(loader, _LOADED=None), patched(contributions, _RECORDS=[], _entry_points=lambda: list(entry_points)):
         yield
 
 
-def _installed(monkeypatch, *entry_points):
-    monkeypatch.setattr(contributions, "_entry_points", lambda: list(entry_points))
+@pytest.fixture(autouse=True)
+def fresh():
+    """Each test starts from kilearn's own tables, nothing installed and nothing loaded, and leaves no definition
+    behind."""
+    with isolated_contracts(), installed():
+        yield
 
 
 def _checkpoint(path):
@@ -77,13 +83,27 @@ def _gated(tmp_path, contract=EXAMPLE):
     """A records directory holding the tiny model's record under NAME, gated with NAME defined as `contract`."""
     kp.CONTRACTS[NAME], kp.REGISTERED_CONTRACTS[NAME] = contract, SOURCE
     records = tmp_path / "contributed"
-    assert onboard.gate(_checkpoint(tmp_path / "checkpoint"), NAME, source="test", records=records)["passed"]
+    with installed():  # what the gate loads (nothing is installed) is gone after it: the test installs its package next
+        assert onboard.gate(_checkpoint(tmp_path / "checkpoint"), NAME, source="test", records=records)["passed"]
     del kp.CONTRACTS[NAME], kp.REGISTERED_CONTRACTS[NAME]
-    contributions._LOADED = None  # the gate loaded what was installed then (nothing); a test installs its package next
     return records
 
 
-def test_a_package_contributes_a_contract_and_the_records_gated_under_it(tmp_path, monkeypatch):
+def test_a_block_loads_what_it_installs_and_leaves_the_loader_as_it_found_it(tmp_path):
+    """`installed`, the seam every test here runs in. In a process that has loaded already, a block loads the entry
+    points it was given; after it the loader holds the very objects it held before, and the records directories it
+    held were not written into. The contracts the block registered are `isolated_contracts`' to put back."""
+    loader = sys.modules[contributions.loaded.__module__]
+    assert contributions.load() == []  # `fresh`'s block: nothing installed, and now loaded
+    held = loader._LOADED, loader._RECORDS, loader._entry_points
+    with installed(_EntryPoint(Contribution({NAME: EXAMPLE}, records=tmp_path))):
+        assert contributions.records() == [tmp_path] and [e["source"] for e in contributions.loaded()] == [SOURCE]
+    assert loader._LOADED is held[0] and loader._RECORDS is held[1] and loader._entry_points is held[2]
+    assert held[1] == [] and contributions.records() == [] and contributions.loaded() == []
+    assert kp.registered_contracts() == {NAME: SOURCE}
+
+
+def test_a_package_contributes_a_contract_and_the_records_gated_under_it(tmp_path):
     """Without the package, the name is unknown and no record admits it. With it installed, the first lookup of the
     name loads the contribution: the contract is registered under the package's name, version and entry point,
     `require()` finds the record in the contributed directory, and a run started on it keeps what was contributed."""
@@ -94,42 +114,41 @@ def test_a_package_contributes_a_contract_and_the_records_gated_under_it(tmp_pat
     with pytest.raises(onboard.NotOnboarded, match="no support record"):
         onboard.require(model, NAME)
 
-    monkeypatch.setattr(contributions, "_LOADED", None)
-    _installed(monkeypatch, _EntryPoint(lambda: Contribution({NAME: EXAMPLE}, records=records)))
-    assert kp.contract(NAME) == EXAMPLE
-    assert kp.registered_contracts() == {NAME: SOURCE}
-    assert onboard.record_dirs() == [onboard.RECORDS, records]
-    assert onboard.require(model, NAME)["passed"]
-    assert contributions.loaded() == [{"source": SOURCE, "distribution": "example-studies", "version": "0.1",
-                                       "entry_point": "studies", "contracts": [NAME], "records": str(records)}]
-    run = loop.start(model, kp.Full(), NAME, torch.optim.AdamW(model.parameters(), lr=1e-3))
-    assert run.contributions == contributions.loaded() and run.admission["passed"]
+    with installed(_EntryPoint(lambda: Contribution({NAME: EXAMPLE}, records=records))):
+        assert kp.contract(NAME) == EXAMPLE
+        assert kp.registered_contracts() == {NAME: SOURCE}
+        assert onboard.record_dirs() == [onboard.RECORDS, records]
+        assert onboard.require(model, NAME)["passed"]
+        assert contributions.loaded() == [{"source": SOURCE, "distribution": "example-studies", "version": "0.1",
+                                           "entry_point": "studies", "contracts": [NAME], "records": str(records)}]
+        run = loop.start(model, kp.Full(), NAME, torch.optim.AdamW(model.parameters(), lr=1e-3))
+        assert run.contributions == contributions.loaded() and run.admission["passed"]
 
 
-def test_a_contributed_contracts_definition_is_what_its_records_hold_before_anything_else_loads_it(monkeypatch):
+def test_a_contributed_contracts_definition_is_what_its_records_hold_before_anything_else_loads_it():
     """`contract_entry`, the definition a record must hold, asked first in a process: the name is the package's, so it
     is the package's definition, not None as for kilearn's own contracts."""
-    _installed(monkeypatch, _EntryPoint(Contribution({NAME: EXAMPLE})))
-    assert onboard.contract_entry(NAME) == {"master": "torch.float32", "compute": "torch.bfloat16", "narrow": False,
-                                            "w2": None, "tables": None}
-    assert onboard.contract_entry("fp32") is None
+    with installed(_EntryPoint(Contribution({NAME: EXAMPLE}))):
+        assert onboard.contract_entry(NAME) == {"master": "torch.float32", "compute": "torch.bfloat16",
+                                                "narrow": False, "w2": None, "tables": None}
+        assert onboard.contract_entry("fp32") is None
 
 
-def test_a_contribution_never_takes_a_name_kilearn_defines(monkeypatch):
+def test_a_contribution_never_takes_a_name_kilearn_defines():
     """A contributed contract under one of kilearn's names is refused with the package named, and kilearn's own definition
     stands; so is a name a second package already defined otherwise."""
-    _installed(monkeypatch, _EntryPoint(Contribution({"fp32": EXAMPLE})))
-    with pytest.raises(ContributionError, match=r"example-studies 0\.1 .*'fp32' is refused.*kilearn's own contracts"):
-        contributions.load()
-    assert kp.CONTRACTS["fp32"] == kp.Contract(torch.float32, None) and kp.registered_contracts() == {}
+    with installed(_EntryPoint(Contribution({"fp32": EXAMPLE}))):
+        with pytest.raises(ContributionError,
+                           match=r"example-studies 0\.1 .*'fp32' is refused.*kilearn's own contracts"):
+            contributions.load()
+        assert kp.CONTRACTS["fp32"] == kp.Contract(torch.float32, None) and kp.registered_contracts() == {}
 
-    monkeypatch.setattr(contributions, "_LOADED", None)
     other = kp.Contract(torch.float32, torch.bfloat16, narrow=True)
-    _installed(monkeypatch, _EntryPoint(Contribution({NAME: EXAMPLE})),
-               _EntryPoint(Contribution({NAME: other}), name="more", distribution="other-studies"))
-    with pytest.raises(ContributionError, match=f"other-studies 0.1 .*'{NAME}' is refused.*already defined by "
-                                                f"example-studies"):
-        contributions.load()
+    with installed(_EntryPoint(Contribution({NAME: EXAMPLE})),
+                   _EntryPoint(Contribution({NAME: other}), name="more", distribution="other-studies")):
+        with pytest.raises(ContributionError, match=f"other-studies 0.1 .*'{NAME}' is refused.*already defined by "
+                                                    f"example-studies"):
+            contributions.load()
 
 
 @pytest.mark.parametrize("given,message", [
@@ -142,18 +161,18 @@ def test_a_contribution_never_takes_a_name_kilearn_defines(monkeypatch):
     # relative: read from wherever the process started, so it would load in one folder and stop kilearn in another
     (Contribution(records="records"), "its records directory records is not an absolute path"),
 ])
-def test_an_entry_point_that_cannot_be_used_stops_kilearn_loudly_and_every_time(monkeypatch, given, message):
+def test_an_entry_point_that_cannot_be_used_stops_kilearn_loudly_and_every_time(given, message):
     """Nothing is skipped: the error names the package and the entry point, the lookup that started the load fails
     with it, and a later lookup loads again and fails again rather than going on without the package."""
-    _installed(monkeypatch, _EntryPoint(given))
-    for _ in range(2):
-        with pytest.raises(ContributionError, match=f"example-studies 0.1 \\(kilearn.contracts entry point studies\\)"
-                                                    f".*{message}"):
-            kp.contract(NAME)
-    assert contributions.loaded() == []
+    with installed(_EntryPoint(given)):
+        for _ in range(2):
+            with pytest.raises(ContributionError, match=f"example-studies 0.1 \\(kilearn.contracts entry point "
+                                                        f"studies\\).*{message}"):
+                kp.contract(NAME)
+        assert contributions.loaded() == []
 
 
-def test_the_directory_asked_for_and_kilearns_own_come_before_a_contributed_one(tmp_path, monkeypatch):
+def test_the_directory_asked_for_and_kilearns_own_come_before_a_contributed_one(tmp_path):
     """A contributed directory holding a record that fails for a contract kilearn has a record of its own: kilearn's own
     record is the one checked. Given a directory, `require()` checks its record first, and looks in the contributed
     one only where the given one has none."""
@@ -163,34 +182,33 @@ def test_the_directory_asked_for_and_kilearns_own_come_before_a_contributed_one(
     failing = json.loads(onboard.record_path(QWEN, "fp32").read_text(encoding="utf-8"))
     failing["passed"] = False
     (contributed / name).write_text(json.dumps(failing), encoding="utf-8")
-    _installed(monkeypatch, _EntryPoint(Contribution(records=contributed)))
     model = km.build(tiny_config(), seed=0)
-    assert onboard.record_dirs() == [onboard.RECORDS, contributed]
-    assert onboard.require(model, "fp32")["passed"]  # kilearn's own record, not the contributed one
-    asked = tmp_path / "asked"
-    asked.mkdir()
-    shutil.copy(onboard.record_path(QWEN, "fp32"), asked / name)
-    assert onboard.record_dirs(asked) == [asked, contributed]
-    assert onboard.require(model, "fp32", records=asked)["passed"]
-    (asked / name).unlink()  # the directory asked for has none: the contributed one is looked in, and refuses
-    with pytest.raises(onboard.NotOnboarded, match="failed onboarding gates"):
-        onboard.require(model, "fp32", records=asked)
+    with installed(_EntryPoint(Contribution(records=contributed))):
+        assert onboard.record_dirs() == [onboard.RECORDS, contributed]
+        assert onboard.require(model, "fp32")["passed"]  # kilearn's own record, not the contributed one
+        asked = tmp_path / "asked"
+        asked.mkdir()
+        shutil.copy(onboard.record_path(QWEN, "fp32"), asked / name)
+        assert onboard.record_dirs(asked) == [asked, contributed]
+        assert onboard.require(model, "fp32", records=asked)["passed"]
+        (asked / name).unlink()  # the directory asked for has none: the contributed one is looked in, and refuses
+        with pytest.raises(onboard.NotOnboarded, match="failed onboarding gates"):
+            onboard.require(model, "fp32", records=asked)
 
 
-def test_a_record_under_a_contributed_contract_is_refused_under_another_definition(tmp_path, monkeypatch):
+def test_a_record_under_a_contributed_contract_is_refused_under_another_definition(tmp_path):
     """The record holds the contract's definition when it was gated: installed again with another definition under
     the same name, the package's record no longer admits."""
     records = _gated(tmp_path)
     model = km.build(tiny_config(), seed=0)
-    _installed(monkeypatch, _EntryPoint(Contribution({NAME: EXAMPLE}, records=records)))
-    assert onboard.require(model, NAME)["passed"]
+    with installed(_EntryPoint(Contribution({NAME: EXAMPLE}, records=records))):
+        assert onboard.require(model, NAME)["passed"]
     del kp.CONTRACTS[NAME]  # as in a process that has loaded nothing yet; `fresh` puts the tables back
     kp.REGISTERED_CONTRACTS.clear()
-    monkeypatch.setattr(contributions, "_LOADED", None)
-    _installed(monkeypatch, _EntryPoint(Contribution({NAME: kp.Contract(torch.float32, torch.bfloat16, narrow=True)},
-                                                     records=records)))
-    with pytest.raises(onboard.NotOnboarded, match=f"contract '{NAME}' is not defined as it was"):
-        onboard.require(model, NAME)
+    narrow = kp.Contract(torch.float32, torch.bfloat16, narrow=True)
+    with installed(_EntryPoint(Contribution({NAME: narrow}, records=records))):
+        with pytest.raises(onboard.NotOnboarded, match=f"contract '{NAME}' is not defined as it was"):
+            onboard.require(model, NAME)
 
 
 def test_kilearns_gate_command_writes_a_contributed_contracts_record_only_where_it_is_told(tmp_path, monkeypatch, capsys):
@@ -200,8 +218,7 @@ def test_kilearns_gate_command_writes_a_contributed_contracts_record_only_where_
     from kilearn.cli import onboard as command
 
     kilearns = tmp_path / "kilearns-folder"
-    with kilearn_records(kilearns):
-        _installed(monkeypatch, _EntryPoint(Contribution({NAME: EXAMPLE})))
+    with kilearn_records(kilearns), installed(_EntryPoint(Contribution({NAME: EXAMPLE}))):
         monkeypatch.setattr(sys, "argv", ["onboard", "--tiny", "--precision", NAME])
         with pytest.raises(SystemExit) as refused:
             command.main()
@@ -277,7 +294,7 @@ def _wrapped(path, **keys):
     return path
 
 
-def test_a_gate_sees_from_its_start_what_a_contributing_packages_import_declares(tmp_path, monkeypatch):
+def test_a_gate_sees_from_its_start_what_a_contributing_packages_import_declares(tmp_path):
     """A package whose import extends a release wrapper (onboard.extend), gated under its own contract in a process
     that has loaded nothing yet. G0 runs under the extension, so the evidence keeps the wrapper's entry, and once the
     package no longer declares the key, `require()` refuses the record. (Until 2026-12-06 the gate read the wrapper
@@ -288,8 +305,7 @@ def test_a_gate_sees_from_its_start_what_a_contributing_packages_import_declares
                        by="example.declarations/1")
         return Contribution({NAME: EXAMPLE})
 
-    with isolated_onboarding():
-        _installed(monkeypatch, _EntryPoint(contribution))
+    with isolated_onboarding(), installed(_EntryPoint(contribution)):
         record = onboard.gate(_wrapped(tmp_path / "checkpoint", depth_config={}), NAME, source="wrapped",
                               records=tmp_path / "support")
         evidence = record["evidence"]["wrapped"]
@@ -305,7 +321,7 @@ def test_a_gate_sees_from_its_start_what_a_contributing_packages_import_declares
             onboard.require(model, NAME, records=tmp_path / "support")
 
 
-def test_resolving_a_checkpoint_loads_the_contributions_first(tmp_path, monkeypatch):
+def test_resolving_a_checkpoint_loads_the_contributions_first(tmp_path):
     """`resolve()` (and so `g0()`) reads the wrapper as a contributing package's import leaves it, whether or not
     anything loaded the contributions before: the same release gets the same G0 in any order."""
     def contribution():
@@ -313,27 +329,26 @@ def test_resolving_a_checkpoint_loads_the_contributions_first(tmp_path, monkeypa
                        by="example.declarations/1")
         return Contribution({})
 
-    with isolated_onboarding():
-        _installed(monkeypatch, _EntryPoint(contribution))
+    with isolated_onboarding(), installed(_EntryPoint(contribution)):
         path = _wrapped(tmp_path / "checkpoint", depth_config={})
         assert onboard.resolve(path)[3] == [] and contributions.loaded()[0]["source"] == SOURCE
 
 
-def test_a_load_that_fails_leaves_no_contract_it_defined(monkeypatch):
+def test_a_load_that_fails_leaves_no_contract_it_defined():
     """All or nothing: a package that loads, then one that fails. Neither's contract stays defined, so every later
     lookup of either name loads again and fails the same way, not only the lookups that reach the loader."""
     first = _EntryPoint(Contribution({"first-fp32-bf16": EXAMPLE}), name="first", distribution="first-studies")
     broken = _EntryPoint(Contribution({NAME: EXAMPLE}, records="/nonexistent/kilearn-records"))
-    _installed(monkeypatch, first, broken)
-    for name in ("first-fp32-bf16", NAME, "first-fp32-bf16"):
-        with pytest.raises(ContributionError, match="is not a directory"):
-            kp.contract(name)
-        assert {"first-fp32-bf16", NAME}.isdisjoint(kp.CONTRACTS) and kp.registered_contracts() == {}
-    _installed(monkeypatch, first)  # control: without the broken package both load, and stay
-    assert kp.contract("first-fp32-bf16") == EXAMPLE and set(kp.registered_contracts()) == {"first-fp32-bf16"}
+    with installed(first, broken):
+        for name in ("first-fp32-bf16", NAME, "first-fp32-bf16"):
+            with pytest.raises(ContributionError, match="is not a directory"):
+                kp.contract(name)
+            assert {"first-fp32-bf16", NAME}.isdisjoint(kp.CONTRACTS) and kp.registered_contracts() == {}
+    with installed(first):  # control: without the broken package both load, and stay
+        assert kp.contract("first-fp32-bf16") == EXAMPLE and set(kp.registered_contracts()) == {"first-fp32-bf16"}
 
 
-def test_a_lookup_from_another_thread_waits_for_a_load_under_way(monkeypatch):
+def test_a_lookup_from_another_thread_waits_for_a_load_under_way():
     """While one thread loads, a lookup from another waits for it and finds the contract, rather than taking the load
     for done and reporting the name unknown."""
     started, release = threading.Event(), threading.Event()
@@ -343,7 +358,6 @@ def test_a_lookup_from_another_thread_waits_for_a_load_under_way(monkeypatch):
         release.wait(10)
         return Contribution({NAME: EXAMPLE})
 
-    _installed(monkeypatch, _EntryPoint(slow))
     seen = {}
 
     def lookup(key):
@@ -352,30 +366,31 @@ def test_a_lookup_from_another_thread_waits_for_a_load_under_way(monkeypatch):
         except Exception as error:  # noqa: BLE001 - what the second lookup met is the result
             seen[key] = error
 
-    first = threading.Thread(target=lookup, args=("first",))
-    first.start()
-    assert started.wait(10)
-    second = threading.Thread(target=lookup, args=("second",))
-    second.start()
-    time.sleep(0.3)  # the second lookup reaches the loader while the first is in it
-    release.set()
-    first.join(10)
-    second.join(10)
+    with installed(_EntryPoint(slow)):
+        first = threading.Thread(target=lookup, args=("first",))
+        first.start()
+        assert started.wait(10)
+        second = threading.Thread(target=lookup, args=("second",))
+        second.start()
+        time.sleep(0.3)  # the second lookup reaches the loader while the first is in it
+        release.set()
+        first.join(10)
+        second.join(10)
     assert seen == {"first": EXAMPLE, "second": EXAMPLE}
 
 
-def test_a_failed_load_undefines_a_contract_the_packages_import_registered_itself(monkeypatch):
+def test_a_failed_load_undefines_a_contract_the_packages_import_registered_itself():
     """All or nothing covers what a package's import defines itself (`register_contract`), not only the contracts
     its Contribution lists: after the failed load the name is undefined, so a lookup of it loads again and fails."""
     def contribution():
         kp.register_contract("direct-fp32-bf16", EXAMPLE, by="the package's own import")
         return Contribution({NAME: EXAMPLE}, records="/nonexistent/kilearn-records")
 
-    _installed(monkeypatch, _EntryPoint(contribution))
-    for name in (NAME, "direct-fp32-bf16"):
-        with pytest.raises(ContributionError, match="is not a directory"):
-            kp.contract(name)
-        assert {NAME, "direct-fp32-bf16"}.isdisjoint(kp.CONTRACTS) and kp.registered_contracts() == {}
+    with installed(_EntryPoint(contribution)):
+        for name in (NAME, "direct-fp32-bf16"):
+            with pytest.raises(ContributionError, match="is not a directory"):
+                kp.contract(name)
+            assert {NAME, "direct-fp32-bf16"}.isdisjoint(kp.CONTRACTS) and kp.registered_contracts() == {}
 
 
 def test_a_lookup_made_while_importing_a_module_the_load_imports_does_not_deadlock(tmp_path, monkeypatch):
@@ -404,7 +419,6 @@ def test_a_lookup_made_while_importing_a_module_the_load_imports_does_not_deadlo
         """)
     (pkgs / "deadlock_contrib.py").write_text(contrib_source, encoding="utf-8")
     monkeypatch.syspath_prepend(str(pkgs))
-    monkeypatch.setattr(contributions, "WAIT", 1.0)
     coord = importlib.import_module("deadlock_coord")
 
     class Importing(_EntryPoint):
@@ -416,7 +430,6 @@ def test_a_lookup_made_while_importing_a_module_the_load_imports_does_not_deadlo
         time.sleep(0.2)  # B is now in its lookup, waiting
         return [Importing(None)]
 
-    monkeypatch.setattr(contributions, "_entry_points", entry_points)
     done = {}
 
     def a():
@@ -429,10 +442,11 @@ def test_a_lookup_made_while_importing_a_module_the_load_imports_does_not_deadlo
 
     threads = [threading.Thread(target=b, daemon=True), threading.Thread(target=a, daemon=True)]
     try:
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join(20)
+        with patched(contributions, WAIT=1.0, _entry_points=entry_points):
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(20)
         assert not any(thread.is_alive() for thread in threads) and set(done) == {"a", "b"}
         assert [entry["source"] for entry in done["a"]] == [SOURCE]
     finally:
