@@ -21,7 +21,9 @@ from kilearn import signals as ks
 from kilearn.cli import w2_export as export
 from kilearn.testing import sequences, tiny_config
 
-pytestmark = [pytest.mark.t0, pytest.mark.usefixtures("two_bit_shapes")]  # the study shapes (conftest.py)
+# The study shapes (conftest.py), and those whose support records its admissions read.
+pytestmark = [pytest.mark.t0, pytest.mark.usefixtures("two_bit_shapes"),
+              pytest.mark.shape_records("t128-h1024s-bf16", "w2-h1024s-fp32", "w2-h1024s-v4-bf16")]
 
 CE = [ks.CrossEntropy()]
 READINGS = ["basis", "layer"]

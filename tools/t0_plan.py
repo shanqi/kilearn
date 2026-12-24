@@ -6,11 +6,12 @@
 Each part of the run kept what its tests took (tools/t0_halves.py, T0_TIMES), in an artifact named
 `t0-times-<job>-part-<N>`: every test's own seconds, and apart from them each fixture of a wider scope that cost a
 second or more. A fixture shared by a session costs a part its whole set-up once if any test of the part uses it,
-however few: the two-bit shape records (kilearn/tests/conftest.py) take two to four minutes and were set up in every
-part, since the files that use them were spread over all of them. So the plan puts the files that use a costly shared
-fixture into some parts (its hosts) and the rest beside them, by greedy placement (the longest file first, each where
-the part it lands in ends soonest, the shared fixtures it brings counted when that part has none yet), and keeps the
-host count that ends soonest.
+however few: the two-bit shape records (kilearn/tests/conftest.py) took two to four minutes and were set up in every
+part, since the files that use them were spread over all of them (until 2026-12-24, when a shape came to be gated in
+the first test that names it). So the plan puts the files that use a costly shared fixture into some parts (its
+hosts) and the rest beside them, by greedy placement (the longest file first, each where the part it lands in ends
+soonest, the shared fixtures it brings counted when that part has none yet), and keeps the host count that ends
+soonest. With no costly shared fixture, every part is a host.
 
 A part's time is the sum of its files' times, measured on whichever runner each part had, so a plan from one run
 carries that run's luck of processors; times from several runs in the folder are averaged per test. The plan's own

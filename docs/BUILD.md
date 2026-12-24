@@ -122,12 +122,15 @@ plan keeps for new files). One part failing does not cancel the others.
 
 Each part keeps what its tests took, as an artifact of the run named `t0-times-<job>-part-<N>`: every test's own
 seconds, and apart from them each fixture of a wider scope that cost a second or more, and which files use the shared
-ones. A shared fixture costs a part its whole set-up once if any of its tests uses it: the two-bit shape records
-(`kilearn/tests/conftest.py`) take 110 to 230 s by the runner's processor, and until 2026-12-19, when the split was
-by hash alone, every part set them up. The plan keeps the files that use them to six of the eight parts and puts the
-rest beside them. Since the same fixture does the same work on every runner, its set-ups also give each processor's
-pace, and the plan is made at the pace of the median runner. When the parts drift apart as files are added, or one
-nears its limit, write the plan again from a recent run (a run on `main` builds the wheels, so it has both jobs):
+ones. A shared fixture costs a part its whole set-up once if any of its tests uses it, so the plan keeps the files
+that use a costly one (30 s or more) to some parts and puts the rest beside them. Until 2026-12-24 that was the
+two-bit shape records (`kilearn/tests/conftest.py`), 110 to 230 s by the runner's processor, which every part set up
+while the split was by hash alone (until 2026-12-19) and six of the eight parts after; since then a shape is gated
+in the first test of a part that names it (`shape_records`), a few seconds a shape, inside that test's own time.
+Since the same fixture does the same work on every runner, the set-ups of the shared fixtures also give each
+processor's pace, and the plan is made at the pace of the median runner. When the parts drift apart as files are
+added, or one nears its limit, write the plan again from a recent run (a run on `main` builds the wheels, so it has
+both jobs):
 
 ```bash
 gh run download RUN --pattern 't0-times-*' --dir times/   # from the checkout
