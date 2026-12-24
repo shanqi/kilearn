@@ -51,6 +51,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import math
+import os
 import re
 from dataclasses import asdict, dataclass, fields, replace
 from typing import Any, Callable, Collection, Mapping, Sequence
@@ -423,14 +424,26 @@ def _chunks(count: int, out: int, inp: int) -> range:
     return range(0, count, max(1, DECODE_CHUNK_BYTES // (4 * out * inp)))
 
 
-def _book_sums(idx: torch.Tensor, vectors: torch.Tensor, bins: int) -> torch.Tensor:
-    """[bins, dim] fp32: the sum of the vectors [..., n, dim] that read each entry, `idx` [n·...] flattened alike. A
-    bincount a component: a table has few entries (64 for 6 bits) and each is read by thousands of vectors, so an
-    index_add's adds pile onto a few addresses and wait on one another (12.7 s of r7's 35 s step), where bincount sums
-    a block's share in fast shared memory first (on an H200, 6.7 ms to 0.85 ms for 32 of Qwen 4's expert matrices)."""
-    flat = vectors.reshape(-1, vectors.shape[-1])
-    return torch.stack([torch.bincount(idx, weights=flat[:, j].contiguous(), minlength=bins).float()
-                        for j in range(flat.shape[-1])], -1)
+def _book_sums(idx: torch.Tensor, parts: torch.Tensor, bins: int) -> torch.Tensor:
+    """[bins, dim] fp32: the sum of the vectors that read each entry, given as their components `parts` [dim, N] and
+    their entries `idx` [N]. A bincount a component: a table has few entries (64 for 6 bits) and each is read by
+    thousands of vectors, so an index_add's adds pile onto a few addresses and wait on one another (12.7 s of a 35 s
+    step on a 35B mixture of experts), where bincount sums a block's share in shared memory first (on an H200, 6.7 ms
+    to 0.85 ms for 32 of its expert matrices)."""
+    return torch.stack([torch.bincount(idx, weights=part.contiguous(), minlength=bins).float() for part in parts], -1)
+
+
+FUSED = True  # the fused kernels where they run (`_fused`); False for the torch decode everywhere
+
+
+def _fused(t: torch.Tensor):
+    """The fused kernels module (`vq_kernels`) for a decode of `t`: on a card where Triton is, or anywhere under
+    TRITON_INTERPRET=1 (Triton's interpreter, on the CPU); None otherwise, for the torch decode."""
+    if not FUSED or not (t.is_cuda or os.environ.get("TRITON_INTERPRET") == "1"):
+        return None
+    from kilearn.w2 import vq_kernels
+
+    return vq_kernels if vq_kernels.available() else None
 
 
 class _NarrowDecode(torch.autograd.Function):
@@ -450,12 +463,16 @@ class _NarrowDecode(torch.autograd.Function):
         out, inp = shape[-2:]
         lead = len(shape) == 3
         books, rows, codes_ = (book, row_scales, codes) if lead else (book[None], row_scales[None], codes[None])
-        result = torch.empty(codes_.shape[0], out, inp, dtype=dtype, device=book.device)
-        step = _chunks(codes_.shape[0], out, inp)
-        for a in step:
-            b = min(a + step.step, codes_.shape[0])
-            vectors = books[a:b].reshape(-1, grid.dim)[_chunk_index(books[a:b], codes_[a:b], grid, inp)]
-            result[a:b] = (_matrix(vectors, grid, out, inp) * rows[a:b].unsqueeze(-1)).to(dtype)
+        kernels = _fused(book)
+        if kernels is not None:
+            result = kernels.decode(books, rows, codes_, grid, out, inp, dtype)
+        else:
+            result = torch.empty(codes_.shape[0], out, inp, dtype=dtype, device=book.device)
+            step = _chunks(codes_.shape[0], out, inp)
+            for a in step:
+                b = min(a + step.step, codes_.shape[0])
+                vectors = books[a:b].reshape(-1, grid.dim)[_chunk_index(books[a:b], codes_[a:b], grid, inp)]
+                result[a:b] = (_matrix(vectors, grid, out, inp) * rows[a:b].unsqueeze(-1)).to(dtype)
         ctx.save_for_backward(book, row_scales, codes)
         ctx.grid, ctx.shape = grid, shape
         return result if lead else result[0]
@@ -471,17 +488,27 @@ class _NarrowDecode(torch.autograd.Function):
         want_book, want_rows = ctx.needs_input_grad[:2]
         d_book = torch.zeros(books.shape, dtype=torch.float32, device=book.device) if want_book else None
         d_rows = torch.zeros(rows.shape, dtype=torch.float32, device=book.device) if want_rows else None
+        kernels = _fused(book)
         step = _chunks(codes_.shape[0], out, inp)
         for a in step:
             b = min(a + step.step, codes_.shape[0])
+            bins = d_book[a:b].numel() // grid.dim if want_book else 0
+            if kernels is not None:
+                rows_grad, slots, parts = kernels.backward(books[a:b], rows[a:b], codes_[a:b], grads[a:b], grid, out,
+                                                           inp, want_rows=want_rows, want_book=want_book)
+                if want_rows:
+                    d_rows[a:b] = rows_grad
+                if want_book:
+                    d_book[a:b] = _book_sums(slots, parts, bins).view_as(d_book[a:b])
+                continue
             g = grads[a:b].float()
             idx = _chunk_index(books[a:b], codes_[a:b], grid, inp)
             if want_rows:
                 wide = books[a:b].float().reshape(-1, grid.dim)[idx]
                 d_rows[a:b] = (g * _matrix(wide, grid, out, inp)).sum(-1)
             if want_book:
-                d_book[a:b] = _book_sums(idx.flatten(), _vectors(g * rows[a:b].float().unsqueeze(-1), grid),
-                                         d_book[a:b].numel() // grid.dim).view_as(d_book[a:b])
+                vectors = _vectors(g * rows[a:b].float().unsqueeze(-1), grid)
+                d_book[a:b] = _book_sums(idx.flatten(), vectors.reshape(-1, grid.dim).T, bins).view_as(d_book[a:b])
         if not lead:
             d_book = None if d_book is None else d_book[0]
             d_rows = None if d_rows is None else d_rows[0]

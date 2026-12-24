@@ -1754,6 +1754,34 @@ def test_a_stacked_decode_taken_in_chunks_is_the_decode_taken_whole(site, shape,
         torch.testing.assert_close(parts_grads[n], whole_grads[n], rtol=1e-6, atol=1e-7)
 
 
+@pytest.mark.parametrize("site,shape", NARROW_SITES, ids=NARROW_IDS)
+def test_the_fused_kernels_decode_as_the_torch_decode_does(site, shape, monkeypatch):
+    """Where the fused kernels run (a card with Triton, or Triton's interpreter under TRITON_INTERPRET=1 on the CPU),
+    the narrow decode through them is the torch decode's weight to the bit, and its gradients are the torch decode's
+    up to the order of an fp32 sum. Every other narrow-decode test above then runs through them too."""
+    pytest.importorskip("triton")
+    interpret = os.environ.get("TRITON_INTERPRET") == "1"
+    if not interpret and not torch.cuda.is_available():
+        pytest.skip("the kernels run on a card, or in Triton's interpreter (TRITON_INTERPRET=1)")
+    q = _scattered(site, shape).to("cpu" if interpret else "cuda")
+    upstream = _w(*shape, seed=9).to(torch.bfloat16).float().to(q.codes.device)
+    assert vq._fused(q.codebook) is not None
+
+    def decode(fused):
+        monkeypatch.setattr(vq, "FUSED", fused)
+        q.zero_grad(set_to_none=True)
+        w = q.stored(torch.bfloat16)
+        (w.float() * upstream).sum().backward()
+        return w.detach(), {n: p.grad.clone() for n, p in q.named_parameters()}
+
+    (torch_w, torch_g), (fused_w, fused_g) = decode(False), decode(True)
+    assert fused_w.dtype == torch.bfloat16 and torch.equal(fused_w, torch_w)
+    assert torch_g.keys() == fused_g.keys() == {"codebook", "row_scales"}
+    for n in torch_g:
+        assert fused_g[n].dtype == torch.float32 and float(torch_g[n].abs().max()) > 0, n
+        torch.testing.assert_close(fused_g[n], torch_g[n], rtol=1e-5, atol=1e-6 * float(torch_g[n].abs().max()))
+
+
 def _sixteen_bit(seed=1):
     """A stacked parameter on a 16-bit grid with a table per block of rows, every code 32768 or more: kept in int16,
     each is stored as a negative number. Its tables are random. Returns it and the codes as unsigned values."""
