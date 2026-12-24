@@ -727,6 +727,93 @@ def test_a_round_the_training_side_trained_before_it_ended_is_waited_for_though_
     assert rd._wait_trained(folder, 1) is None
 
 
+class SlowSoup(Keeping):
+    """A Keeping trainer whose soup takes `delay` seconds, as a real trainer's does (three adapters read, averaged)."""
+
+    def __init__(self, delay):
+        super().__init__()
+        self.delay = delay
+
+    def soup(self, sources, weights, out, *, form="exact"):
+        time.sleep(self.delay)
+        return super().soup(sources, weights, out, form=form)
+
+
+def test_the_soup_comes_after_the_sampling_sides_stop_and_wait_soup_waits_for_it(tmp_path):
+    """The training side soups once its last round is trained, after the sampling side has ended after all its rounds
+    and STOPped the run. `Folder.wait` ends at that STOP, before the soup is there; `Folder.wait_soup` waits on and
+    gives soup.json's record."""
+    folder = rd.Folder(tmp_path / "r", poll=0.01, timeout=30)
+    ro, got = scripted_rollouts(tmp_path, folder), {}
+
+    def sampling():
+        ro.run(3)
+        got["stopped"] = folder.stopped
+        got["wait"] = folder.wait(folder.root / "soup" / "soup.json")
+        got["soup"] = folder.wait_soup()
+
+    thread = threading.Thread(target=sampling, daemon=True)
+    thread.start()
+    rd.train_rounds(folder, SlowSoup(1.0), rounds=3, lr=0.1, soup_every=1, log=lambda _: None)
+    thread.join(timeout=30)
+    assert not thread.is_alive() and ended_after_their_rounds(folder)
+    assert got["stopped"] and got["wait"] is None  # its own STOP, and no soup yet: what `wait` gives
+    soup = json.loads((folder.root / "soup" / "soup.json").read_text(encoding="utf-8"))
+    assert got["soup"] == soup and soup["rounds"] == [2, 1, 0] and (folder.root / "soup" / "adapter").is_dir()
+
+
+def test_the_soup_is_waited_for_until_the_training_side_writes_it_or_ends_without_it(tmp_path):
+    """`Folder.wait_soup`: a STOP alone never ends it. A training side that ended after all its rounds wrote its soup
+    first; another host may see the soup after ENDED.training (two folders, refreshed apart), so the wait goes on for
+    it, up to the folder's timeout. Any other end, a FAILED, or training settings that ask for no soup end it at once:
+    None."""
+    def run_folder(name, soup_every=1, timeout=60.0):
+        f = rd.Folder(tmp_path / name, poll=0.01, timeout=timeout)
+        rd._write_json(f.init / "run.json", {"schema": rd.RUN_SCHEMA, "training": {"soup_every": soup_every}})
+        return f
+
+    folder = run_folder("late", timeout=5)
+    folder.mark_ended("training", "rounds", trained=3)
+    folder.stop()
+    late = threading.Timer(0.3, rd._write_json, (folder.root / "soup" / "soup.json", {"rounds": [2, 1, 0]}))
+    t0 = time.monotonic()
+    late.start()
+    assert folder.wait_soup() == {"rounds": [2, 1, 0]} and time.monotonic() - t0 >= 0.3
+    never = run_folder("never", timeout=0.2)
+    never.mark_ended("training", "rounds", trained=3)
+    never.stop()
+    with pytest.raises(TimeoutError, match=r"though the training side ended after all its rounds \(ENDED.training\)"):
+        never.wait_soup()
+    for how in ("stopped", "refused", "failed", "lost"):
+        f = run_folder(how)
+        f.mark_ended("training", how)
+        f.stop()
+        t0 = time.monotonic()
+        assert f.wait_soup() is None and time.monotonic() - t0 < 1
+    died = run_folder("died")
+    died.fail("training", RuntimeError("the device went away"))
+    assert died.wait_soup() is None
+    unasked = run_folder("unasked", soup_every=None)
+    unasked.stop()
+    assert unasked.wait_soup() is None
+
+
+def test_a_training_side_killed_while_it_soups_is_marked_lost_and_the_soup_wait_ends(tmp_path):
+    """A training side killed without a word while it soups writes no soup and no ENDED.training, and no heartbeat
+    thread of the sampling side looks at it any more (that side has ended). `Folder.wait_soup` finds it lost once its
+    heartbeat has not changed for the folder's `stale` seconds, marks it so, and ends: None, long before the timeout."""
+    folder = rd.Folder(tmp_path / "r", poll=0.01, timeout=20, stale=1)
+    rd._write_json(folder.init / "run.json", {"schema": rd.RUN_SCHEMA, "training": {"soup_every": 1}})
+    folder.stop()  # the sampling side's, as it ended after all its rounds
+    dead = stale_heartbeat(folder, "training")
+    said, t0 = [], time.monotonic()
+    assert folder.wait_soup(log=said.append) is None and time.monotonic() - t0 < 10
+    lost = folder.ended("training")
+    assert lost["ended"] == "lost" and lost["noticed_by"] == "sampling" and lost["token"] == dead["token"]
+    assert folder.alive("training") is None and not (folder.root / "soup").exists()
+    assert any(line.startswith("the training side is lost: pid 4242 on elsewhere") for line in said)
+
+
 class Resuming(Keeping):
     """A Keeping trainer that takes its saved state back (`resume`), and dies at its `die_at`-th step: once the
     round's rows are all in and rolled, before anything of the round is saved."""
