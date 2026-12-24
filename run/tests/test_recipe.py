@@ -2,6 +2,8 @@
 identified by its canonical digest. Moved from the downstream project that wrote them (their names are kept)."""
 
 import copy
+import sys
+import types
 
 import pytest
 import yaml
@@ -253,6 +255,22 @@ def test_a_kind_registered_inside_the_seam_is_gone_after_it_from_every_table_of_
     assert (rc.signal_kinds(), rc.SIGNAL_KINDS, rc.trains_on("seam_pg")) == before and before[1] is rc.SIGNAL_KINDS
     with pytest.raises(rc.RecipeError, match=r"signals\[\]\.kind must be one of"):
         rc.from_dict(data)
+
+
+def test_the_seam_puts_back_each_binding_of_the_kinds_tuple_whichever_module_the_block_rebinds(monkeypatch):
+    """Once `recipe` is split, `register_signal_kind` binds SIGNAL_KINDS anew in its own module, and the package's
+    re-export is a binding apart, older than it after a kind is registered outside any seam. The seam puts each
+    module's binding back to the tuple it held. Here a module of kilearn-run stands for the split one: it holds a later
+    tuple than the package, and the block rebinds it, as a registration made there would."""
+    split = types.ModuleType("kilearn_run.recipe._split_kinds")
+    split.SIGNAL_KINDS = held = (*rc.SIGNAL_KINDS, "earlier_pg")
+    monkeypatch.setitem(sys.modules, split.__name__, split)
+    before = rc.SIGNAL_KINDS
+    with isolated_signal_kinds():
+        rc.register_signal_kind("seam_pg", by="a-project")
+        split.SIGNAL_KINDS = (*held, "seam_pg")
+        assert rc.SIGNAL_KINDS is not before
+    assert split.SIGNAL_KINDS is held and rc.SIGNAL_KINDS is before
 
 
 def test_the_closed_set_signal_takes_its_smoothing_and_avoid_weight_and_any_signal_a_coefficient():
