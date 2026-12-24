@@ -93,6 +93,10 @@ checking anything. So a test changes what kilearn reads through a named seam in 
   `tests/test_testing_seams.py` imports every module of kilearn and fails while one binds a function of the mesh
   (exported or private) itself. What `join` keeps (`_held`) is a dict filled in place, under `restored`.
 - **A test that asserts something never runs**, by patching it to raise, also shows that the patch fires where it must.
+- **A hook replaced only to save time** (a retry's wait, a timeout) is checked by what it was asked for, or by a bound
+  on the test's time well clear of the real wait. A patch that reaches nothing would otherwise pass, only slower.
+  kilearn-run's `backoff` fixture records the waits `kilearn_run.serve` asks for between tries
+  (`patched(serve, _sleep=...)`), and the tests that retry assert them.
 
 kilearn-run's environments and kilearn-cloud's providers have registry seams of their own too:
 `kilearn_run.testing.isolated_environments` and `kilearn_cloud.testing.isolated_providers`. kilearn-cloud does not

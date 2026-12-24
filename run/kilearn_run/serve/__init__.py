@@ -252,7 +252,7 @@ SAMPLING_KEYS = ("temperature", "top_p", "top_k", "min_p", "presence_penalty", "
                  "repetition_penalty", "seed", "max_tokens")
 RETRIED = (429, 500, 502, 503, 504)
 USER_AGENT = "kilearn-run"
-_sleep = time.sleep  # tests replace it
+_sleep = time.sleep  # tests patch it with `patched(serve, ...)`, which reaches only the modules of this package
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
