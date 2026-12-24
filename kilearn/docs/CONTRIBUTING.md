@@ -126,3 +126,9 @@ there with `kilearn_records`, so that the write does not depend on the redirect.
 at the end of the run (`tools/records_guard.py`): a test that writes, changes or deletes anything there fails at its
 tear-down, naming what it touched, and the run fails too. What the folder held when the run started (your own edits,
 committed or not) fails nothing.
+
+A value kilearn binds anew as it runs, such as what `kilearn.contributions` has loaded (`_LOADED`, bound when a load
+ends), is patched in the module that binds and reads it. A copy bound in another module, such as a re-export after a
+split, keeps the value it was imported with: once anything has loaded, `patched` on the package would take that copy
+for the one to replace and leave the loader's alone. `tests/test_contributions.py`'s `installed` finds the loader
+through `contributions.loaded`.
