@@ -11,6 +11,7 @@ from safetensors.torch import load_file, save_file
 
 from kilearn import checkpoint as ck, fingerprint as fp, manifest as mf, model as km, params as kp, onboard
 from kilearn.cli import check_engine
+from kilearn.testing import patched
 
 pytestmark = pytest.mark.t0
 
@@ -77,7 +78,7 @@ def test_engine_checker_consumes_recorded_inputs_and_precision(model, tmp_path, 
     assert list(result.shape) == descriptor["shape"]
 
 
-def test_fingerprint_consumer_uses_verified_probe_snapshot(model, tmp_path, monkeypatch):
+def test_fingerprint_consumer_uses_verified_probe_snapshot(model, tmp_path):
     descriptor = fp.write(model, tmp_path)
     expected = fp.probes(model.config.vocab_size)
     original = fp.load_file
@@ -95,8 +96,12 @@ def test_fingerprint_consumer_uses_verified_probe_snapshot(model, tmp_path, monk
             replacement.replace(path)
         return tensors
 
-    monkeypatch.setattr(fp, "load_file", replace_after_read)
-    assert torch.equal(fp.probe_ids(tmp_path, descriptor), expected)
+    with patched(fp, load_file=replace_after_read):
+        ids = fp.probe_ids(tmp_path, descriptor)
+    # the spy was fingerprint's read, and it replaced the file that read verified: a patch that reached no reader would
+    # leave the file as written, and the ids would match without checking anything
+    assert changed and load_file(str(tmp_path / fp.FILE))["probe_ids"][0, 0] == expected[0, 0] + 1
+    assert torch.equal(ids, expected)
 
 
 def test_model_identity_is_stable_after_hf_config_serialization_but_sensitive_to_behavior(model, tmp_path):
