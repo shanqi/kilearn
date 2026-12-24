@@ -1,6 +1,7 @@
 """Fixtures the tests share: kilearn's tiny model as an artifact, its word-level tokenizer, support records for the tiny
-architecture gated here, an admission through them (admission is the caller's, `prepare(admit=)`), and the site the
-tests run as, whose admission a runner or a rollout trainer gets through `kilearn_run.site`."""
+architecture gated here, an admission through them (admission is the caller's, `prepare(admit=)`), the site the tests
+run as, whose admission a runner or a rollout trainer gets through `kilearn_run.site`, and the waits a call to a server
+asked for before trying again."""
 
 from __future__ import annotations
 
@@ -14,9 +15,9 @@ from kilearn import checkpoint as ck
 from kilearn import model as km
 from kilearn import onboard
 from kilearn.codec import Codec
-from kilearn.testing import tiny_config, word_level_tokenizer
+from kilearn.testing import patched, tiny_config, word_level_tokenizer
 
-from kilearn_run import site, testing
+from kilearn_run import serve, site, testing
 
 
 # The records guard (tools/records_guard.py), as kilearn's tests register it: for a run of this suite alone.
@@ -77,6 +78,16 @@ def site_of_the_tests(tiny_records):
     site.register(site.Site(name="kilearn-run-tests", admission=functools.partial(_admission, records=tiny_records)))
     yield site.current()
     site._SITE[:] = held
+
+
+@pytest.fixture
+def backoff():
+    """The waits a call to a server asked for before each try again (`kilearn_run.serve`'s backoff), in order, with
+    nothing slept. A test that retries asserts them: were the patch to stop reaching the backoff, the test would
+    otherwise pass, only seconds slower."""
+    waits: list[float] = []
+    with patched(serve, _sleep=waits.append):
+        yield waits
 
 
 @pytest.fixture

@@ -10,7 +10,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-import kilearn_run.serve as serve
 from kilearn_run.serve import Call, Policy
 from kilearn_run.serve.relay import Failure, Relay, Route, sse
 from kilearn_run.serve.scripted import Script
@@ -52,8 +51,7 @@ class _Upstream(BaseHTTPRequestHandler):
 
 
 @pytest.fixture
-def upstream(monkeypatch):
-    monkeypatch.setattr(serve, "_sleep", lambda s: None)
+def upstream(backoff):
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Upstream)
     httpd.state = {"got": [], "fail": 0, "tool": False, "status": 503}
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
@@ -177,14 +175,16 @@ def test_other_paths_go_to_the_upstream_as_they_are(upstream):
         assert _post(relay, {}, path="/other")[0] == 404
 
 
-def test_a_failing_server_is_tried_again_then_answered_502_and_kept(upstream):
+def test_a_failing_server_is_tried_again_then_answered_502_and_kept(upstream, backoff):
     st, policy = upstream
     st["fail"] = 2
     with Relay(lambda r: Route(target=policy, failure="no model"), retries=2) as relay:
         assert _post(relay, {"messages": []})[0] == 200 and len(st["got"]) == 3
+        assert backoff == [1.5, 3.0]
         st["fail"] = 5
         status, _, data = _post(relay, {"messages": []})
         assert status == 502 and json.loads(data) == {"error": {"message": "no model"}}
+        assert backoff == [1.5, 3.0, 1.5, 3.0]
         assert len(relay.exchanges) == 1 and relay.errors == []
         failure, = relay.failures
         assert failure == Failure(role="policy", kind="http", status=503, message=failure.message, body="busy",

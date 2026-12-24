@@ -101,8 +101,7 @@ class _Server(BaseHTTPRequestHandler):
 
 
 @pytest.fixture
-def servers(monkeypatch):
-    monkeypatch.setattr(serve, "_sleep", lambda s: None)
+def servers(backoff):
     out = []
     for _ in range(2):
         httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Server)
@@ -131,7 +130,7 @@ def test_a_streamed_call_asks_for_events_and_records_the_same_call(servers):
     assert st["got"][2][2]["stream"] is False and "stream_options" not in st["got"][2][2]
 
 
-def test_a_call_says_who_it_is_and_a_failure_says_how_it_failed(servers):
+def test_a_call_says_who_it_is_and_a_failure_says_how_it_failed(servers, backoff):
     (st, root), _ = servers
     policy = Policy(base_url=root + "/v1", model="p", api_key="k")
     complete(policy, {"messages": []}, trains=False, capture=False)
@@ -146,6 +145,7 @@ def test_a_call_says_who_it_is_and_a_failure_says_how_it_failed(servers):
     with pytest.raises(ServeError) as failed:
         complete(policy, {"messages": []}, trains=False, capture=False, retries=2)
     assert failed.value.status == 503 and len(st["got"]) == 5
+    assert backoff == [1.5, 3.0]  # before each try again, none before the refusal
     st["status"], st["reply"] = 200, {"choices": []}
     with pytest.raises(ServeError) as failed:
         complete(policy, {"messages": []}, trains=False, capture=False)
@@ -153,6 +153,18 @@ def test_a_call_says_who_it_is_and_a_failure_says_how_it_failed(servers):
     with pytest.raises(ServeError) as failed:
         complete(Policy(base_url="http://127.0.0.1:9/v1", model="p"), {"messages": []}, trains=False, capture=False)
     assert (failed.value.kind, failed.value.status) == ("connection", None)
+
+
+def test_a_call_tried_again_waits_twice_as_long_each_time_and_never_more_than_12_s(servers, backoff):
+    (st, root), _ = servers
+    with pytest.raises(ServeError) as failed:
+        complete(Policy(base_url="http://127.0.0.1:9/v1", model="p"), {"messages": []}, trains=False, capture=False,
+                 retries=1)
+    assert failed.value.kind == "connection" and backoff == [1.5]  # no answer waits as a busy server does
+    st["status"] = 503
+    with pytest.raises(ServeError):
+        complete(Policy(base_url=root + "/v1", model="p"), {"messages": []}, trains=False, capture=False, retries=5)
+    assert len(st["got"]) == 6 and backoff[1:] == [1.5, 3.0, 6.0, 12.0, 12.0]
 
 
 def test_a_redirect_is_not_followed_so_the_key_stays_with_the_server_it_was_meant_for(servers):
