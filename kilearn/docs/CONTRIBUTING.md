@@ -113,11 +113,13 @@ A test replaces how kilearn-run builds a backend with `patched(kilearn_run.devic
 modules import `backend_for` inside the function that calls it (`from kilearn_run.device import backend_for`), never
 at import, so the patch reaches every reader: `tests/test_testing_seams.py` imports every module of kilearn-run too, and
 fails while one binds a function of `kilearn_run.device` itself. Its types (`Backend`, `Session`) may be imported for
-annotations.
+annotations. A hook of a module directly under `kilearn_run` is patched on that module, as onboard's is:
+`patched(site, admit_for=...)`.
 
 `monkeypatch.setitem` on a registry's own dict reaches every reader already, and so does a setting read through its
 package when it is used (`w2.DENSE_BLOCK`). What belongs to the process (`sys.argv`, `sys.path`, `torch.load`) is
-patched as before. Older tests that patch module globals are converted as their files are next touched.
+patched as before. Older tests that patch module globals are converted as their files are next touched. A stub that
+the test's path no longer reaches (the test still passes with the real function made to raise) is removed instead.
 
 A registry that another package fills when it is imported (kilearn-run's pair and soft signals, in `kilearn.spec`'s
 tables) is cut down to kilearn's own entries in place, inside `restored`, never rebound to filtered copies:
