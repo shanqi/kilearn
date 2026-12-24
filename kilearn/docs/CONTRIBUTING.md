@@ -114,7 +114,9 @@ modules import `backend_for` inside the function that calls it (`from kilearn_ru
 at import, so the patch reaches every reader: `tests/test_testing_seams.py` imports every module of kilearn-run too, and
 fails while one binds a function of `kilearn_run.device` itself. Its types (`Backend`, `Session`) may be imported for
 annotations. A hook of a module directly under `kilearn_run` is patched on that module, as onboard's is:
-`patched(site, admit_for=...)`.
+`patched(site, admit_for=...)`, `patched(site, environment=...)`. kilearn-run's modules read the site through it when
+they call it (`from kilearn_run import site`, then `site.environment()`), and the same test fails while one binds a
+function of `kilearn_run.site` itself.
 
 `monkeypatch.setitem` on a registry's own dict reaches every reader already, and so does a setting read through its
 package when it is used (`w2.DENSE_BLOCK`). What belongs to the process (`sys.argv`, `sys.path`, `torch.load`) is
