@@ -308,14 +308,18 @@ class GroupSampler:
     def settings(self) -> dict[str, Any]:
         """What this sampler was built with, as plain data (a rounds folder's init/run.json): the environment's name,
         the group rule, the curriculum's settings where it has them; no path. "window" only where it draws in one: a
-        run recorded before the window existed has none, and resumes with a sampler that draws in waves."""
+        run recorded before the window existed has none, and resumes with a sampler that draws in waves.
+        "env_settings" only where the environment has `settings()` (a dispatch's routing, `envs.dispatch`): a run on
+        an environment without one records none, as before."""
         curriculum = getattr(self.curriculum, "settings", None)
+        env_settings = getattr(self.env, "settings", None)
         return {"env": getattr(self.env, "NAME", None), "group_size": self.k, "groups": self.groups,
                 "max_draws": self.max_draws, "infra_retries": self.infra_retries, "workers": self.workers,
                 "seed": self.seed, "signal": described(self.signal), "max_len": self.max_len, "routing": self.routing,
                 "routing_left_out": self.routing_left_out, "policy_failure_reward": self._failing,
                 "curriculum": curriculum() if callable(curriculum) else described(type(self.curriculum)),
-                **({"window": {"ahead": self.ahead}} if self.window else {})}
+                **({"window": {"ahead": self.ahead}} if self.window else {}),
+                **({"env_settings": env_settings()} if callable(env_settings) else {})}
 
     # -- one try
 

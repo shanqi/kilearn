@@ -6,17 +6,24 @@ case whose `when(task)` is true, else on `default`, and asks that same environme
 try's outcome and its grade. A runner that takes one environment (`evals.env_probe.score`, `rl.groups`) then plays a
 mixed suite in one run, each try classified and graded as its own environment would.
 
-A case may change how its tasks are played. `sampling` is laid over the policy's sampling: a key the case names
-replaces the policy's whole value (a nested mapping is replaced, not merged). `max_timeout` caps the policy's timeout
-(a lower one is kept). Every other task is played under the policy as given.
+A case may change how its tasks are played. `unset` names keys of the policy's sampling the case drops, and
+`sampling` is then laid over what is left: a key the case names replaces the policy's whole value (a nested mapping is
+replaced, not merged). So a case can play its tasks without a setting the policy carries for the others (a chat
+template switch, say) rather than only change it. `max_timeout` caps the policy's timeout (a lower one is kept). Every
+other task is played under the policy as given.
 
 `when` is code, so a run's settings say nothing of it: `describe(tasks)` is the routing as JSON (each case's
-environment, sampling and cap, and the ids of the tasks it takes), for a downstream project to record with the run and
-compare before it reuses one. `when` is asked again at every lookup, so it gives the same answer for a task every time.
+environment, sampling, unset keys and cap, and the ids of the tasks it takes), for a downstream project to record with
+the run and compare before it reuses one; `settings()` is the same routing without the task ids, which an RL run
+records (`rl.groups.GroupSampler.settings`) so that a resume under another routing is refused. `when` is asked again
+at every lookup, so it gives the same answer for a task every time.
 
 A dispatch has the required names (`NAME`, `tasks`, `task_key`, `task_family`, `run`, `grade`), `outcome` (the playing
 environment's, else the default rule: `envs.outcome`) and `preflight` (each environment's that has one, once). It has
-none of the other optional names: a curriculum's `evolve`, or the verifier's controls, use each environment on its own.
+`task_to_json` and `task_from_json` when every environment it plays on has them: a task is written by the environment
+that plays it, with that environment's NAME, and read back by the first environment of that NAME (the default first,
+then the cases in order). It has none of the other optional names: a curriculum's `evolve`, or the verifier's
+controls, use each environment on its own.
 """
 
 from __future__ import annotations
@@ -35,13 +42,14 @@ __all__ = ["Case", "Dispatch"]
 
 @dataclass(frozen=True)
 class Case:
-    """The tasks `when` is true for, played on `env` under the policy with `sampling` laid over its sampling and its
-    timeout at most `max_timeout` seconds (None: the policy's)."""
+    """The tasks `when` is true for, played on `env` under the policy without the sampling keys named in `unset`,
+    with `sampling` laid over what is left, and its timeout at most `max_timeout` seconds (None: the policy's)."""
 
     env: Environment
     when: Callable[[Any], bool]
     sampling: Mapping[str, Any] = field(default_factory=dict)
     max_timeout: float | None = None
+    unset: Sequence[str] = ()
 
     def __post_init__(self) -> None:
         if not callable(self.when):
@@ -50,11 +58,22 @@ class Case:
             raise TypeError(f"a case's `sampling` is a mapping, got {type(self.sampling).__name__}")
         if self.max_timeout is not None and not float(self.max_timeout) > 0:
             raise ValueError(f"a case's `max_timeout` is a positive number of seconds, got {self.max_timeout!r}")
+        if isinstance(self.unset, str) or not all(isinstance(key, str) for key in self.unset):
+            raise TypeError(f"a case's `unset` is a sequence of sampling keys, got {self.unset!r}")
+        object.__setattr__(self, "unset", tuple(dict.fromkeys(self.unset)))
+        if both := sorted(set(self.unset) & set(self.sampling)):
+            raise ValueError(f"a case sets or unsets a sampling key, not both: {', '.join(both)}")
 
     def policy(self, policy: Policy) -> Policy:
         """`policy` as this case plays its tasks."""
         timeout = policy.timeout if self.max_timeout is None else min(float(policy.timeout), float(self.max_timeout))
-        return dataclasses.replace(policy, sampling={**policy.sampling, **self.sampling}, timeout=timeout)
+        kept = {key: value for key, value in policy.sampling.items() if key not in self.unset}
+        return dataclasses.replace(policy, sampling={**kept, **self.sampling}, timeout=timeout)
+
+    def routing(self) -> dict[str, Any]:
+        """This case's routing as JSON: its environment's NAME, sampling and cap, and the keys it unsets where any."""
+        return {"env": self.env.NAME, "sampling": dict(self.sampling), "max_timeout": self.max_timeout,
+                **({"unset": list(self.unset)} if self.unset else {})}
 
 
 @dataclass(frozen=True)
@@ -123,8 +142,43 @@ class Dispatch:
 
     def describe(self, tasks: Sequence[Any] = ()) -> dict[str, Any]:
         """The routing as JSON: this dispatch's NAME, the default environment's, and each case's environment, sampling,
-        timeout cap and the ids of `tasks` it takes (sorted)."""
+        timeout cap, unset keys (where it has any) and the ids of `tasks` it takes (sorted)."""
         return {"name": self.NAME, "default": self.default.NAME,
-                "cases": [{"env": case.env.NAME, "sampling": dict(case.sampling), "max_timeout": case.max_timeout,
-                           "tasks": sorted(task.id for task in tasks if self.case(task) is case)}
+                "cases": [{**case.routing(), "tasks": sorted(task.id for task in tasks if self.case(task) is case)}
                           for case in self.cases]}
+
+    def settings(self) -> dict[str, Any]:
+        """The routing as plain data, without task ids (a rounds folder's init/run.json, through the sampler's
+        settings): `describe()` less each case's "tasks"."""
+        return {"name": self.NAME, "default": self.default.NAME, "cases": [case.routing() for case in self.cases]}
+
+    def _environments(self) -> list[Any]:
+        return [self.default, *(case.env for case in self.cases)]
+
+    def _codec(self, name: str) -> Callable[..., Any]:
+        """Each environment's `name` method, the default's first; AttributeError when one of them has none, so that
+        `getattr(dispatch, "task_to_json", None)` is None then, as for an environment without the pair."""
+        found = [getattr(env, name, None) for env in self._environments()]
+        if not all(callable(method) for method in found):
+            raise AttributeError(f"{name}: not every environment of this dispatch has one")
+        return getattr(self, f"_{name}")
+
+    @property
+    def task_to_json(self) -> Callable[[Any], dict[str, Any]]:
+        """A task as JSON, written by the environment that plays it (only while every environment has the pair)."""
+        return self._codec("task_to_json")
+
+    @property
+    def task_from_json(self) -> Callable[[Mapping[str, Any]], Any]:
+        """A task written by `task_to_json`, read by the first environment of the NAME it was written with."""
+        return self._codec("task_from_json")
+
+    def _task_to_json(self, task: Any) -> dict[str, Any]:
+        env = self.env(task)
+        return {"env": env.NAME, "task": env.task_to_json(task)}
+
+    def _task_from_json(self, data: Mapping[str, Any]) -> Any:
+        env = next((env for env in self._environments() if env.NAME == data.get("env")), None)
+        if env is None:
+            raise ValueError(f"a task written by environment {data.get('env')!r}, which this dispatch does not play on")
+        return env.task_from_json(data["task"])
