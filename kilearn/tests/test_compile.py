@@ -18,6 +18,7 @@ from kilearn import manifest as mf
 from kilearn import model as km
 from kilearn import params as kp
 from kilearn import records as kr
+from kilearn import scoring
 from kilearn import signals as ks
 from kilearn import spec
 from kilearn.codec import Codec, Turn
@@ -421,7 +422,7 @@ def test_packing_fills_rows_with_whole_examples_and_pads_into_its_own_segment(qw
     starts = (segments[1:] != segments[:-1]).nonzero().flatten() + 1
     assert not batch.loss_mask[0][starts - 1].any()
     assert set(batch.fields["adapter_id"][0][batch.loss_mask[0]].tolist()) == {2}
-    loop.segment_inputs(batch.fields["segment_ids"])  # contiguous, as the loop requires
+    scoring.segment_inputs(batch.fields["segment_ids"])  # contiguous, as the loop requires
     # the shorter row is padded, and its padding is a segment of its own: no example's segment reaches into it
     padded = [i for i in range(2) if batch.fields["segment_ids"][i, -1] not in set(batch.fields["segment_ids"][i][batch.loss_mask[i]].tolist())]
     assert padded and all(batch.fields["segment_ids"][i, -1] == batch.fields["segment_ids"][i].max() for i in padded)

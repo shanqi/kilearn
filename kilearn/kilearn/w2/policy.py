@@ -64,6 +64,7 @@ from kilearn import model as km
 from kilearn import onboard
 from kilearn import params as kp
 from kilearn import rollout as kr
+from kilearn import scoring
 from kilearn import signals as ks
 from kilearn import teacher as kt
 from kilearn import w2
@@ -650,7 +651,7 @@ def _logits(model: nn.Module, precision: str, batch: ks.Batch) -> torch.Tensor:
     """The model's logits for a batch, in evaluation mode under its own precision contract."""
     with km.in_mode(model, training=False), kp.compute(precision, model, onboard.fp32_modules(model, precision),
                                                        onboard.lowered(model, precision)):
-        return loop._logits(model, batch)
+        return scoring._logits(model, batch)
 
 
 # A row longer than READ_WHOLE positions is read with the vocabulary's logits held READ_SLICE positions at a time: four
