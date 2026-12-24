@@ -5,6 +5,7 @@ import torch
 from torch.nn.modules.module import register_module_module_registration_hook
 
 from kilearn import adapters as ka, checkpoint as ck, fingerprint as fp, model as km
+from kilearn.testing import patched
 
 pytestmark = pytest.mark.t0
 TARGETS = ("q_proj", "v_proj")
@@ -140,7 +141,7 @@ def test_bank_export_rolls_back_late_registration_failure_without_publishing(con
     assert destination.is_dir()
 
 
-def test_bank_export_late_artifact_failure_preserves_modes_rng_objects_and_allows_retry(config, tmp_path, monkeypatch):
+def test_bank_export_late_artifact_failure_preserves_modes_rng_objects_and_allows_retry(config, tmp_path):
     model = km.build(config, seed=0)
     manifest = ck.save(model, tmp_path / "base", precision="fp32")
     _choice("bank").apply(model)
@@ -158,8 +159,7 @@ def test_bank_export_late_artifact_failure_preserves_modes_rng_objects_and_allow
         torch.rand(1)
         raise RuntimeError("late artifact failure")
 
-    with monkeypatch.context() as patch:
-        patch.setattr(fp, "write", fail_after_fingerprint)
+    with patched(fp, write=fail_after_fingerprint):
         with pytest.raises(RuntimeError, match="late artifact failure"):
             ka.export(model, 2, destination, base_manifest=manifest, precision="fp32")
     assert reached_fingerprint

@@ -91,7 +91,9 @@ checking anything. So a test changes what kilearn reads through a named seam in 
   module is split into a package, and a copy that another loaded kilearn module binds is refused by name, where
   `patched(kilearn, ...)` would refuse no copy, and would be refused itself once any kilearn module bound something
   else under the name. The test checks what the patch changed (what a spy was asked, the slices a smaller bound cut,
-  the pins a refusal names), so that a patch that reaches no reader fails it.
+  the pins a refusal names), so that a patch that reaches no reader fails it. A name the module imports rather than
+  defines (`patched(fp, load_file=...)`, safetensors') is never refused as a copy, so that check is all that catches a
+  reader binding it elsewhere.
 - **A registry**: its own seam puts it back in place after the block (`kilearn_records`, `isolated_onboarding`,
   `isolated_contracts`; kilearn-run's `isolated_signal_kinds`).
 - **The mesh** (`kilearn.mesh`): a test that plays a rank replaces what it reads of the mesh with `patched(kmesh,
