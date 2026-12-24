@@ -467,8 +467,10 @@ module kilearn.w2
   decode: def kilearn.w2.codec.decode(packed: 'Packed') -> 'torch.Tensor'
   dense_weight: def kilearn.w2.convert.dense_weight(module: 'W2Linear', on: 'str | torch.device | None' = None) -> 'torch.Tensor'
   export: def kilearn.w2.convert.export(module: 'W2Linear') -> 'Packed'
+  factors: def kilearn.w2.rotation.factors(angles: 'torch.Tensor', block: 'int') -> 'torch.Tensor'
   fix_rotation: def kilearn.w2.training.fix_rotation(model: 'nn.Module') -> 'int'
   fix_signs: def kilearn.w2.training.fix_signs(model: 'nn.Module') -> 'int'
+  fuse: def kilearn.w2.training.fuse(model: 'nn.Module') -> 'int'
   hold_rotation: def kilearn.w2.training.hold_rotation(model: 'nn.Module', product: 'str' = 'fp32') -> 'int'
   install: def kilearn.w2.convert.install(model: 'nn.Module', names: 'Sequence[str]', scheme: 'Scheme', *, seed: 'int' = 0, signs: 'Mapping[int, torch.Tensor] | None' = None, offsets: 'str' = 'zero') -> 'tuple[str, ...]'
   latent_names: def kilearn.w2.training.latent_names(model: 'nn.Module') -> 'tuple[str, ...]'
@@ -493,6 +495,7 @@ module kilearn.w2
   to_plain: def kilearn.w2.convert.to_plain(model: 'nn.Module', on: 'str | torch.device | None' = None) -> 'tuple[str, ...]'
   train_rotation: def kilearn.w2.training.train_rotation(model: 'nn.Module', reading: 'str' = 'basis') -> 'tuple[str, ...]'
   train_signs: def kilearn.w2.training.train_signs(model: 'nn.Module') -> 'tuple[str, ...]'
+  unfuse: def kilearn.w2.training.unfuse(model: 'nn.Module') -> 'None'
 
 module kilearn.w2.codec
 

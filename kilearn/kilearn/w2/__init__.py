@@ -20,27 +20,29 @@ from kilearn.w2.codec import (Packed, _BYTE_SHIFTS, _LANE_SHIFTS, _QUANTA, _Rota
                               fit_scales, from_bytes, linear, live_lanes, pack_codes, pack_signs, quantize,
                               round_to_fp16, seeded_signs, signed_fwht, signed_fwht_inverse, to_bytes, unpack_codes,
                               unpack_signs, zero_extend)
-from kilearn.w2.rotation import (ANGLES, HELD_PRODUCT, HELD_ROTATION, ROTATION_PRODUCTS, SHARED_ANGLES, SIGN_BOUND,
-                                 _Reflect, _Turn, _TurnStaged, _angles_mark, _butterfly, _full_fp32, _hard_flips,
-                                 _mix_stage, _rebased, _reflect, _sign_gradient, _staged, _staged_back, _turned,
-                                 angle_shape, butterfly)
+from kilearn.w2.rotation import (ANGLES, FACTORS, FUSED, HELD_PRODUCT, HELD_ROTATION, ROTATION_PRODUCTS, SHARED_ANGLES,
+                                 SIGN_BOUND, Factored, _FactoredTurn, _Reflect, _Turn, _TurnStaged, _angles_mark,
+                                 _butterfly, _factored, _factored_back, _full_fp32, _hard_flips, _mix_stage, _rebased,
+                                 _reflect, _sign_gradient, _staged, _staged_back, _turned, angle_shape, butterfly,
+                                 factor_split, factors)
 from kilearn.w2.hard import (_HardLinear, _LOG_RANGE, _Offset, _fast_levels, _levels, _offset_held, _offset_value,
                              _scale, hard_w2, levels, offset_value)
 from kilearn.w2.layer import W2Linear
 from kilearn.w2.training import (SHARED_SIGNS, SharedAngles, SharedSigns, _sign_latents, angle_names,
-                                 check_shared_signs, fix_rotation, fix_signs, hold_rotation, latent_names, linears,
-                                 offset_names, offsets_in_use, rebuild_rotation, release_rotation, rotation_moved,
-                                 scale_names, sign_latent_names, signs_flipped, table_latent_names, table_scale_names,
-                                 tables, train_rotation, train_signs)
+                                 check_shared_signs, fix_rotation, fix_signs, fuse, hold_rotation, latent_names,
+                                 linears, offset_names, offsets_in_use, rebuild_rotation, release_rotation,
+                                 rotation_moved, scale_names, sign_latent_names, signs_flipped, table_latent_names,
+                                 table_scale_names, tables, train_rotation, train_signs, unfuse)
 from kilearn.w2.convert import (GridEmbedding, TiedEmbedding, _lookup, _replace, _replace_tables, dense_weight, export,
                                 install, install_tables, rebuild, rebuild_tables, to_plain)
 
 __all__ = ["ANGLES", "DENSE_BLOCK", "Grid", "GridEmbedding", "OFFSETS", "Scheme", "SharedAngles", "TiedEmbedding", "V4",
            "W2Linear", "angle_names", "angle_shape", "butterfly", "check_shared_signs", "decode", "dense_weight",
-           "export", "fix_rotation", "fix_signs", "hold_rotation", "install", "latent_names", "levels", "linears",
-           "offset_names", "offset_value", "offsets_in_use", "quantize", "rebuild", "rotation_moved", "round_to_fp16",
-           "scale_names", "seeded_signs", "sign_latent_names", "signed_fwht", "signs_flipped", "table_latent_names",
-           "table_scale_names", "tables", "to_bytes", "to_plain", "train_rotation", "train_signs"]
+           "export", "factors", "fix_rotation", "fix_signs", "fuse", "hold_rotation", "install", "latent_names",
+           "levels", "linears", "offset_names", "offset_value", "offsets_in_use", "quantize", "rebuild",
+           "rotation_moved", "round_to_fp16", "scale_names", "seeded_signs", "sign_latent_names", "signed_fwht",
+           "signs_flipped", "table_latent_names", "table_scale_names", "tables", "to_bytes", "to_plain",
+           "train_rotation", "train_signs", "unfuse"]
 
 
 # Up to this width a trained block's rotation is one matrix product (`_Turn`, `_turned`); wider blocks go stage by

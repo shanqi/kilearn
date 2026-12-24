@@ -10,8 +10,9 @@ from torch import nn
 
 from kilearn.w2.grid import GRIDS, OFFSETS, Scheme
 from kilearn.w2.codec import _Rotate, _value, fit_offsets, fit_scales, live_lanes, quantize, signed_fwht
-from kilearn.w2.rotation import (ANGLES, HELD_PRODUCT, HELD_ROTATION, _Reflect, _Turn, _TurnStaged, _angles_mark,
-                                 _butterfly, _hard_flips, _rebased, _reflect, _turned)
+from kilearn.w2.rotation import (ANGLES, FACTORS, FUSED, HELD_PRODUCT, HELD_ROTATION, Factored, _FactoredTurn, _Reflect,
+                                 _Turn, _TurnStaged, _angles_mark, _butterfly, _hard_flips, _rebased, _reflect,
+                                 _stored_factors, _turned, factors)
 from kilearn.w2.hard import _HardLinear, _LOG_RANGE, _Offset, _fast_levels, _levels, _offset_value, _scale
 
 __all__: list[str] = []
@@ -199,15 +200,22 @@ class W2Linear(nn.Module):
         trained, reading = self.trained_angles()
         if reading != "basis":
             return None, False
+        if matrix is None and self.__dict__.get(FUSED) and bool(trained.detach().any()):
+            matrix = self._factors(trained)  # read outside a forward (`_turn_now`): the forward's own way
+        stored = self._buffers.get("w2_angles")
+        moved = bool((trained.detach() != (0.0 if stored is None else stored)).any())
+        if matrix is not None and matrix.dim() == 1:  # a fused linear's factors (`fuse`): the forward made them
+            return matrix, moved
         if self.block <= self.scheme.products_to:
             return self._turn_matrix(matrix)
-        stored = self._buffers.get("w2_angles")
-        return trained, bool((trained.detach() != (0.0 if stored is None else stored)).any())
+        return trained, moved
 
     @torch.no_grad()
     def _turn_value(self, turn: torch.Tensor):
-        """`_turn`'s first result as what `_rebased` takes, a value: the matrix, or for a wide block the pair
-        (stored angles or None, angles in use)."""
+        """`_turn`'s first result as what `_rebased` takes, a value: the matrix, for a wide block the pair
+        (stored angles or None, angles in use), or on a fused linear the two rotations' factors (`Factored`)."""
+        if turn.dim() == 1:
+            return Factored(_stored_factors(self._buffers.get("w2_angles"), self.block, turn.device), turn.detach().clone())
         if self.block <= self.scheme.products_to:
             return turn.detach().clone()
         return self._buffers.get("w2_angles"), turn.detach().clone()
@@ -377,6 +385,11 @@ class W2Linear(nn.Module):
                 # The Hadamard matrix and no gradient for it — no angles, or angles held at their start, as before
                 # a run's window opens: the fixed rotation's own pass, which keeps nothing.
                 x = _Rotate.apply(x.float(), signs, self.block, False)
+            elif self.__dict__.get(FUSED) and not hadamard:
+                # A fused linear (`fuse`) whose angles have moved: the rotation as its two factors, here and for
+                # the master. At the Hadamard matrix it takes the matrix's pass, whose values are the transform's.
+                matrix, box = self._factors(angles), ({} if learn else None)
+                x = _FactoredTurn.apply(x, signs, matrix, self.block, box)
             elif self.block <= self.scheme.products_to:
                 matrix, box = _butterfly(angles, self.block), ({} if learn else None)
                 x = _Turn.apply(x, signs, matrix, self.block, hadamard, box)
@@ -388,6 +401,16 @@ class W2Linear(nn.Module):
         offset = self._parameters.get("w2_offset")
         return _HardLinear.apply(x.to(compute), self.weight, self.w2_rho, self.bias, latent, turn, offset, flips, moved,
                                  box, self)
+
+    def _factors(self, angles: torch.Tensor) -> torch.Tensor:
+        """The factors of the rotation by `angles` (`factors`), in their graph: the ones `fuse`'s hook made for
+        this forward of the model where they are still the angles' (where they were, how often written, and the
+        same grad mode), else made here."""
+        holder = self.__dict__.get("_shared_angles", self)
+        kept = holder.__dict__.get(FACTORS, {}).get(self.width)
+        if kept is not None and kept[0] == (_angles_mark(angles), torch.is_grad_enabled()):
+            return kept[1]
+        return factors(angles, self.block)
 
     def _read(self, x: torch.Tensor, signs: torch.Tensor, compute: torch.dtype, matrix: torch.Tensor, turn, moved: bool):
         """A reader's forward (`hold_rotation`), from the padded activation: the block's rotation as one product

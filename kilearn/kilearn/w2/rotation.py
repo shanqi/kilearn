@@ -6,6 +6,8 @@ Part of `kilearn.w2`, which exports its names; this module exports none of its o
 
 from __future__ import annotations
 
+from typing import NamedTuple
+
 import torch
 
 from kilearn.w2.codec import _fwht
@@ -200,7 +202,11 @@ def _full_fp32() -> None:
 def _rebased(t: torch.Tensor, turn, block: int, *, back: bool = False) -> torch.Tensor:
     """t·T along the last dimension, block by block, or t·Tᵀ with `back`: T = B_sᵀ·B takes a tensor held in the
     basis of the stored rotation to the basis of the one in use. `turn` is T itself, for a block narrow enough
-    for a matrix, or the pair (stored angles or None, angles in use) for a wide one, taken stage by stage."""
+    for a matrix, the pair (stored angles or None, angles in use) for a wide one, taken stage by stage, or the
+    two rotations' factors (`Factored`) on a fused linear."""
+    if isinstance(turn, Factored):
+        first, second = (turn.packed, turn.stored) if back else (turn.stored, turn.packed)
+        return _factored(_factored(t, first, block, back=True), second, block)
     if isinstance(turn, torch.Tensor):
         return _turned(t, turn.T if back else turn, block)
     stored, angles = turn
@@ -263,6 +269,144 @@ def _staged_back(value: torch.Tensor, gradient: torch.Tensor, angles: torch.Tens
         _mix_stage(v, angles[k], block, stride)
         _mix_stage(g, angles[k], block, stride)
     return to_angles, g
+
+
+# --- the rotation as two factors: a fused linear's (`fuse`) --------------------------------------------------------
+#
+# A block of 2^k is cut as b = b1·b2, its index i = h·b1 + l (h < b2, l < b1). The stages of stride below b1 mix
+# coordinates of one sub-block h, each sub-block by its own angles; the stages from b1 up mix one lane l across the
+# sub-blocks. So B(θ) = L·H / √b with L block-diagonal over h (b2 matrices of b1 × b1) and H the same over l
+# (b1 matrices of b2 × b2): the product with B is two batched products of width 32 at a block of 1,024, 128
+# multiplications a coordinate in place of 2,048, every stage still in fp32. It sums a block's terms in another
+# order than the matrix or the stages do, so it agrees with both to fp32 rounding. Each unscaled stage is √2 times
+# an orthogonal mix, so L·Lᵀ = b1·I and H·Hᵀ = b2·I: the backward pass undoes a factor by its transpose and keeps
+# nothing of the forward but what the product after it keeps already.
+
+FUSED = "w2_fused"  # on a linear's instance, not in its state: see `fuse`
+FACTORS = "w2_factors"  # a forward's factors, on the holder of the angles (a linear or its SharedAngles): see `fuse`
+
+
+def factor_split(block: int) -> tuple[int, int, int]:
+    """(b1, b2, k1): a block of 2^k cut into sub-blocks of b1 = 2^k1, k1 = ⌊k/2⌋, and b2 of them."""
+    k = block.bit_length() - 1
+    return 1 << (k // 2), block >> (k // 2), k // 2
+
+
+def _stage(y: torch.Tensor, theta: torch.Tensor, stride: int) -> torch.Tensor:
+    """`_mix_stage` out of place and in the graph of the angles: one stage on the rows of `y`, one block wide."""
+    pairs = y.unflatten(-1, (-1, 2, stride))
+    a, b = pairs[..., 0, :], pairs[..., 1, :]
+    theta = theta.view(-1, stride)
+    cos, sin = theta.cos(), theta.sin()
+    p, m = cos + sin, cos - sin
+    return torch.stack((p * a + m * b, m * a - p * b), dim=-2).flatten(-3)
+
+
+def factors(angles: torch.Tensor, block: int) -> torch.Tensor:
+    """The two factors of `butterfly(angles, block)`, unscaled, packed in one vector: L [b2, b1, b1] (L[h] the
+    first k1 stages on sub-block h, a row vector on its left) then H [b1, b2, b2] (H[l] the other stages on lane
+    l). Made by the stages themselves on rows of the identity, so a zero angle is an exact (a + b, a − b) as in
+    every other form; differentiable, in the dtype of `angles`."""
+    if tuple(angles.shape) != angle_shape(block):
+        raise ValueError(f"a block of {block} takes angles {list(angle_shape(block))}, got {list(angles.shape)}")
+    b1, b2, k1 = factor_split(block)
+    with torch.autocast(angles.device.type, enabled=False):
+        low = torch.eye(b1, dtype=angles.dtype, device=angles.device).repeat(1, b2)  # [r, h·b1 + l] = δ(l, r)
+        for k in range(k1):
+            low = _stage(low, angles[k], 1 << k)
+        high = torch.eye(b2, dtype=angles.dtype, device=angles.device).repeat_interleave(b1, dim=1)  # δ(h, r)
+        for k in range(k1, len(angles)):
+            high = _stage(high, angles[k], 1 << k)
+        return torch.cat((low.view(b1, b2, b1).transpose(0, 1).flatten(), high.view(b2, b2, b1).permute(2, 0, 1).flatten()))
+
+
+def _unpacked(packed: torch.Tensor, block: int) -> tuple[torch.Tensor, torch.Tensor, int, int]:
+    b1, b2, _ = factor_split(block)
+    return packed[: b2 * b1 * b1].view(b2, b1, b1), packed[b2 * b1 * b1:].view(b1, b2, b2), b1, b2
+
+
+def _factored(t: torch.Tensor, packed: torch.Tensor, block: int, *, back: bool = False) -> torch.Tensor:
+    """t·B along the last dimension, block by block, or t·Bᵀ with `back`, B the rotation whose factors are
+    `packed` (`factors`). fp32 under any compute contract; no graph of its own (the callers' backward passes
+    take the factors' gradient, `_factored_back`)."""
+    low, high, b1, b2 = _unpacked(packed, block)
+    with torch.autocast(t.device.type, enabled=False):
+        x = t.reshape(-1, b2, b1)
+        if back:  # t·Hᵀ·Lᵀ
+            x = torch.einsum("nhl,lrh->nrl", x, high)
+            x = torch.einsum("nhl,hrl->nhr", x, low)
+        else:  # t·L·H
+            x = torch.einsum("nhr,hrl->nhl", x, low)
+            x = torch.einsum("nrl,lrh->nhl", x, high)
+        return x.reshape(t.shape).div_(block ** 0.5)
+
+
+@torch.no_grad()
+def _factored_back(value: torch.Tensor, gradient: torch.Tensor, packed: torch.Tensor,
+                   block: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """The backward pass of `value = t·B`, B from its factors: dL/d(the factors), summed over every block of every
+    row, packed as `factors` packs them, and dL/dt = gradient·Bᵀ, from the output and its gradient alone. The
+    input of each factor is had back from its output by the factor's transpose (L·Lᵀ = b1·I, H·Hᵀ = b2·I)."""
+    low, high, b1, b2 = _unpacked(packed, block)
+    root = block ** 0.5
+    with torch.autocast(value.device.type, enabled=False):
+        g = gradient.to(packed.dtype).reshape(-1, b2, b1) / root  # dL/d(t·L·H), before the scale
+        y = torch.einsum("nhl,lrh->nrl", value.to(packed.dtype).reshape(-1, b2, b1), high).mul_(root / b2)  # t·L
+        to_high = torch.einsum("nrl,nhl->lrh", y, g)
+        g = torch.einsum("nhl,lrh->nrl", g, high)  # dL/d(t·L)
+        t = torch.einsum("nhl,hrl->nhr", y, low).div_(b1)
+        to_low = torch.einsum("nhr,nhl->hrl", t, g)
+        back = torch.einsum("nhl,hrl->nhr", g, low).reshape(gradient.shape)
+    return torch.cat((to_low.flatten(), to_high.flatten())), back
+
+
+class Factored(NamedTuple):
+    """A fused linear's turn of its master (`_rebased`): the factors of the stored rotation (of the Hadamard
+    matrix where none is stored) and of the one in use, as values."""
+    stored: torch.Tensor
+    packed: torch.Tensor
+
+
+_HADAMARD_FACTORS: dict = {}  # (block, device) → the Hadamard matrix's factors: every angle zero, exact ±1 entries
+
+
+def _stored_factors(stored: torch.Tensor | None, block: int, device: torch.device) -> torch.Tensor:
+    """The factors of the stored rotation, a value: the stored angles', or the Hadamard matrix's, kept once."""
+    if stored is not None:
+        return factors(stored.detach().float(), block)
+    key = (block, str(device))
+    if key not in _HADAMARD_FACTORS:
+        _HADAMARD_FACTORS[key] = factors(torch.zeros(angle_shape(block), device=device), block)
+    return _HADAMARD_FACTORS[key]
+
+
+class _FactoredTurn(torch.autograd.Function):
+    """`_Turn` with the rotation as its two factors (`factors`) in place of its matrix, and the factors' gradient
+    in place of the matrix's. Like `_Turn` it keeps no activation: the factors' gradient is taken from the rotated
+    activation the product that follows keeps (`box`), or alone from its own output. For angles that have moved:
+    at the Hadamard matrix `_Turn`'s own pass gives the old transform's values to the bit."""
+
+    @staticmethod
+    def forward(ctx, x, signs, packed, block, box):
+        _full_fp32()
+        ctx.signs, ctx.block, ctx.box, ctx.dtype = signs, block, box, x.dtype
+        out = _factored(x.float() * signs, packed, block)
+        ctx.save_for_backward(packed, *((out,) if box is None and ctx.needs_input_grad[2] else ()))
+        return out
+
+    @staticmethod
+    @torch.no_grad()
+    def backward(ctx, gradient):
+        packed, *own = ctx.saved_tensors
+        to_x = to_packed = None
+        if ctx.needs_input_grad[2]:
+            rotated = own[0] if own else ctx.box.pop("rotated", None)
+            to_packed, back = _factored_back(rotated, gradient, packed, ctx.block)
+        elif ctx.needs_input_grad[0]:
+            back = _factored(gradient.float(), packed, ctx.block, back=True)
+        if ctx.needs_input_grad[0]:
+            to_x = (back * ctx.signs).to(ctx.dtype)
+        return to_x, None, to_packed, None, None
 
 
 HELD_ROTATION = "w2_held_rotation"  # on a linear's instance, not in its state: see `hold_rotation`
