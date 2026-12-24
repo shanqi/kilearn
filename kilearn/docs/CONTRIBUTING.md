@@ -38,7 +38,7 @@ the project's own changes follow.
 | | Limit |
 |---|---|
 | `kilearn/loop.py` | ~1,000 lines (701 on 2026-12-24, its scorers moved to `kilearn/scoring.py`): the signal and resume paths |
-| the core: the package's modules and command lines without the two-bit family (`kilearn.w2`, `kilearn.cli.w2_*`, `kilearn.gguf`) and without the examples | ~11k lines (10,861 on 2026-12-21) |
+| the core: the package's modules and command lines without the two-bit family (`kilearn.w2`, `kilearn.cli.w2_*`, `kilearn.gguf`) and without the examples | ~11k lines (11,048 on 2026-12-24): past the budget on purpose, for a mesh across machines, for `kilearn.testing.patched` refusing a copy of what it patches, and for the header of the new `kilearn/scoring.py`. Until something moves out of the core or the budget is raised, every line added to it needs its own written reason |
 | T0 test tier | ≤20 minutes on CPU for each job: the T0 workflow (`.github/workflows/t0.yml`) runs each install mode as eight parts in parallel, and each part's test step times out at twenty minutes |
 
 Exceeding a budget needs a written reason.
