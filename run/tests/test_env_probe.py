@@ -265,7 +265,7 @@ def test_a_summary_that_does_not_record_its_run_is_refused(adapter, tmp_path):
     for name in ("task_keys", "identity", "keep_episodes"):
         del old[name]
     path.write_text(json.dumps(old), encoding="utf-8")
-    with pytest.raises(RuntimeError, match="task_keys \\(unrecorded\\), identity \\(unrecorded\\) differ"):
+    with pytest.raises(RuntimeError, match="does not record its run \\(task_keys, identity unrecorded, as an older"):
         ep.score(env, TASKS, FakeServer(), adapter, label="c", out_dir=tmp_path, samples=2, log=lambda _: None)
     assert sum(env.runs.values()) == 6
 
@@ -284,6 +284,20 @@ def test_a_summary_that_kept_no_episodes_is_reused_only_without_them(adapter, tm
     lean_of_full = ep.score(env, TASKS, FakeServer(), adapter, label="d", out_dir=tmp_path, samples=2,
                             keep_episodes=False, log=lambda _: None)
     assert lean_of_full == json.loads(json.dumps(full)) and sum(env.runs.values()) == 12  # episodes kept: reused
+
+
+def test_a_lean_run_left_with_an_infra_error_is_scored_again_with_episodes(adapter, tmp_path):
+    """A summary of this run that is not finished is scored again in full, whatever it kept: a lean run left with an
+    infra error is no summary to reuse, so asking for episodes this time plays every try again, not refused."""
+    env = env_of({"a": [["infra", True], True], "b": [False, False], "c": [True, False]})
+    lean = ep.score(env, TASKS, FakeServer(), adapter, label="c", out_dir=tmp_path, samples=2, retries=0,
+                    keep_episodes=False, log=lambda _: None)
+    assert lean["infra_errors"] == 1 and lean["keep_episodes"] is False
+    full = ep.score(env, TASKS, FakeServer(), adapter, label="c", out_dir=tmp_path, samples=2, retries=0,
+                    log=lambda _: None)
+    assert full["infra_errors"] == 0 and full["keep_episodes"] is True and sum(env.runs.values()) == 12
+    tries = [json.loads(line) for line in (tmp_path / "c" / "tries.jsonl").read_text().splitlines()]
+    assert len(tries) == 6 and all(t.get("episode") for t in tries)
 
 
 def test_a_served_models_summary_is_reused_only_for_that_model(tmp_path):
