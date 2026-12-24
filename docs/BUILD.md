@@ -52,7 +52,9 @@ their identically named test modules do not collide. The root `conftest.py` load
 collection can create namespaces from the outer project directories, and guards kilearn's own support records: a
 test that writes, changes or deletes anything in the `support` folder of the kilearn it imported fails, and so does the
 run (`tools/records_guard.py`). kilearn's and kilearn-run's test conftests register the same guard, for a run of one
-suite alone, which takes the suite's directory as its root and does not load the root `conftest.py`.
+suite alone, which takes the suite's directory as its root and does not load the root `conftest.py`. A test that
+leaves a kilearn-run signal kind registered (outside `kilearn_run.testing.isolated_signal_kinds()`) fails the same
+way, and so does the run (`tools/signal_kind_guard.py`, registered by the root conftest and kilearn-run's).
 `.venv/bin/python -m pytest -q` is the equivalent direct command; workspace checks require all three
 packages installed. `make test-isolated` runs the same suites against installed packages from a neutral directory
 and reports success only when pytest succeeds.
@@ -92,8 +94,8 @@ checkout fixture through a package's path (`onboard.__file__`) passes from the c
 So a pull request that ships nothing else but adds or changes test files (`test_*.py` under `kilearn/tests/`,
 `cloud/tests/` or `run/tests/`) runs a third job, `tests`: it builds the wheels as `packages` does and runs just those
 files against them, from a neutral directory (`tools/verify_installation.py --require-wheels --file PATH ...`).
-`ships` lists the files. A changed `conftest.py` or `tools/records_guard.py` (which the conftests load into every
-test), or a changed file that `tools/t0_halves.py` spreads over the parts
+`ships` lists the files. A changed `conftest.py`, `tools/records_guard.py` or `tools/signal_kind_guard.py` (which
+the conftests load into every test), or a changed file that `tools/t0_halves.py` spreads over the parts
 by case (`BY_CASE`), turns the whole `packages` job on instead, since one job could not hold every test it touches in
 twenty minutes. A test finds its own data from its own file (`Path(__file__).parent / "fixtures"`), never through a
 package's path.
