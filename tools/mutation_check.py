@@ -30,10 +30,19 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1] / "kilearn"  # the project: kilearn/ (the package) and tests/
+
+# How long each pytest process may take when the caller names no --timeout. The baseline is the whole suite, unmodified
+# (in one process on a loaded Mac, 2026-12-24: kilearn's 846 s, kilearn-run's 389 s); the ceiling only stops a hung
+# one. A mutant gets RELATIVE times what the baseline took, and at least FLOOR: one that survives runs the whole suite,
+# as the baseline did, and one that hangs is stopped. Until 2026-12-24 both had a fixed 300 s, which neither suite met,
+# so `make mutation` ended "BASELINE invalid" before its first mutant.
+BASELINE_LIMIT = 4 * 3600
+RELATIVE, FLOOR = 3, 300
 
 # (incident class, file, old text, new text)
 MUTATIONS = [
@@ -2619,8 +2628,10 @@ def _source_problem(root: Path) -> str | None:
 
 
 def run(root: Path, mutations=MUTATIONS, *, pytest_args: tuple[str, ...] = (),
-        log_dir: Path | None = None, timeout: float = 300) -> int:
-    """Check fresh source copies. Only test-call failures count; any invalid case makes the run invalid (exit 2)."""
+        log_dir: Path | None = None, timeout: float | None = None) -> int:
+    """Check fresh source copies. Only test-call failures count; any invalid case makes the run invalid (exit 2).
+    `timeout` bounds every pytest process; None gives the baseline BASELINE_LIMIT and each mutant RELATIVE times the
+    baseline's seconds, at least FLOOR."""
     root = Path(root).resolve()
     if log_dir is not None:
         Path(log_dir).mkdir(parents=True, exist_ok=True)
@@ -2647,11 +2658,16 @@ def run(root: Path, mutations=MUTATIONS, *, pytest_args: tuple[str, ...] = (),
     with tempfile.TemporaryDirectory(prefix="kilearn-mutation-source-") as tmp:
         baseline = Path(tmp) / "baseline"
         shutil.copytree(root, baseline, ignore=ignore)
-        result = _pytest(baseline, logs, "baseline", pytest_args, timeout)
+        started = time.monotonic()
+        result = _pytest(baseline, logs, "baseline", pytest_args, BASELINE_LIMIT if timeout is None else timeout)
+        took = time.monotonic() - started
+        limit = max(FLOOR, RELATIVE * took) if timeout is None else timeout
         summary["baseline"] = asdict(result)
-        print(f"BASELINE {result.status}: {result.reason} ({logs / 'baseline.log'})", flush=True)
+        summary["baseline_seconds"], summary["mutant_timeout"] = round(took, 1), round(limit, 1)
+        print(f"BASELINE {result.status}: {result.reason} in {took:.0f} s ({logs / 'baseline.log'})", flush=True)
         if result.status != "passed":
             return finish(2)
+        print(f"Each mutant may take {limit:.0f} s", flush=True)
         for index, (label, rel, old, new) in enumerate(mutations, 1):
             name = f"mutant-{index:03}"
             work = Path(tmp) / name
@@ -2669,7 +2685,7 @@ def run(root: Path, mutations=MUTATIONS, *, pytest_args: tuple[str, ...] = (),
                 entry = {"label": label, "file": rel, "status": "stale", "reason": problem}
             else:
                 target.write_text(text.replace(old, new, 1), encoding="utf-8")
-                result = _pytest(work, logs, name, pytest_args, timeout)
+                result = _pytest(work, logs, name, pytest_args, limit)
                 status = {"passed": "survived", "failed": "caught", "invalid": "invalid"}[result.status]
                 entry = {**asdict(result), "status": status, "label": label, "file": rel}
             summary["mutations"].append(entry)
@@ -2687,13 +2703,15 @@ def main(argv=None) -> int:
                                      epilog="Arguments after -- are forwarded to pytest, for example: -- -k test_name")
     parser.add_argument("--root", type=Path, default=ROOT, help="project containing kilearn/ and its tests")
     parser.add_argument("--log-dir", type=Path, help="parent directory for retained per-run evidence")
-    parser.add_argument("--timeout", type=float, default=300, help="seconds allowed for each pytest process")
+    parser.add_argument("--timeout", type=float, default=None,
+                        help="seconds allowed for each pytest process (default: the baseline up to "
+                             f"{BASELINE_LIMIT} s, each mutant {RELATIVE} times what the baseline took, at least {FLOOR} s)")
     args, pytest_args = parser.parse_known_args(argv)
     if pytest_args[:1] == ["--"]:
         pytest_args = pytest_args[1:]
     if problem := _source_problem(args.root):
         parser.error(problem)
-    if args.timeout <= 0:
+    if args.timeout is not None and args.timeout <= 0:
         parser.error("--timeout must be positive")
     return run(args.root, pytest_args=tuple(pytest_args), log_dir=args.log_dir, timeout=args.timeout)
 

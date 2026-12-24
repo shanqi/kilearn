@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import types
 
 import pytest
 
@@ -220,7 +221,43 @@ def test_main_accepts_explicit_root_and_forwards_pytest_options(toy, monkeypatch
     calls = []
     monkeypatch.setattr(mc, "run", lambda root, **kwargs: calls.append((root, kwargs)) or 2)
     assert mc.main(["--root", str(toy), "--", "--invalid-pytest-option"]) == 2
-    assert calls == [(toy, {"pytest_args": ("--invalid-pytest-option",), "log_dir": None, "timeout": 300})]
+    assert mc.main(["--root", str(toy), "--timeout", "900"]) == 2
+    assert calls == [(toy, {"pytest_args": ("--invalid-pytest-option",), "log_dir": None, "timeout": None}),
+                     (toy, {"pytest_args": (), "log_dir": None, "timeout": 900.0})]
+
+
+def _clocked(monkeypatch, baseline_seconds):
+    """`_pytest` that records each process's limit, and a clock on which the baseline takes `baseline_seconds`."""
+    limits, now, real_pytest = {}, [0.0], mc._pytest
+
+    def recorded(work, logs, name, args, timeout):
+        limits[name] = timeout
+        result = real_pytest(work, logs, name, args, timeout)
+        now[0] += baseline_seconds if name == "baseline" else 1.0
+        return result
+    monkeypatch.setattr(mc, "_pytest", recorded)
+    monkeypatch.setattr(mc, "time", types.SimpleNamespace(monotonic=lambda: now[0]))  # the runner's clock alone
+    return limits
+
+
+@pytest.mark.parametrize(("baseline_seconds", "mutant_limit"), [(1500.0, 4500.0), (20.0, 300.0)])
+def test_with_no_timeout_the_baseline_may_take_the_whole_suite_and_a_mutant_a_multiple_of_its_time(
+        toy, monkeypatch, baseline_seconds, mutant_limit):
+    """The baseline is the whole suite: a fixed 300 s was less than kilearn's suite takes, so `make mutation` ended
+    "BASELINE invalid" before its first mutant. With no --timeout the baseline is held only to BASELINE_LIMIT, and each
+    mutant to RELATIVE times what the baseline took (a survivor runs the whole suite too), at least FLOOR."""
+    limits = _clocked(monkeypatch, baseline_seconds)
+    code, summary, _ = _run(toy)
+    assert code == 0 and summary["mutations"][0]["status"] == "caught"
+    assert limits == {"baseline": mc.BASELINE_LIMIT, "mutant-001": mutant_limit}
+    assert (summary["baseline_seconds"], summary["mutant_timeout"]) == (baseline_seconds, mutant_limit)
+    assert mc.BASELINE_LIMIT >= 3600 and mutant_limit == max(mc.FLOOR, mc.RELATIVE * baseline_seconds)
+
+
+def test_a_timeout_given_bounds_the_baseline_and_every_mutant(toy, monkeypatch):
+    limits = _clocked(monkeypatch, 1500.0)
+    code, summary, _ = _run(toy, timeout=60)
+    assert code == 0 and limits == {"baseline": 60, "mutant-001": 60} and summary["mutant_timeout"] == 60
 
 
 @pytest.mark.parametrize("kind", ["missing", "installed_package", "tests_only"])

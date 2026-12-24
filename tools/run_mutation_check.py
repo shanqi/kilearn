@@ -1390,8 +1390,9 @@ def stage(directory: Path) -> Path:
 
 
 def run(mutations=MUTATIONS, *, pytest_args: tuple[str, ...] = (), log_dir: Path | None = None,
-        timeout: float = 300) -> int:
-    """kilearn's runner on a staged copy: 0 all caught, 1 some survived, 2 invalid (its own exit codes)."""
+        timeout: float | None = None) -> int:
+    """kilearn's runner on a staged copy: 0 all caught, 1 some survived, 2 invalid (its own exit codes). `timeout` as
+    the runner takes it: None bounds each mutant by what the baseline took."""
     with tempfile.TemporaryDirectory(prefix="kilearn-run-mutation-stage-") as directory:
         return mc.run(stage(Path(directory)), mutations, pytest_args=pytest_args, log_dir=log_dir, timeout=timeout)
 
@@ -1410,7 +1411,9 @@ def t1_pytest_args(device: str) -> tuple[str, ...]:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     parser.add_argument("--log-dir", type=Path, help="parent directory for retained per-run evidence")
-    parser.add_argument("--timeout", type=float, default=300, help="seconds allowed for each pytest process")
+    parser.add_argument("--timeout", type=float, default=None,
+                        help="seconds allowed for each pytest process (default: as tools/mutation_check.py, the "
+                             "baseline's own time bounds each mutant)")
     parser.add_argument("--t1", metavar="DEVICE", help="the device tier's registry on DEVICE (mps, cuda:0, cuda:0,1)")
     args, pytest_args = parser.parse_known_args(argv)
     if pytest_args[:1] == ["--"]:
