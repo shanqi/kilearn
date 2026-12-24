@@ -1731,6 +1731,29 @@ def test_a_bf16_decode_is_the_fp32_decode_rounded_and_its_gradients_are_summed_i
         torch.testing.assert_close(got[n], wanted[n], rtol=1e-5, atol=1e-6 * float(wanted[n].abs().max()))
 
 
+@pytest.mark.parametrize("site,shape", [x for x in NARROW_SITES if len(x[1]) == 3],
+                         ids=[i for i, x in zip(NARROW_IDS, NARROW_SITES) if len(x[1]) == 3])
+def test_a_stacked_decode_taken_in_chunks_is_the_decode_taken_whole(site, shape, monkeypatch):
+    """Three matrices decoded two at a time (a full chunk, then one left over) give the weight and gradients the one
+    chunk does: the chunking only bounds memory. Each check above then holds for both."""
+    q = _scattered(site, shape)
+    upstream = _w(*shape, seed=9).to(torch.bfloat16).float()
+
+    def decode():
+        q.zero_grad(set_to_none=True)
+        w = q.stored(torch.bfloat16)
+        (w.float() * upstream).sum().backward()
+        return w.detach(), {n: p.grad.clone() for n, p in q.named_parameters()}
+
+    whole, whole_grads = decode()
+    monkeypatch.setattr(vq, "DECODE_CHUNK_BYTES", 2 * 4 * shape[1] * shape[2])
+    assert list(vq._chunks(shape[0], *shape[1:])) == [0, 2]
+    parts, parts_grads = decode()
+    assert torch.equal(parts, whole)
+    for n in whole_grads:
+        torch.testing.assert_close(parts_grads[n], whole_grads[n], rtol=1e-6, atol=1e-7)
+
+
 def _sixteen_bit(seed=1):
     """A stacked parameter on a 16-bit grid with a table per block of rows, every code 32768 or more: kept in int16,
     each is stored as a negative number. Its tables are random. Returns it and the codes as unsigned values."""

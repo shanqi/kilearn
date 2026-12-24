@@ -393,22 +393,57 @@ def _index(codes: torch.Tensor) -> torch.Tensor:
     return idx & 0xFFFF if codes.dtype == torch.int16 else idx
 
 
-def _codebook_matrix(book: torch.Tensor, codes: torch.Tensor, grid: Codebook, out: int, inp: int) -> torch.Tensor:
-    """One matrix's decode before its row scales, in the codebook's dtype: `book` is [entries, dim] or, with a table
-    per block of rows, [tables, entries, dim]; `codes` is [n]."""
+DECODE_CHUNK_BYTES = 1 << 29  # the fp32 working size of a narrow decode's chunk of matrices (512 MiB)
+_OFFSETS: dict[tuple, torch.Tensor] = {}
+
+
+def _table_offsets(n: int, inp: int, grid: Codebook, device) -> torch.Tensor:
+    """[n] each vector's first index in its matrix's tables flattened, for a table per block of rows: vector
+    p·inp + i belongs to rows dim·p …, so to table dim·p // rows_per_table. The same for every matrix of a shape, so
+    made once a shape and device and kept: rebuilt for every matrix it was an arange, a division and an add each
+    time, three tiny kernels per expert in every decode."""
+    key = (n, inp, grid.dim, grid.rows_per_table, grid.entries, str(device))
+    if key not in _OFFSETS:
+        _OFFSETS[key] = torch.arange(n, device=device) // inp * grid.dim // grid.rows_per_table * grid.entries
+    return _OFFSETS[key]
+
+
+def _chunk_index(books: torch.Tensor, codes: torch.Tensor, grid: Codebook, inp: int) -> torch.Tensor:
+    """[c, n] the rows of `books` flattened to [c·tables·entries, dim] that matrices `codes` [c, n] read: each
+    matrix's codes offset by its own tables (and, with a table per block of rows, by its vector's table)."""
     idx = _index(codes)
-    if book.dim() == 3:  # vector p·inp + i belongs to rows dim·p …, so to table dim·p // rows_per_table
-        idx = idx + torch.arange(idx.shape[-1], device=idx.device) // inp * grid.dim // grid.rows_per_table * grid.entries
-        book = book.flatten(0, 1)
-    return _matrix(book[idx], grid, out, inp)
+    per_matrix = books[0].numel() // grid.dim  # tables · entries
+    if books.dim() == 4:
+        idx = idx + _table_offsets(idx.shape[-1], inp, grid, idx.device)
+    return idx + torch.arange(idx.shape[0], device=idx.device).unsqueeze(-1) * per_matrix
+
+
+def _chunks(count: int, out: int, inp: int) -> range:
+    """Chunk starts: as many matrices at a time as fit DECODE_CHUNK_BYTES in fp32 (at least one)."""
+    return range(0, count, max(1, DECODE_CHUNK_BYTES // (4 * out * inp)))
+
+
+def _book_sums(idx: torch.Tensor, vectors: torch.Tensor, bins: int) -> torch.Tensor:
+    """[bins, dim] fp32: the sum of the vectors [..., n, dim] that read each entry, `idx` [n·...] flattened alike. A
+    bincount a component: a table has few entries (64 for 6 bits) and each is read by thousands of vectors, so an
+    index_add's adds pile onto a few addresses and wait on one another (12.7 s of r7's 35 s step), where bincount sums
+    a block's share in fast shared memory first (on an H200, 6.7 ms to 0.85 ms for 32 of Qwen 4's expert matrices)."""
+    flat = vectors.reshape(-1, vectors.shape[-1])
+    return torch.stack([torch.bincount(idx, weights=flat[:, j].contiguous(), minlength=bins).float()
+                        for j in range(flat.shape[-1])], -1)
 
 
 class _NarrowDecode(torch.autograd.Function):
     """A codebook parameter's stored weight (entries times row scales), given in `dtype`: each matrix decoded in
     fp32 and rounded once, so the result is the fp32 decode rounded to `dtype`, to the bit. Nothing the size of the
-    weight is kept for the backward. The backward decodes each matrix again in fp32 and sums the gradients of the
-    entries and of the row scales in fp32, a matrix at a time: an entry's gradient is a sum over every weight that
-    reads it, and a narrow float would lose most of it."""
+    weight is kept for the backward. The backward decodes again in fp32 and sums the gradients of the entries and of
+    the row scales in fp32: an entry's gradient is a sum over every weight that reads it, and a narrow float would
+    lose most of it.
+
+    The matrices of a stacked parameter (a mixture's experts) are taken a chunk at a time (`_chunks`), each chunk in
+    one gather and, in the backward, one sum by entry (`_book_sums`): a loop a matrix at a time made a few small
+    kernels per expert, which on a 35B mixture of experts was most of a training step's time, the card waiting on the
+    host to start them."""
 
     @staticmethod
     def forward(ctx, book, row_scales, codes, grid, shape, dtype):
@@ -416,8 +451,11 @@ class _NarrowDecode(torch.autograd.Function):
         lead = len(shape) == 3
         books, rows, codes_ = (book, row_scales, codes) if lead else (book[None], row_scales[None], codes[None])
         result = torch.empty(codes_.shape[0], out, inp, dtype=dtype, device=book.device)
-        for e in range(codes_.shape[0]):
-            result[e] = (_codebook_matrix(books[e], codes_[e], grid, out, inp) * rows[e].unsqueeze(-1)).to(dtype)
+        step = _chunks(codes_.shape[0], out, inp)
+        for a in step:
+            b = min(a + step.step, codes_.shape[0])
+            vectors = books[a:b].reshape(-1, grid.dim)[_chunk_index(books[a:b], codes_[a:b], grid, inp)]
+            result[a:b] = (_matrix(vectors, grid, out, inp) * rows[a:b].unsqueeze(-1)).to(dtype)
         ctx.save_for_backward(book, row_scales, codes)
         ctx.grid, ctx.shape = grid, shape
         return result if lead else result[0]
@@ -433,17 +471,17 @@ class _NarrowDecode(torch.autograd.Function):
         want_book, want_rows = ctx.needs_input_grad[:2]
         d_book = torch.zeros(books.shape, dtype=torch.float32, device=book.device) if want_book else None
         d_rows = torch.zeros(rows.shape, dtype=torch.float32, device=book.device) if want_rows else None
-        for e in range(codes_.shape[0]):
-            g = grads[e].float()
+        step = _chunks(codes_.shape[0], out, inp)
+        for a in step:
+            b = min(a + step.step, codes_.shape[0])
+            g = grads[a:b].float()
+            idx = _chunk_index(books[a:b], codes_[a:b], grid, inp)
             if want_rows:
-                d_rows[e] = (g * _codebook_matrix(books[e].float(), codes_[e], grid, out, inp)).sum(-1)
+                wide = books[a:b].float().reshape(-1, grid.dim)[idx]
+                d_rows[a:b] = (g * _matrix(wide, grid, out, inp)).sum(-1)
             if want_book:
-                idx = _index(codes_[e])
-                flat = d_book[e].view(-1, grid.dim)
-                if books.dim() == 4:  # a table per block of rows: the same offsets the decode takes
-                    idx = idx + torch.arange(idx.shape[-1], device=idx.device) // inp * grid.dim \
-                        // grid.rows_per_table * grid.entries
-                flat.index_add_(0, idx, _vectors(g * rows[e].float().unsqueeze(-1), grid))
+                d_book[a:b] = _book_sums(idx.flatten(), _vectors(g * rows[a:b].float().unsqueeze(-1), grid),
+                                         d_book[a:b].numel() // grid.dim).view_as(d_book[a:b])
         if not lead:
             d_book = None if d_book is None else d_book[0]
             d_rows = None if d_rows is None else d_rows[0]
