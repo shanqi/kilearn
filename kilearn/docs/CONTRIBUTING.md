@@ -112,7 +112,9 @@ checking anything. So a test changes what kilearn reads through a named seam in 
 
 kilearn-run's environments and kilearn-cloud's providers have registry seams of their own too:
 `kilearn_run.testing.isolated_environments` and `kilearn_cloud.testing.isolated_providers`. kilearn-cloud does not
-depend on kilearn, so its seam has its own copy of `restored`.
+depend on kilearn, so its seam has its own copy of `restored`. kilearn-run's site has one as well,
+`kilearn_run.testing.isolated_site()`: its block starts with no site, so it may register another project's, which
+`site.register` refuses outside it, and the list `register` fills in place gets back what it held, in place.
 
 A test replaces how kilearn-run builds a backend with `patched(kilearn_run.device, backend_for=...)`. kilearn-run's
 modules import `backend_for` inside the function that calls it (`from kilearn_run.device import backend_for`), never

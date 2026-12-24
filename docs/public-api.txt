@@ -1569,6 +1569,7 @@ module kilearn_run.testing
   copy_task: def kilearn_run.testing.copy_task(n: 'int', split: 'str', seed: 'int')
   isolated_environments: def kilearn_run.testing.isolated_environments()
   isolated_signal_kinds: def kilearn_run.testing.isolated_signal_kinds()
+  isolated_site: def kilearn_run.testing.isolated_site()
   recorded_ranks: def kilearn_run.testing.recorded_ranks(info, names)
   variant: def kilearn_run.testing.variant(**changes) -> 'dict'
 
