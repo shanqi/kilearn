@@ -5,7 +5,9 @@ The installation verifier performs the same imports before collecting from an un
 
 The folder `support` of the kilearn imported here holds kilearn's own support records (`onboard.RECORDS`). A test that
 writes, changes or deletes anything in it fails, and so does the run (tools/records_guard.py; kilearn's and
-kilearn-run's tests register the same guard for a run of their suite alone, which does not load this file).
+kilearn-run's tests register the same guard for a run of their suite alone, which does not load this file). A test that
+leaves a kilearn-run signal kind registered fails too, and so does the run (tools/signal_kind_guard.py; kilearn-run's
+tests register it for a run of their suite alone).
 """
 
 import importlib.util
@@ -37,7 +39,9 @@ def _tool(name: str):
 
 def pytest_configure(config):
     """`--part N/M` runs the tests of the files in one part and deselects the rest; the T0 workflow runs eight parts.
-    The records guard watches kilearn's own support records in every run."""
+    The records guard watches kilearn's own support records in every run, and the signal-kind guard kilearn-run's
+    signal kinds."""
     if config.getoption("--part") is not None:
         config.pluginmanager.register(_tool("t0_halves").Part(config.getoption("--part")), "t0-part")
     _tool("records_guard").register(config, Path(kilearn.__file__).parent / "support")
+    _tool("signal_kind_guard").register(config)

@@ -133,6 +133,13 @@ at the end of the run (`tools/records_guard.py`): a test that writes, changes or
 tear-down, naming what it touched, and the run fails too. What the folder held when the run started (your own edits,
 committed or not) fails nothing.
 
+kilearn-run's signal kinds are registered inside `isolated_signal_kinds()`, in the test or in a fixture of the test's
+own scope. The conftests compare the kinds' tables and every kilearn-run module's binding of `SIGNAL_KINDS` before and
+after every test (`tools/signal_kind_guard.py`): a test that leaves them changed fails at its tear-down, naming each
+change, and the guard puts them back as they were before it; a registration while the tests are collected fails the
+run and no test. A control that shows what a run did before a guard turns it off: `-p no:kilearn-signal-kind-guard`,
+or `-p no:kilearn-records-guard` for the records guard.
+
 A value kilearn binds anew as it runs, such as what `kilearn.contributions` has loaded (`_LOADED`, bound when a load
 ends), is patched in the module that binds and reads it. A copy bound in another module, such as a re-export after a
 split, keeps the value it was imported with: once anything has loaded, `patched` on the package would take that copy
