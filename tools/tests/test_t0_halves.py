@@ -3,6 +3,7 @@ exactly one part, wherever the checkout is."""
 
 import importlib.util
 import json
+import sys
 import zlib
 from pathlib import Path
 
@@ -19,6 +20,21 @@ def _no_times_of_the_toys(monkeypatch):
     """The toy collections here run the part plugin in this process: in a CI part, T0_TIMES names that part's folder,
     which must hold the part's own records only. A test that wants records sets it to a folder of its own."""
     monkeypatch.delenv(th.TIMES, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _no_modules_of_another_tests_folder():
+    """A toy's files are in a `tests` folder, and with --import-mode=importlib their modules are named by it:
+    `tests.conftest`, `tests.test_f0`. pytest takes a module it finds under that name in sys.modules instead of
+    importing the file, so an earlier run in this process of another suite's `tests` folder alone (kilearn's
+    test_onboard collects its own file) would hand a toy that suite's conftest, without the toy's fixtures. Each test
+    here starts with no such module and leaves none of its toys' behind."""
+    ours = lambda name: name == "tests" or name.startswith("tests.")
+    kept = {name: sys.modules.pop(name) for name in [n for n in sys.modules if ours(n)]}
+    yield
+    for name in [n for n in sys.modules if ours(n)]:
+        del sys.modules[name]
+    sys.modules.update(kept)
 
 
 class Seen:
