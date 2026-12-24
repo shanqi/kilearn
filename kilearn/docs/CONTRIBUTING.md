@@ -112,6 +112,10 @@ annotations.
 package when it is used (`w2.DENSE_BLOCK`). What belongs to the process (`sys.argv`, `sys.path`, `torch.load`) is
 patched as before. Older tests that patch module globals are converted as their files are next touched.
 
+A registry that another package fills when it is imported (kilearn-run's pair and soft signals, in `kilearn.spec`'s
+tables) is cut down to kilearn's own entries in place, inside `restored`, never rebound to filtered copies:
+`tests/test_signal_registry.py`'s `kilearns_own` takes the other entries out and puts them back after the block.
+
 kilearn's own support records (`kilearn/support/`, `onboard.RECORDS`) are never a test's to write. A test that gates
 names a records folder of its own (`onboard.gate(..., records=folder)`), even where a fixture has redirected `RECORDS`
 there with `kilearn_records`, so that the write does not depend on the redirect. Only a test of the default itself
