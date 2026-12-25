@@ -14,17 +14,21 @@ filled in place, and the seam that puts them back after a block:
   `register_signal_kind` binds the tuple anew, and after a split of recipe a re-export is a binding apart: the seam
   puts back each one;
 - kilearn-run's environments, `kilearn_run.envs`' ENVIRONMENTS and _BY: `kilearn_run.testing.isolated_environments()`;
+- kilearn-run's site, `kilearn_run.site`'s list _SITE, which holds at most one: `kilearn_run.testing.isolated_site()`
+  (#85), whose block starts with no site. `site.register` fills the list in place and every reader goes through it,
+  so the guard puts back its items in the same list. A spawned replica (`kilearn_run.device.replicated`) registers
+  the site it was given in its own process, which the guard does not see; that process ends with its backend;
 - kilearn-cloud's providers, `kilearn_cloud`'s _PROVIDERS and _REGISTERED_PROVIDERS:
   `kilearn_cloud.testing.isolated_providers()`.
-`site._SITE`, a list `site.register` sets for the whole of kilearn-run's suite on purpose, is not one of them.
 
-What it compares: a copy of each table, its nested dicts copied too (a registration writes into them, as `restored`
-copies them), and each binding of the tuple itself. An entry is unchanged while it holds the same object, or one of
-the same type that is equal to it and reads the same (its repr): an equal value set anew, or an equal tuple bound anew,
-is no change, but a contract whose scheme differs only in a field its equality skips (`dense_block`) is one. A module
-loaded or dropped since the last check is not a registration, and is not compared until both checks see it; a
-registration writes the tables, and those are compared whenever their module is loaded. The registries are the
-process's own, so another run in the same tree cannot change them.
+What it compares: a copy of each table (a dict, its nested dicts copied too, since a registration writes into them,
+as `restored` copies them; a list, its items), and each binding of the tuple itself. A dict is compared entry by entry,
+and a list whole. An entry is unchanged while it holds the same object, or one of the same type that is equal to it
+and reads the same (its repr): an equal value set anew, or an equal tuple bound anew, is no change, but a contract
+whose scheme differs only in a field its equality skips (`dense_block`) is one. A module loaded or dropped since the
+last check is not a registration, and is not compared until both checks see it; a registration writes the tables, and
+those are compared whenever their module is loaded. The registries are the process's own, so another run in the same
+tree cannot change them.
 
 It imports none of them: kilearn's three import torch (`kilearn.onboard` about 10 s cold), and `tools/tests` and
 kilearn-cloud's suite load no torch, nor any package of the others they do not import themselves. So a registry is
@@ -47,7 +51,7 @@ kilearn-run's). No other module registers when imported, outside its own registr
   the test's tear-down, naming each change, and the guard puts back each table and binding that changed as the check
   before the test saw it, so that a leak fails the test that made it and no later one. A fixture that registers for a
   module or a session is blamed on its first test, so a fixture that registers is one of each test's (function
-  scope).
+  scope), as kilearn-run's suite registers the site its tests run as (run/tests/conftest.py's `site_of_the_tests`).
 - When the session finishes, each registry is compared with its baseline. A difference, or a change a check kept,
   fails the run, and the summary names every change and when each check saw it.
 
@@ -81,6 +85,7 @@ REGISTRIES = (
      "kilearn_run.testing.isolated_signal_kinds()"),
     ("kilearn_run.envs", ("ENVIRONMENTS", "_BY"), "kilearn-run's environments",
      "kilearn_run.testing.isolated_environments()"),
+    ("kilearn_run.site", ("_SITE",), "kilearn-run's site", "kilearn_run.testing.isolated_site()"),
     ("kilearn_cloud", ("_PROVIDERS", "_REGISTERED_PROVIDERS"), "kilearn-cloud's providers",
      "kilearn_cloud.testing.isolated_providers()"),
 )
@@ -93,14 +98,16 @@ def _copied(value):
 
 
 def snapshot() -> dict[str, object]:
-    """The registries as they are, by `module.attribute`: a copy of each table of a loaded module, and the tuple each
-    loaded module of kilearn-run binds as `SIGNAL_KINDS`, itself."""
+    """The registries as they are, by `module.attribute`: a copy of each table of a loaded module (a dict, or a list's
+    items), and the tuple each loaded module of kilearn-run binds as `SIGNAL_KINDS`, itself."""
     held = {}
     for module, tables, _, _ in REGISTRIES:
         loaded = sys.modules.get(module)
         for table in tables if loaded is not None else ():
             if type(vars(loaded).get(table)) is dict:
                 held[f"{module}.{table}"] = _copied(vars(loaded)[table])
+            elif type(vars(loaded).get(table)) is list:
+                held[f"{module}.{table}"] = list(vars(loaded)[table])
     package, bound, _ = BOUND
     for name, module in sys.modules.copy().items():
         if name.split(".")[0] == package and module is not None and bound in vars(module):
@@ -140,8 +147,8 @@ def _differences(where: str, old, new) -> list[str]:
 
 def changes(before: dict, after: dict) -> list[str]:
     """What differs between two snapshots, in what both hold: a line for each entry added to, removed from or changed
-    in a table (a nested table's own entries, under its key), and one for each binding of the tuple that holds other
-    kinds."""
+    in a dict (a nested table's own entries, under its key), one for each list that holds other items, and one for each
+    binding of the tuple that holds other kinds."""
     return [line for lines in _changed(before, after).values() for line in lines]
 
 
@@ -153,7 +160,8 @@ def _changed(before: dict, after: dict) -> dict[str, list[str]]:
 
 def put_back(held: dict) -> None:
     """Each table and binding of `held` (a snapshot, or part of one) as it was then, in the modules loaded now: a
-    table's contents in place, and each binding to the very tuple it held."""
+    table's contents in place (a dict's entries, a list's items: modules may bind the table itself), and each binding
+    to the very tuple it held."""
     for where, value in held.items():
         module, attribute = where.rsplit(".", 1)
         loaded = sys.modules.get(module)
@@ -163,6 +171,8 @@ def put_back(held: dict) -> None:
             table = vars(loaded)[attribute]
             table.clear()
             table.update(_copied(value))
+        elif type(value) is list:
+            vars(loaded)[attribute][:] = value
         else:
             setattr(loaded, attribute, value)
 
@@ -241,7 +251,7 @@ class RegistryGuard:
         if lines:
             self._put_back(lines, changed)
             listed = "".join(f"  {line}\n" for line in lines)
-            pytest.fail(f"{_named(changed)} were left changed by this test (its set-up to its tear-down): what a test "
+            pytest.fail(f"This test left {_named(changed)} changed (its set-up to its tear-down): what a test "
                         f"registers outside a registry's seam lasts for the process, and every later test sees it.\n"
                         f"{listed}{_advice(changed)} The guard has put them back as they were before this test.",
                         pytrace=False)

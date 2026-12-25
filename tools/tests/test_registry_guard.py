@@ -2,9 +2,9 @@
 changed fails at its tear-down, naming each change, the registry is put back, and the run fails; a registration while
 collecting fails the run and no test. Toy suites run in this process with a guard of their own, as
 tools/tests/test_records_guard.py runs its toy collections. They register in the real registries whose modules load no
-torch (kilearn-run's signal kinds and environments, kilearn-cloud's providers), and each test puts what a toy left back
-through their seams (`seams`), so this run's own guard sees nothing. kilearn's registries (onboard's tables, the
-contracts, spec's), whose modules import torch, are checked against their seams in a process of their own, which
+torch (kilearn-run's signal kinds, environments and site, kilearn-cloud's providers), and each test puts what a toy
+left back through their seams (`seams`), so this run's own guard sees nothing. kilearn's registries (onboard's tables,
+the contracts, spec's), whose modules import torch, are checked against their seams in a process of their own, which
 also imports every module of the three packages under a guard."""
 
 import ast
@@ -25,6 +25,7 @@ spec.loader.exec_module(rg)
 
 rc = pytest.importorskip("kilearn_run.recipe")
 envs = pytest.importorskip("kilearn_run.envs")
+site = pytest.importorskip("kilearn_run.site")
 cloud = pytest.importorskip("kilearn_cloud")
 # Each toy suite's module a name of its own, here and apart from test_records_guard's `test_toy_N`: importlib mode keeps
 # a module by its name, so a run of both files would otherwise collect that file's toy again.
@@ -60,12 +61,13 @@ def seams():
     """The registries the toys write as they were, back after the test, whatever a toy suite left of them: the seams'
     own blocks."""
     from kilearn_cloud.testing import isolated_providers
-    from kilearn_run.testing import isolated_environments, isolated_signal_kinds
+    from kilearn_run.testing import isolated_environments, isolated_signal_kinds, isolated_site
 
     # what each toy's expected lines start from
     assert tuple(rc.signal_kinds()) == rc.SIGNAL_KINDS == BUILT_IN
     assert envs.registered() == ENVIRONMENTS and cloud._PROVIDERS == PROVIDERS and cloud._REGISTERED_PROVIDERS == {}
-    with isolated_signal_kinds(), isolated_environments(), isolated_providers():
+    assert site._SITE == []  # kilearn-run's tests register theirs for each test, not for the session
+    with isolated_signal_kinds(), isolated_environments(), isolated_providers(), isolated_site():
         yield
 
 
@@ -74,9 +76,9 @@ import types
 
 import kilearn_cloud
 from kilearn_cloud.testing import isolated_providers
-from kilearn_run import envs
+from kilearn_run import envs, site
 from kilearn_run import recipe as rc
-from kilearn_run.testing import isolated_environments, isolated_signal_kinds
+from kilearn_run.testing import isolated_environments, isolated_signal_kinds, isolated_site
 
 
 class ToyEnvironment:
@@ -193,11 +195,11 @@ def test_a_test_that_leaves_a_registry_changed_fails_at_its_tear_down_and_no_lat
     assert all("put them back as they were before this test" in text for text in texts.values())
     named = {name: text.splitlines()[0] for name, text in texts.items()}
     assert named["test_registers_a_kind_outside_the_seam"].startswith(
-        "kilearn-run's signal kinds were left changed by this test")
+        "This test left kilearn-run's signal kinds changed (its set-up to its tear-down)")
     assert named["test_registers_a_provider_outside_the_seam"].startswith(
-        "kilearn-cloud's providers were left changed by this test")
+        "This test left kilearn-cloud's providers changed")
     assert named["test_leaves_two_registries_changed"].startswith(
-        "kilearn-run's environments and kilearn-run's signal kinds were left changed by this test")
+        "This test left kilearn-run's environments and kilearn-run's signal kinds changed")
     assert "kilearn-run's environments inside `with kilearn_run.testing.isolated_environments():`" in texts[
         "test_leaves_two_registries_changed"]
     assert "`with kilearn_cloud.testing.isolated_providers():`" in texts["test_changes_a_provider_s_scheme"]
@@ -212,9 +214,10 @@ def test_a_run_that_leaves_the_registries_as_they_were_passes_without_the_summar
     """Tests that read the registries, or register inside their seams, fail nothing, and the run has no summary."""
     source = ('def test_reads():\n    assert rc.signal_kinds() and envs.registered() and kilearn_cloud.providers()\n\n'
               'def test_in_the_seams():\n'
-              '    with isolated_signal_kinds(), isolated_environments(), isolated_providers():\n'
+              '    with isolated_signal_kinds(), isolated_environments(), isolated_providers(), isolated_site():\n'
               '        rc.register_signal_kind("seam_pg", by="a-project")\n'
-              '        kilearn_cloud.register_provider("seam-cloud", artifact_scheme="gs", by="a-project")\n')
+              '        kilearn_cloud.register_provider("seam-cloud", artifact_scheme="gs", by="a-project")\n'
+              '        site.register(site.Site(name="a-project"))\n')
     code, outcomes = _run(tmp_path, source)
     assert code == pytest.ExitCode.OK
     assert outcomes == {"test_reads": ("passed", None), "test_in_the_seams": ("passed", None)}
@@ -226,6 +229,7 @@ import pytest
 
 rc.register_signal_kind("collected_pg", by="a-project")  # as a project's module registers its kinds when imported
 kilearn_cloud.register_provider("collected-cloud", artifact_scheme="s3", by="a-project")
+site.register(site.Site(name="a-collected-project"))
 
 @pytest.fixture
 def leaves_a_provider_and_fails():
@@ -241,14 +245,14 @@ def test_whose_tear_down_fails_too(leaves_a_provider_and_fails):
 
 def test_last():
     assert "collected_pg" in rc.signal_kinds() and "collected-cloud" in kilearn_cloud.providers()
-    assert "torn-cloud" not in kilearn_cloud.providers()
+    assert "torn-cloud" not in kilearn_cloud.providers() and site.current().name == "a-collected-project"
 '''
 
 
 def test_a_registration_while_collecting_blames_no_test_and_fails_the_run(tmp_path, seams, capsys):
-    """Kinds and providers registered while the tests are collected (their modules were loaded before) fail no test,
-    not even the first, are not put back, and fail the run; the summary names the file that was being collected. A
-    tear-down that fails after registering keeps its own error, and its provider is put back all the same."""
+    """Kinds, providers and a site registered while the tests are collected (their modules were loaded before) fail no
+    test, not even the first, are not put back, and fail the run; the summary names the file that was being collected.
+    A tear-down that fails after registering keeps its own error, and its provider is put back all the same."""
     code, outcomes = _run(tmp_path, IN_NO_TEST)
     assert code == pytest.ExitCode.TESTS_FAILED
     assert outcomes["test_first"] == ("passed", None) and outcomes["test_last"] == ("passed", None)
@@ -256,9 +260,11 @@ def test_a_registration_while_collecting_blames_no_test_and_fails_the_run(tmp_pa
     assert call == "passed" and "RuntimeError: a tear-down of its own that fails" in error
     assert "were left changed" not in error
     assert "collected_pg" in rc.signal_kinds() and "torn-cloud" not in cloud.providers()  # the seams take them out
+    assert site.current() == site.Site(name="a-collected-project")
     summary = _summary(capsys.readouterr().out)
     assert "against each registry's baseline:\n  kilearn_cloud._PROVIDERS: 'collected-cloud' added ('s3')" in summary
     assert "  kilearn_run.recipe._SIGNAL_KINDS: 'collected_pg' added ('a-project')" in summary
+    assert f"  kilearn_run.site._SITE: {[site.Site(name='a-collected-project')]!r}, was []" in summary
     collected = next(line for line in summary.splitlines() if line.startswith("seen after collecting "))
     assert collected.split(":", 1)[0].endswith(".py, in no test") and "'collected-cloud' added" in collected
     assert not [line for line in summary.splitlines() if line.startswith("seen before ")]  # once, after collecting
@@ -284,9 +290,11 @@ LASTS = '''
 def test_registers_outside_the_seams():
     rc.register_signal_kind("toy_pg", by="a-project")
     kilearn_cloud.register_provider("toy-cloud", artifact_scheme="s3", by="a-project")
+    site.register(site.Site(name="a-project"))
 
 def test_after_the_leak():
     assert "toy_pg" in rc.signal_kinds() and "toy-cloud" in kilearn_cloud.providers()
+    assert site.current().name == "a-project"
 '''
 
 
@@ -299,7 +307,76 @@ def test_negative_control_a_run_that_blocks_the_guard_by_either_name_fails_no_le
     assert code == pytest.ExitCode.OK and all(outcome == ("passed", None) for outcome in outcomes.values())
     assert rc.signal_kinds()["toy_pg"] == "a-project" and rc.SIGNAL_KINDS[-1] == "toy_pg"
     assert cloud.providers()["toy-cloud"] == {"artifact_scheme": "s3", "by": "a-project"}
+    assert site.current() == site.Site(name="a-project")
     assert "registries were left changed" not in capsys.readouterr().out
+
+
+SITES = '''
+import pytest
+
+REGISTRY = site._SITE  # the list as collected
+
+
+@pytest.fixture
+def a_site_of_its_own():
+    with isolated_site():
+        site.register(site.Site(name="a-project"))
+        yield site.current()
+
+
+@pytest.fixture(scope="module")
+def a_site_for_the_module():
+    with isolated_site():
+        site.register(site.Site(name="a-module-project"))
+        yield site.current()
+
+
+def test_registers_a_site_outside_the_seam():
+    site.register(site.Site(name="a-project"))
+
+def test_after_the_leak():
+    assert site.current() is None and site._SITE is REGISTRY
+    site.register(site.Site(name="another-project"))  # refused had the leak lasted
+    REGISTRY.clear()
+
+def test_registers_inside_the_seam():
+    with isolated_site():
+        site.register(site.Site(name="another-project"))
+
+def test_in_a_fixture_of_its_own(a_site_of_its_own):
+    site.register(site.Site(name="a-project"))  # the same project again: replaced, inside the fixture's block
+    assert site.current() is not a_site_of_its_own and site.current() == a_site_of_its_own
+
+def test_first_under_a_fixture_of_the_module(a_site_for_the_module):
+    assert site.current() is a_site_for_the_module
+
+def test_second_under_a_fixture_of_the_module(a_site_for_the_module):
+    assert site.current() is None and site._SITE is REGISTRY
+'''
+
+
+def test_a_site_left_registered_fails_its_test_and_the_guard_empties_the_same_list(tmp_path, seams, capsys):
+    """kilearn-run's site is a list, compared whole. A site a test registers outside `isolated_site()` fails that test
+    at its tear-down, naming the site, and the guard puts back what the list held in the list itself, so the test
+    after it may register another project's (`register` refuses one while a site is there). A site registered inside
+    the seam, in the test or in a fixture of its own, fails nothing. A fixture of a module's that registers, even
+    inside the seam, is blamed on its first test, and its site is gone for the next: the guard put the list back."""
+    registry = site._SITE
+    code, outcomes = _run(tmp_path, SITES)
+    assert code == pytest.ExitCode.TESTS_FAILED
+    assert all(call == "passed" for call, _ in outcomes.values()) and len(outcomes) == 6
+    assert _failed(outcomes) == {
+        "test_registers_a_site_outside_the_seam": [
+            f"  kilearn_run.site._SITE: {[site.Site(name='a-project')]!r}, was []"],
+        "test_first_under_a_fixture_of_the_module": [
+            f"  kilearn_run.site._SITE: {[site.Site(name='a-module-project')]!r}, was []"]}
+    text = outcomes["test_registers_a_site_outside_the_seam"][1]
+    assert text.startswith("This test left kilearn-run's site changed (its set-up to its tear-down)")
+    assert "A test registers kilearn-run's site inside `with kilearn_run.testing.isolated_site():`" in text
+    assert site._SITE is registry and registry == []
+    summary = _summary(capsys.readouterr().out)
+    assert "against each registry's baseline:\n  (as they were: each change was put back)" in summary
+    assert summary.count("seen after ") == 2
 
 
 FIRST_LOADED = '''
@@ -498,7 +575,8 @@ def test_no_module_of_the_packages_registers_when_imported_but_those_the_guard_l
     """Imported one at a time, each with a check after it, no module of kilearn, kilearn-cloud or kilearn-run changes
     a registry whose module was loaded before it, but kilearn-run's signals, which register the pair and soft signals
     into kilearn.spec: without AT_IMPORT, the guard would take them for a leak. Every table REGISTRIES names is a dict
-    of its module."""
+    or a list of its module, and is compared: kilearn-run's site among them, which no module registers when imported
+    (a spawned replica registers the one it was given when it starts)."""
     assert in_a_process["every module"] and in_a_process["imports"] == []
     [(when, lines)] = in_a_process["unlisted"]
     assert when.startswith("after importing kilearn_run") and all(line.startswith("kilearn.spec.") for line in lines)
@@ -562,13 +640,14 @@ def test_a_run_of_kilearn_clouds_suite_alone_loads_neither_kilearn_nor_torch():
 
 def test_the_guard_of_this_run_took_each_registry_s_baseline_from_its_module_as_loaded(request):
     """This run's guard (the root conftest's) took each light registry's baseline when it first found its module
-    loaded: kilearn-run's built-in kinds and the one binding of their tuple, its toy environment, kilearn-cloud's own
-    providers."""
+    loaded: kilearn-run's built-in kinds and the one binding of their tuple, its toy environment, no site,
+    kilearn-cloud's own providers."""
     guard = request.config.pluginmanager.get_plugin(rg.NAME)
     assert type(guard).__name__ == "RegistryGuard"
     assert guard.start["kilearn_run.recipe._SIGNAL_KINDS"] == dict.fromkeys(BUILT_IN, "kilearn-run")
     assert [k for k in guard.start if k.endswith(".SIGNAL_KINDS")] == ["kilearn_run.recipe.SIGNAL_KINDS"]
     assert guard.start["kilearn_run.recipe.SIGNAL_KINDS"] == BUILT_IN
     assert guard.start["kilearn_run.envs._BY"] == ENVIRONMENTS
+    assert guard.start["kilearn_run.site._SITE"] == []
     assert guard.start["kilearn_cloud._PROVIDERS"] == PROVIDERS
     assert guard.start["kilearn_cloud._REGISTERED_PROVIDERS"] == {}

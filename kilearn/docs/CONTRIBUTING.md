@@ -146,11 +146,13 @@ committed or not) fails nothing.
 
 A test registers inside the registry's seam, in the test or in a fixture of the test's own scope: kilearn's onboard
 tables (`isolated_onboarding()`), contracts (`isolated_contracts()`) and spec tables (`restored` over all four),
-kilearn-run's signal kinds (`isolated_signal_kinds()`) and environments (`isolated_environments()`), kilearn-cloud's
-providers (`isolated_providers()`). The conftests compare each registry's tables, and every kilearn-run module's binding
-of `SIGNAL_KINDS`, before and after every test (`tools/registry_guard.py`): a test that leaves one changed fails at its
-tear-down, naming each change, and the guard puts it back as it was before the test; a registration while the tests
-are collected fails the run and no test. A control that shows what a run did before a guard turns it off:
+kilearn-run's signal kinds (`isolated_signal_kinds()`), environments (`isolated_environments()`) and site
+(`isolated_site()`), kilearn-cloud's providers (`isolated_providers()`). The conftests compare each registry's tables,
+and every kilearn-run module's binding of `SIGNAL_KINDS`, before and after every test (`tools/registry_guard.py`): a
+test that leaves one changed fails at its tear-down, naming each change, and the guard puts it back as it was before
+the test; a registration while the tests are collected fails the run and no test. A fixture of a wider scope that
+registers is blamed on its first test, so kilearn-run's tests register the site they run as for each test
+(`run/tests/conftest.py`'s `site_of_the_tests`). A control that shows what a run did before a guard turns it off:
 `-p no:kilearn-registry-guard` (or its first name, `-p no:kilearn-signal-kind-guard`), or `-p no:kilearn-records-guard`
 for the records guard.
 

@@ -19,6 +19,7 @@ from kilearn.testing import patched, tiny_config, word_level_tokenizer
 
 from kilearn_run import serve, site, testing
 from kilearn_run import envs, recipe, signals  # noqa: F401 - loaded before the registry guard, which compares from here
+# (`site` above too: the guard compares its list from before the first test file is collected)
 
 
 # The records guard (tools/records_guard.py), as kilearn's tests register it, and the registry guard
@@ -78,11 +79,14 @@ def _admission(policy, records_dir, *, records):
     return testing.admitter(policy, records_dir if records_dir is not None else records)
 
 
-@pytest.fixture(scope="session", autouse=True)
+@pytest.fixture(autouse=True)
 def site_of_the_tests(tiny_records):
     """The tests run as a project: a site whose admission goes through support records, so that a runner or a rollout
-    trainer given `records_dir=tiny_records` admits through them. The site there was before is back afterwards (a
-    registration lasts for the process): it is registered inside `testing.isolated_site()`."""
+    trainer given `records_dir=tiny_records` admits through them. Each test registers it, inside
+    `testing.isolated_site()`, and the site there was before is back after the test (a registration lasts for the
+    process), so the registry guard sees every test leave the site as it found it. Registered for the session, it
+    would be set up in the first test's set-up: the guard would fail that test and take the site away from the rest.
+    No fixture of a wider scope reads the site."""
     with testing.isolated_site():
         site.register(site.Site(name="kilearn-run-tests",
                                 admission=functools.partial(_admission, records=tiny_records)))
