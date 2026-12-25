@@ -2,13 +2,15 @@
 import copy
 import json
 from pathlib import Path
+import subprocess
 from types import SimpleNamespace
 
 import pytest
 import torch
 
-from kilearn import checkpoint as ck, manifest as mf
+from kilearn import checkpoint as ck, cli, manifest as mf
 from kilearn.cli import accelerator_gate as gate
+from kilearn.testing import patched
 
 
 def profile():
@@ -119,20 +121,22 @@ def test_cpu_protocol_exercises_actual_training_process_resume_and_independent_s
     assert result["environment"]["device"] == "cpu"
 
 
-def test_failed_device_stage_is_retained_and_does_not_claim_pass(tmp_path, monkeypatch):
+def test_failed_device_stage_is_retained_and_does_not_claim_pass(tmp_path):
     def failure(*args, **kwargs):
         raise RuntimeError("injected unsupported accelerator operation")
-    monkeypatch.setattr(gate, "_correctness", failure)
-    result = gate.run(profile(), tmp_path / "run")
+    with patched(cli, _correctness=failure):
+        result = gate.run(profile(), tmp_path / "run")
     assert not result["passed"] and result["status"] == "failed"
-    assert result["stages"]["correctness"]["error_type"] == "RuntimeError"
+    assert result["stages"]["correctness"] == {"passed": False, "error_type": "RuntimeError",
+                                               "error": "injected unsupported accelerator operation"}
 
 
-def test_resume_worker_refuses_changed_profile_before_loading_state(tmp_path, monkeypatch):
+def test_resume_worker_refuses_changed_profile_before_loading_state(tmp_path):
+    # The request names no environment and no checkpoint, so a worker that read either before this check fails on the
+    # missing key instead of refusing here: no stub of the checkpoint's load is needed, and none would be reached.
     request = {"profile": profile(), "profile_sha256": "0" * 64, "implementation": gate._implementation()}
     path = tmp_path / "request.json"
     path.write_text(json.dumps(request), encoding="utf-8")
-    monkeypatch.setattr(ck, "load", lambda *args: pytest.fail("profile must be checked before checkpoint access"))
     with pytest.raises(ValueError, match="profile or implementation"):
         gate._resume_worker(path)
 
@@ -155,34 +159,44 @@ def test_nested_resume_comparison_checks_optimizer_rng_shapes_and_nonfinite_valu
 
 def test_disabled_determinism_cannot_qualify_even_when_all_measurement_stages_claim_success(tmp_path, monkeypatch):
     # This tests only the decision boundary; synthetic stage records are never hardware evidence.
-    monkeypatch.setattr(gate, "_configure", lambda _: torch.device("mps"))
-    monkeypatch.setattr(gate, "_environment", lambda _: {"test_only": True})
+    configured = []
+    def configure(spec):
+        configured.append(spec["device"])
+        return torch.device("mps")
+    def claim(*args, **kwargs):
+        return {"passed": True, "test_only": True}
     original_to = torch.nn.Module.to
     def cpu_for_policy_test(self, *args, **kwargs):
         return original_to(self, "cpu")
     monkeypatch.setattr(torch.nn.Module, "to", cpu_for_policy_test)
-    for name in ("_correctness", "_performance", "_resume", "_serving"):
-        monkeypatch.setattr(gate, name, lambda *a, **k: {"passed": True, "test_only": True})
-    result = gate.run(profile() | {"device": "mps", "deterministic_algorithms": False}, tmp_path / "run")
+    stages = dict.fromkeys(("_correctness", "_performance", "_resume", "_serving"), claim)
+    with patched(cli, _configure=configure, _environment=lambda _: {"test_only": True}, **stages):
+        result = gate.run(profile() | {"device": "mps", "deterministic_algorithms": False}, tmp_path / "run")
+    # On an MPS machine the real _configure gives the same device: what the fake was asked shows it was the one used
+    assert configured == ["mps"] and result["environment"] == {"test_only": True}
+    assert result["stages"] == {stage: claim() for stage in gate.STAGES}
     assert result["status"] == "diagnostic_only" and not result["passed"]
 
 
-@pytest.mark.parametrize("failure", ["memory", "throughput"])
-def test_performance_requires_both_declared_resource_bounds(tmp_path, monkeypatch, failure):
-    # Actual CPU optimizer work with controlled measurement inputs; no device result is claimed.
+@pytest.mark.parametrize("failure", [None, "memory", "throughput"])
+def test_performance_requires_both_declared_resource_bounds(tmp_path, failure):
+    # Actual CPU optimizer work with controlled measurement inputs; no device result is claimed. With both bounds met
+    # the same measurements pass, so each failure below is that bound's.
     spec = profile()
     model = gate._build(spec)
     optimizer = gate._optimizer(model, spec)
     run = gate.loop.start(model, gate.kp.Full(), "fp32", optimizer)
     original_batch = gate._batch
-    monkeypatch.setattr(gate, "_batch", lambda p, i, d, v: original_batch(p, i, torch.device("cpu"), v))
-    monkeypatch.setattr(gate, "_synchronize", lambda _: None)
     memory = spec["bounds"]["max_observed_memory_bytes"] + 1 if failure == "memory" else 1
-    monkeypatch.setattr(gate, "_memory", lambda _: {"driver_allocated_bytes": memory})
     if failure == "throughput":
         spec["bounds"]["min_supervised_tokens_per_second"] = 1e30
-    result = gate._performance(model, optimizer, run, spec, SimpleNamespace(type="mps"))
-    assert not result["passed"] and result["supervised_tokens_per_second"] > 0
+    device, synchronized = SimpleNamespace(type="mps"), []
+    with patched(cli, _batch=lambda p, i, d, v: original_batch(p, i, torch.device("cpu"), v),
+                 _synchronize=synchronized.append, _memory=lambda _: {"driver_allocated_bytes": memory}):
+        result = gate._performance(model, optimizer, run, spec, device)
+    # The measurements are this test's: an MPS machine's own synchronize and memory would answer too
+    assert synchronized and all(d is device for d in synchronized) and result["max_observed_memory_bytes"] == memory
+    assert result["passed"] is (failure is None) and result["supervised_tokens_per_second"] > 0
 
 
 def test_a_forward_only_match_cannot_hide_broken_training_gradients():
@@ -210,10 +224,10 @@ def test_resume_cannot_pass_when_omission_controls_are_insensitive(tmp_path, mon
     def insensitive_worker(command, **kwargs):
         request = json.loads(Path(command[-1]).read_text(encoding="utf-8"))
         torch.save(captured["value"], request["output"])
-    monkeypatch.setattr(gate, "_snapshot", remember)
-    monkeypatch.setattr(gate.subprocess, "run", insensitive_worker)
-    result = gate._resume(model, optimizer, run, spec, torch.device("cpu"), tmp_path, "a" * 64,
-                          gate._implementation(), {"test_only": True})
+    monkeypatch.setattr(subprocess, "run", insensitive_worker)
+    with patched(cli, _snapshot=remember):
+        result = gate._resume(model, optimizer, run, spec, torch.device("cpu"), tmp_path, "a" * 64,
+                              gate._implementation(), {"test_only": True})
     assert result["branches"]["none"]["all_match"]
     assert result["branches"]["optimizer"]["all_match"] and result["branches"]["rng"]["all_match"]
     assert not result["passed"]

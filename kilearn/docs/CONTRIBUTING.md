@@ -128,9 +128,11 @@ they call it (`from kilearn_run import site`, then `site.environment()`), and th
 function of `kilearn_run.site` itself.
 
 `monkeypatch.setitem` on a registry's own dict reaches every reader already, and so does a setting read through its
-package when it is used (`w2.DENSE_BLOCK`). What belongs to the process (`sys.argv`, `sys.path`, `torch.load`) is
-patched as before. Older tests that patch module globals are converted as their files are next touched. A stub that
-the test's path no longer reaches (the test still passes with the real function made to raise) is removed instead.
+package when it is used (`w2.DENSE_BLOCK`). What belongs to the process (`sys.argv`, `sys.path`, `torch.load`,
+`subprocess.run`) is patched as before, on its own module (`subprocess`, not a gate's `gate.subprocess`), so that the
+patch names nothing of kilearn's for a move to take away. Older tests that patch module globals are converted as their
+files are next touched. A stub that the test's path no longer reaches (the test still passes with the real function
+made to raise) is removed instead.
 
 A registry that another package fills when it is imported (kilearn-run's pair and soft signals, in `kilearn.spec`'s
 tables) is cut down to kilearn's own entries in place, inside `restored`, never rebound to filtered copies:
