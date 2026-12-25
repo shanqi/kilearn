@@ -13,6 +13,8 @@ trains (a multimodal release puts the text layers one level deeper, say). This m
   load     a PEFT folder -> a model's live adapter, in place, refused unless it is a plain LoRA of exactly that
            adapter's rank, alpha, modules and shapes
   same     whether a PEFT folder holds exactly an adapter artifact's tensors as it serves
+  deltas   a PEFT folder -> each module's change to its weight, alpha/r · B·A in float32 (what a merge adds; no
+           model needed)
   soup     PEFT folders of one run -> one folder, each A and B the weighted mean of theirs (adapters.soup's "factors"
            arithmetic, on what the server serves; no model needed)
   digest   a safetensors file's tensors (names, dtypes, shapes, bytes) hashed without its metadata, so two writes of
@@ -42,8 +44,8 @@ from safetensors.torch import load_file, save_file
 from kilearn import manifest as mf
 from kilearn.tensorfile import digest, header  # torch-free, so a sampling process reads digests without torch
 
-__all__ = ["CONFIG_FILE", "DTYPES", "Names", "SOUP_FILE", "WEIGHTS_FILE", "digest", "export", "header", "load",
-           "modules", "same", "save", "soup", "write"]
+__all__ = ["CONFIG_FILE", "DTYPES", "Names", "SOUP_FILE", "WEIGHTS_FILE", "deltas", "digest", "export", "header",
+           "load", "modules", "same", "save", "soup", "write"]
 
 PEFT_PREFIX = "base_model.model."  # adapters.PEFT_PREFIX: PEFT's own, before every module name
 CONFIG_FILE = "adapter_config.json"
@@ -299,6 +301,27 @@ def same(peft_dir: str | Path, adapter_dir: str | Path, *, names: Names = Names(
         return {"exact": False, "why": "names differ"}
     differ = sorted(n for n in ours if not torch.equal(ours[n], theirs[n].to(ours[n].dtype)))
     return {"exact": not differ, "tensors": len(ours), "differ": len(differ), "examples": differ[:3]}
+
+
+def deltas(peft_dir: str | Path) -> dict[str, torch.Tensor]:
+    """Each module's change to its weight in a PEFT folder: (lora_alpha / r) · B·A, in float32 from the stored
+    tensors, by the module's name as the folder has it (PEFT's prefix and the .lora_A/.lora_B part taken off). Refused
+    unless the folder is a plain LoRA (_plain: no rsLoRA, no DoRA, one rank) whose every module has an A of r rows and a
+    B of r columns."""
+    peft_dir = Path(peft_dir)
+    rank, alpha = _plain(json.loads((peft_dir / CONFIG_FILE).read_text(encoding="utf-8")), peft_dir)
+    tensors = load_file(str(peft_dir / WEIGHTS_FILE))
+    modules(tensors)
+    out = {}
+    for name in sorted(tensors):
+        if not name.endswith(".lora_A.weight"):
+            continue
+        a = tensors[name].to(torch.float32)
+        b = tensors[name[: -len("lora_A.weight")] + "lora_B.weight"].to(torch.float32)
+        if a.dim() != 2 or b.dim() != 2 or a.shape[0] != rank or b.shape[1] != rank:
+            raise ValueError(f"{name}: A {tuple(a.shape)} and B {tuple(b.shape)} are not a rank-{rank} pair")
+        out[_module(name)] = (alpha / rank) * (b @ a)
+    return out
 
 
 SOUP_CONFIG_KEYS = ("peft_type", "r", "lora_alpha", "target_modules")  # what the folders of one soup must share

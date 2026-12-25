@@ -138,6 +138,17 @@ module kilearn.gguf.ternary
   on_offsets: def kilearn.gguf.ternary.on_offsets(level: 'torch.Tensor', scales: 'torch.Tensor', reference: 'torch.Tensor | None', bits: 'int', latents: 'str' = 'level') -> 'tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict]'
   placed_in_cells: def kilearn.gguf.ternary.placed_in_cells(level: 'torch.Tensor', offset: 'torch.Tensor', reference: 'torch.Tensor', per_weight: 'torch.Tensor') -> 'torch.Tensor'
 
+module kilearn.gptq
+  BLOCK: int = 128
+  DAMP: float = 0.01
+  dequantize: def kilearn.gptq.dequantize(codes: 'torch.Tensor', scales: 'torch.Tensor', mins: 'torch.Tensor', *, group: 'int') -> 'torch.Tensor'
+  factors: def kilearn.gptq.factors(h: 'torch.Tensor', damp: 'float' = 0.01) -> 'tuple[torch.Tensor, torch.Tensor]'
+  kept: def kilearn.gptq.kept(fused: 'torch.Tensor', target: 'torch.Tensor', update: 'torch.Tensor', h: 'torch.Tensor') -> 'dict[str, float]'
+  nearest: def kilearn.gptq.nearest(w: 'torch.Tensor', scales: 'torch.Tensor', mins: 'torch.Tensor', *, group: 'int', bits: 'int') -> 'torch.Tensor'
+  pack: def kilearn.gptq.pack(codes: 'torch.Tensor', bits: 'int') -> 'torch.Tensor'
+  quantize: def kilearn.gptq.quantize(w: 'torch.Tensor', scales: 'torch.Tensor', mins: 'torch.Tensor', order: 'torch.Tensor', u: 'torch.Tensor', *, group: 'int', bits: 'int', block: 'int' = 128) -> 'torch.Tensor'
+  unpack: def kilearn.gptq.unpack(words: 'torch.Tensor', bits: 'int', cols: 'int') -> 'torch.Tensor'
+
 module kilearn.loop
   MismatchRefused: class kilearn.loop.MismatchRefused(ValueError)(step: 'int', failures: 'Sequence[str]', mismatch: 'dict')
   Partial: class kilearn.loop.Partial(object)(signals: 'Sequence[Signal]', *, gate: 'ks.MismatchGate | None' = None, max_grad_norm: 'float | None' = None)
@@ -263,6 +274,7 @@ module kilearn.peft
     .trained(self, name: 'str') -> 'str'
   SOUP_FILE: str = 'soup.json'
   WEIGHTS_FILE: str = 'adapter_model.safetensors'
+  deltas: def kilearn.peft.deltas(peft_dir: 'str | Path') -> 'dict[str, torch.Tensor]'
   digest: def kilearn.tensorfile.digest(path: 'str | Path') -> 'str'
   export: def kilearn.peft.export(adapter_dir: 'str | Path', out_dir: 'str | Path', *, names: 'Names' = Names(ours='', theirs=''), template: 'Mapping[str, Any] | None' = None, targets: 'str | None' = None, dtype: 'str' = 'bf16', metadata: 'Mapping[str, str] | None' = None, expected: 'set[str] | None' = None) -> 'dict[str, Any]'
   header: def kilearn.tensorfile.header(path: 'str | Path') -> 'tuple[dict[str, Any], int]'
