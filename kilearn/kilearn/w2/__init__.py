@@ -24,7 +24,7 @@ from kilearn.w2.rotation import (ANGLES, FACTORS, FUSED, HELD_PRODUCT, HELD_ROTA
                                  SIGN_BOUND, Factored, _FactoredTurn, _Reflect, _Turn, _TurnStaged, _angles_mark,
                                  _butterfly, _factored, _factored_back, _full_fp32, _hard_flips, _mix_stage, _rebased,
                                  _reflect, _sign_gradient, _staged, _staged_back, _turned, angle_shape, butterfly,
-                                 factor_split, factors)
+                                 factor_split, factors, split_products)
 from kilearn.w2.hard import (_HardLinear, _LOG_RANGE, _Offset, _fast_levels, _levels, _offset_held, _offset_value,
                              _scale, hard_w2, levels, offset_value)
 from kilearn.w2.layer import W2Linear
@@ -41,7 +41,7 @@ __all__ = ["ANGLES", "DENSE_BLOCK", "Grid", "GridEmbedding", "OFFSETS", "Scheme"
            "export", "factors", "fix_rotation", "fix_signs", "fuse", "hold_rotation", "install", "latent_names",
            "levels", "linears", "offset_names", "offset_value", "offsets_in_use", "quantize", "rebuild",
            "rotation_moved", "round_to_fp16", "scale_names", "seeded_signs", "sign_latent_names", "signed_fwht",
-           "signs_flipped", "table_latent_names", "table_scale_names", "tables", "to_bytes", "to_plain",
+           "signs_flipped", "split_products", "table_latent_names", "table_scale_names", "tables", "to_bytes", "to_plain",
            "train_rotation", "train_signs", "unfuse"]
 
 

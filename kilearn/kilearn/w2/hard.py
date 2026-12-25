@@ -12,8 +12,8 @@ import torch.nn.functional as F
 
 from kilearn.w2.grid import FP16_MAX, FP16_TINY, Grid, W2
 from kilearn.w2.codec import _fwht, _ids, _value
-from kilearn.w2.rotation import (SIGN_BOUND, Factored, _factored, _factored_back, _rebased, _reflect, _sign_gradient,
-                                 _staged, _staged_back)
+from kilearn.w2.rotation import (SIGN_BOUND, Factored, _factored, _factored_back, _product, _rebased, _reflect,
+                                 _sign_gradient, _staged, _staged_back)
 
 __all__: list[str] = []
 
@@ -203,7 +203,7 @@ class _HardLinear(torch.autograd.Function):
                     elif needs_turn and ctx.angles is None:
                         # that master is the stored weight times the matrix: dL/dT = Σ Wᵀ·(dL/dM·T)
                         stored = module.weight if shift is None else module.weight + shift
-                        to_turn = stored.reshape(-1, module.block).T @ to_master.reshape(-1, module.block)
+                        to_turn = _product(stored.reshape(-1, module.block).T, to_master.reshape(-1, module.block))
                     elif needs_turn:  # a wide block: the angles' own gradient, back through the stages
                         value = master if shift is None else master + shift  # the weight in the basis in use
                         value = value.clone() if value is module.weight else value  # the stored tensor is not overwritten

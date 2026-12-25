@@ -141,10 +141,10 @@ class _Turn(torch.autograd.Function):
         flat = gradient.reshape(-1, ctx.block)
         to_x = to_matrix = None
         if ctx.needs_input_grad[0]:
-            back = _fwht(gradient, ctx.block) if ctx.hadamard else (flat @ matrix.T).view_as(gradient)
+            back = _fwht(gradient, ctx.block) if ctx.hadamard else _product(flat, matrix.T).view_as(gradient)
             to_x = (back * ctx.signs).to(ctx.dtype)
         if ctx.needs_input_grad[2]:
-            to_matrix = matrix @ (rotated.float().reshape(-1, ctx.block).T @ flat)
+            to_matrix = _product(matrix, _product(rotated.float().reshape(-1, ctx.block).T, flat))
         return to_x, None, to_matrix, None, None, None
 
 
@@ -187,7 +187,77 @@ def _turned(t: torch.Tensor, turn: torch.Tensor, block: int) -> torch.Tensor:
     """t·T along the last dimension, block by block, T one [block, block] matrix for every block. In the dtype of
     its arguments under any compute contract: a rotation taken in bf16 would round what it turns."""
     with torch.autocast(t.device.type, enabled=False):
-        return (t.reshape(-1, block) @ turn).view_as(t)
+        return _product(t.reshape(-1, block), turn).view_as(t)
+
+
+_SPLIT = [False]  # see `split_products`
+SPLIT_CHUNK = 65536  # rows, or terms of the sum, a split product takes at a time: bounds what its parts hold
+
+
+def split_products(enabled: bool = True) -> bool:
+    """Take the rotation's fp32 products (the activation's turn, the master's, and both of their gradients) on
+    the tensor cores, each factor split into three bf16 parts, and return the setting it replaces. Off by
+    default, and process-wide, as torch's own matmul settings are.
+
+    Under 'highest' precision (`_full_fp32`) a GB200 takes an fp32 product on its CUDA cores, about a fifteenth
+    of its bf16 rate. Here a = a₀ + a₁ + a₂, each part bf16 and each the bf16 rounding of what the ones before it
+    leave, so the three hold a's 24 bits of mantissa; a·b is the six products aᵢ·bⱼ with i + j ≤ 2, smallest
+    first, each a bf16 product with fp32 accumulation and an fp32 result. The three left out are below fp32's
+    rounding of the sum. So it agrees with the fp32 product to fp32 rounding, not to the bit: a different sum of
+    the same terms. TF32 is still refused: it keeps ten bits. Nothing it changes is in a checkpoint or record."""
+    before, _SPLIT[0] = _SPLIT[0], bool(enabled)
+    return before
+
+
+def _product(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """a·b for two fp32 matrices: in full fp32, or as `split_products` takes it."""
+    if (not _SPLIT[0] or a.dtype != torch.float32 or b.dtype != torch.float32
+            or (torch.is_grad_enabled() and (a.requires_grad or b.requires_grad))):
+        return a @ b  # a product in a graph keeps autograd's own: the split parts' product has no derivative
+    rows, terms = a.shape
+    if rows > SPLIT_CHUNK and rows >= terms:  # an activation's turn: a row at a time is a row of the result
+        out = a.new_empty(rows, b.shape[1])
+        parts = _split3(b)
+        for first in range(0, rows, SPLIT_CHUNK):
+            out[first:first + SPLIT_CHUNK] = _split_sum(_split3(a[first:first + SPLIT_CHUNK]), parts)
+        return out
+    if terms > SPLIT_CHUNK:  # a gradient summed over every row: the sum taken a chunk of terms at a time
+        out = None
+        for first in range(0, terms, SPLIT_CHUNK):
+            part = _split_sum(_split3(a[:, first:first + SPLIT_CHUNK]), _split3(b[first:first + SPLIT_CHUNK]))
+            out = part if out is None else out.add_(part)
+        return out
+    return _split_sum(_split3(a), _split3(b))
+
+
+def _split3(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Three bf16 parts whose sum is x to fp32's precision: each the bf16 rounding of what the ones before leave."""
+    high = x.to(torch.bfloat16)
+    rest = x - high.float()
+    middle = rest.to(torch.bfloat16)
+    return high, middle, rest.sub_(middle.float()).to(torch.bfloat16)
+
+
+def _split_sum(a: tuple, b: tuple) -> torch.Tensor:
+    """Σ aᵢ·bⱼ over i + j ≤ 2, the smallest terms first, in fp32."""
+    out = _bf16_product(a[2], b[0])
+    for i, j in ((1, 1), (0, 2), (1, 0), (0, 1), (0, 0)):
+        out.add_(_bf16_product(a[i], b[j]))
+    return out
+
+
+def _bf16_product(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """A product of bf16 matrices, accumulated and returned in fp32: on the tensor cores on a GPU, with no
+    reduction taken in bf16; on the CPU, which has no such product, the same exact bf16 values multiplied in fp32."""
+    if not a.is_cuda:
+        return a.float() @ b.float()
+    settings = torch.backends.cuda.matmul
+    before = settings.allow_bf16_reduced_precision_reduction
+    settings.allow_bf16_reduced_precision_reduction = False
+    try:
+        return torch.mm(a, b, out_dtype=torch.float32)
+    finally:
+        settings.allow_bf16_reduced_precision_reduction = before
 
 
 def _full_fp32() -> None:

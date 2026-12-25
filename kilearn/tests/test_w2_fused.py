@@ -2,8 +2,12 @@
 width about 2^(k/2) — its two factors — in place of one product with its [block, block] matrix: the activation's
 turn, the master's from its stored basis, and both backward passes. It is how the rotation is computed, not what,
 so every claim here is an agreement with the matrix to fp32 rounding, with a negative control that the tolerance
-can tell one rotation from another, or an agreement to the bit where nothing is computed differently."""
+can tell one rotation from another, or an agreement to the bit where nothing is computed differently.
 
+The same claims hold the rotation's fp32 products split into bf16 parts for the tensor cores (`w2.split_products`):
+another way of computing the same products, held to the same tolerances."""
+
+import contextlib
 import copy
 import dataclasses
 
@@ -71,27 +75,40 @@ def _linear(reading, offsets, stored, moved=0.3):
     return module
 
 
-def _pass(module, nudge=0.0):
+@contextlib.contextmanager
+def _split(enabled=True):
+    """`w2.split_products` for the block inside, put back after it: it is process-wide."""
+    before = w2.split_products(enabled)
+    try:
+        yield
+    finally:
+        w2.split_products(before)
+
+
+def _pass(module, nudge=0.0, split=False):
     with torch.no_grad():
         module.angles().add_(nudge)
     x = torch.randn(7, 2048, generator=torch.Generator().manual_seed(2), requires_grad=True)
     target = torch.randn(7, 4, generator=torch.Generator().manual_seed(3))
-    y = module(x)
     leaves = [x, module.weight, module.w2_rho, module.angles()] + ([module.w2_offset] if module.offset_spec else [])
-    return [y.detach(), *torch.autograd.grad(((y - target) ** 2).sum(), leaves)], module.codes()
+    with _split(split):
+        y = module(x)
+        return [y.detach(), *torch.autograd.grad(((y - target) ** 2).sum(), leaves)], module.codes()
 
 
+@pytest.mark.parametrize("way", ["fused", "split"])
 @pytest.mark.parametrize("reading", ["basis", "layer"])
 @pytest.mark.parametrize("offsets", [False, True], ids=["w2", "w2m4"])
 @pytest.mark.parametrize("stored", [0.0, 0.2], ids=["from-hadamard", "from-stored-angles"])
-def test_a_fused_linear_is_the_matrix_one_to_fp32_rounding(reading, offsets, stored):
-    """The same linear, block 1,024, its angles moved, fused and not: the forward and every gradient — input,
-    master, scales, angles and, where the grid has them, the offsets — agree within 1e-5 of each tensor's
-    largest value (measured 1.4e-6 to 2.9e-6, as the stages against the matrix in test_w2_rotation.py), and the
-    codes are the same. Negative control: the matrix with the angles moved by another 1e-3 radians is far
-    outside it (measured 6e-3 to 0.43)."""
-    (matrix, codes), (fused, fused_codes) = (_pass(_linear(reading, offsets, stored)),
-                                             _pass(_fuse(_linear(reading, offsets, stored))))
+def test_a_fused_linear_is_the_matrix_one_to_fp32_rounding(way, reading, offsets, stored):
+    """The same linear, block 1,024, its angles moved, fused (or its products split) and not: the forward and
+    every gradient — input, master, scales, angles and, where the grid has them, the offsets — agree within 1e-5
+    of each tensor's largest value (measured 1.4e-6 to 2.9e-6 fused, as the stages against the matrix in
+    test_w2_rotation.py), and the codes are the same. Negative control: the matrix with the angles moved by
+    another 1e-3 radians is far outside it (measured 6e-3 to 0.43)."""
+    other_way = (_pass(_fuse(_linear(reading, offsets, stored))) if way == "fused" else
+                 _pass(_linear(reading, offsets, stored), split=True))
+    (matrix, codes), (fused, fused_codes) = _pass(_linear(reading, offsets, stored)), other_way
     assert torch.equal(codes, fused_codes)
     for a, b in zip(matrix, fused):
         assert float((a - b).abs().max()) <= 1e-5 * float(a.abs().max())
@@ -192,7 +209,7 @@ def _model(way, recompute=True):
             angles.add_(torch.randn(angles.shape, generator=generator) * 0.05)
     if recompute:
         km.recompute_layers(model, 1)
-    if way == "fused":
+    if way == "fused":  # ("split" changes no model: `_train` takes its products split)
         w2.fuse(model)
     elif way == "stages":  # the yardstick: today's path with its rotation taken stage by stage, another order of sums
         for module in w2.linears(model).values():
@@ -203,6 +220,11 @@ def _model(way, recompute=True):
 def _train(way, steps):
     """`steps` AdamW steps at the 27B Q2's rates (chain/chains/make_27b_10b.py): latent weights 1e-5; scales,
     offsets and rotation angles 1e-4."""
+    with _split(way == "split"):
+        return _train_now(way, steps)
+
+
+def _train_now(way, steps):
     model, params = _model(way)
     params.apply(model)
     latent = set(w2.latent_names(model)) | set(w2.table_latent_names(model))
@@ -253,8 +275,8 @@ def test_twenty_steps_fused_are_twenty_steps_of_the_matrix_to_rounding():
     At 1e-3 on every parameter a toy this small is chaotic: losses fall from 5.7 to 1.6 in 20 steps and the stages
     path itself ends 12% off the matrix's loss, so a cap on every loss there measures the toy, not the path."""
     steps = 20
-    (matrix, after, codes), (fused, fused_after, fused_codes), (stages, stages_after, stages_codes) = (
-        _train(w, steps) for w in ("matrix", "fused", "stages"))
+    (matrix, after, codes), (fused, fused_after, fused_codes), (stages, stages_after, stages_codes), split = (
+        _train(w, steps) for w in ("matrix", "fused", "stages", "split"))
     start, _ = _model("matrix", recompute=False)
     start = dict(start.named_parameters())
     moved = sum(float((after[n] - start[n].detach()).double().norm() ** 2) for n in after) ** 0.5
@@ -269,7 +291,45 @@ def test_twenty_steps_fused_are_twenty_steps_of_the_matrix_to_rounding():
     for step, (a, b, c) in enumerate(zip(matrix, fused, stages)):
         print(f"step {step:2d} loss {a[0]:.6f} fused {b[0] - a[0]:+.2e} stages {c[0] - a[0]:+.2e} | "
               f"grad norm {a[1]:.4f} fused {b[1] - a[1]:+.2e} stages {c[1] - a[1]:+.2e}")
-    print("fused", one, "\nstages", yardstick, flush=True)
-    assert abs(fused[0][0] - matrix[0][0]) <= 1e-3 * abs(matrix[0][0])
-    for key in one:
-        assert one[key] <= max(3 * yardstick[key], 1e-6), key
+    two = gaps(*split)
+    print("fused", one, "\nsplit", two, "\nstages", yardstick, flush=True)
+    for lines, gap in ((fused, one), (split[0], two)):
+        assert abs(lines[0][0] - matrix[0][0]) <= 1e-3 * abs(matrix[0][0])
+        for key in gap:
+            assert gap[key] <= max(3 * yardstick[key], 1e-6), key
+
+
+# --- split products ---------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("shape", [(300, 64, 48), (40, 500, 48)], ids=["rows", "terms"])
+def test_a_split_product_is_the_fp32_one_to_its_rounding_in_chunks_or_whole(monkeypatch, shape):
+    """Against the float64 product: the split product's error is within twice the fp32 product's own (each
+    under 1e-6 of the result's size), whole and in chunks of rows or of terms of the sum. Negative control: one
+    bf16 product, what a single part would give, is a hundred times further off. Off, it is `@` to the bit."""
+    rows, terms, cols = shape
+    generator = torch.Generator().manual_seed(7)
+    a = torch.randn(rows, terms, generator=generator) * torch.rand(rows, 1, generator=generator) * 10
+    b = torch.randn(terms, cols, generator=generator)
+    exact = a.double() @ b.double()
+    error = lambda c: float((c.double() - exact).abs().max()) / float(exact.abs().max())
+    plain = error(a @ b)
+    for chunk in (10 ** 6, 64):
+        monkeypatch.setattr(w2.rotation, "SPLIT_CHUNK", chunk)
+        with _split():
+            split = w2.rotation._product(a, b)
+        assert error(split) <= max(2 * plain, 1e-7) and error(split) < 1e-6, (chunk, error(split), plain)
+    assert error(a.bfloat16().float() @ b.bfloat16().float()) > 100 * error(split)
+    assert torch.equal(w2.rotation._product(a, b), a @ b)
+
+
+def test_split_products_is_off_by_default_says_what_it_replaced_and_leaves_graphs_to_autograd():
+    """Off unless asked; the setter returns the setting it replaces. A product inside an autograd graph keeps
+    autograd's own (the split parts' product has no derivative), so a gradient through it is still taken."""
+    assert w2.split_products(False) is False
+    assert w2.split_products(True) is False and w2.split_products(False) is True
+    a = torch.randn(5, 8, requires_grad=True)
+    with _split():
+        out = w2.rotation._product(a, torch.randn(8, 3))
+    out.sum().backward()
+    assert a.grad is not None
