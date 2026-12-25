@@ -1138,6 +1138,7 @@ module kilearn_run.rl.folder
     .stop(self) -> 'None'
     .stopped: property
     .wait(self, *done: 'Path') -> 'Path | None'
+    .wait_soup(self, *, log: 'Callable[[str], None]' = <built-in function print>) -> 'dict | None'
 
 module kilearn_run.rl.groups
   Curriculum: class kilearn_run.rl.groups.Curriculum(typing.Protocol)(*args, **kwargs)
@@ -1186,6 +1187,7 @@ module kilearn_run.rl.rounds
     .stop(self) -> 'None'
     .stopped: property
     .wait(self, *done: 'Path') -> 'Path | None'
+    .wait_soup(self, *, log: 'Callable[[str], None]' = <built-in function print>) -> 'dict | None'
   Rollouts: class kilearn_run.rl.sampling.Rollouts(object)(folder: 'Folder', sampler: 'GroupSampler', server: 'Server', *, name: 'str', served_dir: 'str | Path', sampling: 'Mapping[str, Any] | None' = None, publish: 'Callable[[Path, Path], Mapping] | None' = None, probe: 'Callable[[Server, str], Any] | None' = None, startup: 'Mapping[str, Any] | None' = None, reset_cache: 'bool' = False, keep: 'int' = 2, keep_episodes: 'int | None' = None, api_key: 'str | None' = None, timeout: 'float' = 600.0, log: 'Callable[[str], None]' = <built-in function print>)
     .policy(self) -> 'Policy'
     .roll(self, r: 'int', *, stop: 'threading.Event | None' = None) -> 'tuple[dict[str, Any], StepTries]'
