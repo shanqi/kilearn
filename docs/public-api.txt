@@ -991,6 +991,13 @@ module kilearn_run.envs.toy_tools
 
 module kilearn_run.evals
 
+module kilearn_run.evals.arms
+  RESAMPLES: int = 10000
+  SEED: int = 20261219
+  compare: def kilearn_run.evals.arms.compare(a: 'Sequence[Mapping[str, Any]]', b: 'Sequence[Mapping[str, Any]]', clusters: 'Mapping[str, str] | None' = None, *, flags: 'Sequence[str]' = (), resamples: 'int' = 10000, seed: 'int' = 20261219, require: 'Sequence[str | Sequence[str]]' = (), when_recorded: 'Sequence[str | Sequence[str]]' = ()) -> 'dict[str, Any]'
+  load_run: def kilearn_run.evals.arms.load_run(folder: 'str | Path', *, flags: 'Sequence[str]' = ()) -> 'dict[str, Any]'
+  same_runs: def kilearn_run.evals.arms.same_runs(runs: 'Sequence[Mapping[str, Any]]', *, require: 'Sequence[str | Sequence[str]]' = (), when_recorded: 'Sequence[str | Sequence[str]]' = ()) -> 'list[str]'
+
 module kilearn_run.evals.calibration
   MIN_PROBABILITY: float = 1e-12
   MIN_TEMPERATURE: float = 0.0001
