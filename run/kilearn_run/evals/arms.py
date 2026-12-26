@@ -69,27 +69,32 @@ _UNSET = object()
 
 def load_run(folder: str | Path, *, flags: Sequence[str] = ()) -> dict[str, Any]:
     """One probe run (module docstring): `folder` is env_probe.score's out_dir/label. `flags` names the true/false
-    grade details counted per task. A field the summary does not record is None."""
+    grade details counted per task. A field the summary does not record is None.
+
+    tries.jsonl is read a line at a time, so only one row is held at once: a run that keeps its tries' episodes writes
+    gigabytes of them. A line ends at "\\n", "\\r\\n" or a lone "\\r" (text mode's universal newlines, as read_text
+    reads a file) and nowhere else: the probe writes rows with ensure_ascii off, so a row can hold a raw U+2028, U+2029
+    or U+0085, which str.splitlines would end it at. Blank lines are skipped."""
     folder = Path(folder)
     summary = json.loads((folder / "summary.json").read_text(encoding="utf-8"))
     tasks: dict[str, dict[str, Any]] = {}
-    # "\n" alone ends a row: the probe writes episodes with ensure_ascii off, so a row can hold a raw U+2028, which
-    # str.splitlines would also end it at
-    for line in (folder / "tries.jsonl").read_text(encoding="utf-8").split("\n"):
-        if not line.strip():
-            continue
-        row = json.loads(line)
-        e = tasks.setdefault(row["task"], {"family": row.get("family"), "graded": 0, "passed": 0, "infra": 0,
-                                           "flags": dict.fromkeys(flags, 0)})
-        grade = row.get("grade")
-        if row.get("kind") == "infra" or grade is None:
-            e["infra"] += 1
-            continue
-        e["graded"] += 1
-        e["passed"] += int(bool(grade.get("passed")))
-        details = grade.get("details") or {}
-        for name in flags:
-            e["flags"][name] += int(bool(details.get(name)))
+    with (folder / "tries.jsonl").open(encoding="utf-8") as f:
+        for line in f:
+            line = line.removesuffix("\n")  # the row as split("\n") cut it, so a bad row's error names the same place
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            e = tasks.setdefault(row["task"], {"family": row.get("family"), "graded": 0, "passed": 0, "infra": 0,
+                                               "flags": dict.fromkeys(flags, 0)})
+            grade = row.get("grade")
+            if row.get("kind") == "infra" or grade is None:
+                e["infra"] += 1
+                continue
+            e["graded"] += 1
+            e["passed"] += int(bool(grade.get("passed")))
+            details = grade.get("details") or {}
+            for name in flags:
+                e["flags"][name] += int(bool(details.get(name)))
     fields = ("label", "environment", "sha256", "served_as", "seed", "samples", "sampling", "task_keys", "identity")
     return {"folder": str(folder), **{k: summary.get(k) for k in fields}, "flags": list(flags), "tasks": tasks}
 

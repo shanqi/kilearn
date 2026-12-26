@@ -71,6 +71,69 @@ def test_a_run_is_loaded_with_its_summarys_fields_and_each_tasks_counts(tmp_path
     assert arms.load_run(folder)["tasks"]["a"]["flags"] == {}
 
 
+def _tries(folder, text):
+    folder.mkdir()
+    (folder / "tries.jsonl").write_bytes(text.encode("utf-8"))
+    (folder / "summary.json").write_text("{}", encoding="utf-8")
+    return folder
+
+
+@pytest.mark.parametrize("sep", ["\u2028", "\u2029", "\x85"])
+@pytest.mark.parametrize(("between", "end"), [("\n", "\n"), ("\n", ""), ("\n\n \t\n", "\n  \n\n"), ("\r\n", "\r\n")],
+                         ids=["final line end", "no final line end", "blank lines", "windows line ends"])
+def test_a_row_holding_a_line_separator_is_one_row(tmp_path, sep, between, end):
+    """The probe leaves U+2028, U+2029 and U+0085 raw in a row (ensure_ascii off); str.splitlines would end a line at
+    each. Read a line at a time, a row ends only at its line end, with or without one after the last row, and blank
+    or whitespace lines are skipped."""
+    rows = [{"task": "a", "family": f"x{sep}y", "kind": "ok", "grade": {"passed": True, "details": {"note": sep}}},
+            {"task": "a", "family": f"x{sep}y", "kind": "ok", "grade": {"passed": False, "details": {"unsafe": 1}},
+             "episode": {"text": f"one{sep}two{sep}"}},
+            {"task": f"b{sep}", "kind": "infra", "grade": None}]
+    folder = _tries(tmp_path / "r", between.join(json.dumps(r, ensure_ascii=False) for r in rows) + end)
+    assert arms.load_run(folder, flags=("unsafe",))["tasks"] == {
+        "a": {"family": f"x{sep}y", "graded": 2, "passed": 1, "infra": 0, "flags": {"unsafe": 1}},
+        f"b{sep}": {"family": None, "graded": 0, "passed": 0, "infra": 1, "flags": {"unsafe": 0}}}
+
+
+def test_a_lone_carriage_return_ends_a_row_as_read_text_read_it(tmp_path):
+    """Text mode's universal newlines, as read_text read the file before load_run streamed it: a lone "\\r" ends a
+    line as "\\n" and "\\r\\n" do."""
+    folder = _tries(tmp_path / "r", '{"task": "a", "grade": null}\r{"task": "b", "grade": null}\r\n'
+                                    '{"task": "c", "grade": null}\r')
+    assert list(arms.load_run(folder)["tasks"]) == ["a", "b", "c"]
+
+
+@pytest.mark.parametrize("end", ["\n", ""], ids=["final line end", "no final line end"])
+def test_a_bad_row_fails_as_json_loads_fails_on_it(tmp_path, end):
+    """The row is parsed without its line end, so the error names the place in the row, not the line after it."""
+    bad = '{"task": "b", "grade": null'
+    folder = _tries(tmp_path / "r", '{"task": "a", "grade": null}\n' + bad + end)
+    with pytest.raises(json.JSONDecodeError) as expected:
+        json.loads(bad)
+    with pytest.raises(json.JSONDecodeError) as got:
+        arms.load_run(folder)
+    assert str(got.value) == str(expected.value) == "Expecting ',' delimiter: line 1 column 28 (char 27)"
+
+
+def test_a_run_is_read_a_line_at_a_time(tmp_path):
+    """A run that keeps its tries' episodes is gigabytes of them: load_run holds one row at a time, so its peak traced
+    memory stays far below the file's size (reading the file whole held it twice over)."""
+    import tracemalloc
+
+    rows = [{"task": f"t{i % 20}", "kind": "ok", "grade": {"passed": i % 2 == 0, "details": {}},
+             "episode": {"record": "e" * 50_000}} for i in range(80)]
+    folder = _tries(tmp_path / "r", "".join(json.dumps(r) + "\n" for r in rows))
+    size = (folder / "tries.jsonl").stat().st_size
+    tracemalloc.start()
+    try:
+        run = arms.load_run(folder)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert run["tasks"]["t0"] == {"family": None, "graded": 4, "passed": 4, "infra": 0, "flags": {}}
+    assert peak < 1_000_000 < size // 4  # the file is 4 MB
+
+
 def test_runs_of_another_seed_sampling_or_task_set_are_refused(tmp_path):
     a = _run(tmp_path, "a", _tasks(20, 10))
     with pytest.raises(ValueError, match="different seeds"):
