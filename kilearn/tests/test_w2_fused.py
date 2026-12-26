@@ -22,7 +22,8 @@ from kilearn import params as kp
 from kilearn import signals as ks
 from kilearn.testing import sequences, tiny_config
 
-pytestmark = [pytest.mark.t0, pytest.mark.usefixtures("two_bit_shapes")]  # the study shapes (conftest.py)
+pytestmark = [pytest.mark.t0, pytest.mark.usefixtures("two_bit_shapes"),  # the study shapes (conftest.py)
+              pytest.mark.shape_records("w2m4-h1024s-v4-bf16")]
 
 CE = [ks.CrossEntropy()]
 
