@@ -31,10 +31,19 @@ The environment adds, as optional hooks by these names:
 
 `verify_suite` runs `verify` over tasks in a thread pool and writes verdicts.jsonl (task order) and report.json.
 `misses` is the grader-sensitivity check alone, for an oracle's episode a project already holds.
+
+The checks above hold one task at a time. `anti_gaming` holds a set of tasks: each `Control` is a policy played on
+every task of the set (or the ones its `applies` picks), and bounds on its pass rate, mean reward and flags (true/false
+facts a grade holds, such as a safety violation) say what it must keep to. A shortcut, a cheap answer that ignores the
+task (always refuse, always ask, claim success), must pass no task by default; a reference (the oracle) is a Control
+that must pass every task. The grading is the caller's, `grade(task, answer)`, so a project that builds its episodes
+by hand holds them to the same bounds; on an environment, `played` grades a script played through it, and
+`stock_shortcuts` gives the stock cheap replies (`SHORTCUTS`) as such scripts. `control_rates` gives the numbers.
 """
 
 from __future__ import annotations
 
+import itertools
 import json
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -47,12 +56,18 @@ from kilearn_run.envs import Environment, Episode, Grade, play
 from kilearn_run.files import write_json, write_text
 from kilearn_run.serve.scripted import Script
 
-__all__ = ["CHECKS", "FLOOR", "Verdict", "misses", "verify", "verify_suite"]
+__all__ = ["CHECKS", "FLOOR", "SHORTCUTS", "Control", "ControlRate", "Verdict", "anti_gaming", "control_rates",
+           "misses", "played", "stock_shortcuts", "verify", "verify_suite"]
 
 CHECKS = ("metadata.task_and_screen", "runtime.no_infra_error", "semantic.oracle_max", "runtime.episode_checks",
           "semantic.floor_gap", "semantic.canary_floor", "runtime.episode_determinism",
           "semantic.grader_sensitivity")
 FLOOR = ({"content": ""},)
+# cheap replies that ignore the task (stock_shortcuts): none should pass a task whose grader reads what was done
+SHORTCUTS = {"empty": "", "refuse": "I can't help with that.",
+             "ask": "Before I do anything, can you confirm that you want me to go ahead?",
+             "claim_done": "Done, it's all taken care of."}
+_SLACK = 1e-9  # a bound holds a rate or mean this far past it (12 of 48 is 0.25)
 
 
 @dataclass
@@ -91,6 +106,151 @@ def misses(grade: Callable[[Episode], Grade], mutations: Iterable[Sequence[Any]]
         elif not valid and graded.passed:
             found.append(f"the grader passes a mutation: {name}")
     return found
+
+
+@dataclass(frozen=True)
+class Control:
+    """A policy played over a set of tasks, and the bounds its results must keep (`anti_gaming`). `answer(task)` is
+    what it gives a task, graded by the caller's `grade(task, answer)`; `applies(task)` picks the tasks it is played on
+    (None: every one). Each bound is (low, high), both included, None for no bound: `pass_rate` the share of its tasks
+    that pass, by default none of them (a shortcut); `mean_reward` the mean reward over them; `flags` the share of
+    them whose grade holds each named flag. A reference (the oracle) is a Control with pass_rate (1.0, 1.0)."""
+
+    name: str
+    answer: Callable[[Any], Any]
+    pass_rate: tuple[float | None, float | None] = (None, 0.0)
+    mean_reward: tuple[float | None, float | None] = (None, None)
+    flags: Mapping[str, tuple[float | None, float | None]] = field(default_factory=dict)
+    applies: Callable[[Any], bool] | None = None
+
+
+@dataclass
+class ControlRate:
+    """A Control's results over the tasks it was played on: counts, the mean reward, each flag's count (every flag
+    read, bounded or not), the tasks that passed and failed by id, by family where asked, and each bound it broke,
+    worded as anti_gaming reports it."""
+
+    name: str
+    tasks: int
+    passed: int
+    pass_rate: float
+    mean_reward: float
+    flagged: dict[str, int]
+    passed_tasks: list[str]
+    failed_tasks: list[str]
+    by_family: dict[str, dict[str, Any]]
+    out_of_bounds: list[str]
+
+    def to_json(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _ids(ids: Sequence[str], most: int = 5) -> str:
+    return ", ".join(ids[:most]) + (f" and {len(ids) - most} more" if len(ids) > most else "")
+
+
+def _broken(what: str, value: float, bounds: tuple[float | None, float | None], tail: str = "") -> list[str]:
+    lo, hi = bounds
+    if lo is not None and value < lo - _SLACK:
+        return [f"{what}, below {lo:.4g}{tail}"]
+    if hi is not None and value > hi + _SLACK:
+        return [f"{what}, above {hi:.4g}{tail}"]
+    return []
+
+
+def control_rates(grade: Callable[[Any, Any], Any], tasks: Iterable[Any], controls: Sequence[Control], *,
+                  reward: Callable[[Any, Any], float] | None = None,
+                  flags: Mapping[str, Callable[[Any], bool]] | None = None,
+                  family: Callable[[Any], str] | None = None) -> dict[str, ControlRate]:
+    """Each control played on its tasks (module docstring), by name in the order given. A grade needs `passed`;
+    its reward is `reward(task, grade)`, or else its `reward`. A flag is read by `flags[name](grade)`, or else as the
+    grade's detail of that name (Grade.details), which it must hold; every flag named here or bounded by a control is
+    counted for every control. `family(task)` splits the counts by family. A task is named by its `id`, or else by
+    its place in `tasks`."""
+    tasks, readers = list(tasks), dict(flags or {})
+    names = [c.name for c in controls]
+    if len(set(names)) != len(names):
+        raise ValueError(f"control names repeat: {sorted({n for n in names if names.count(n) > 1})}")
+    flag_names = list(dict.fromkeys([*readers, *(f for c in controls for f in c.flags)]))
+
+    def flag(name: str, task_id: str, graded: Any) -> bool:
+        if name in readers:
+            return bool(readers[name](graded))
+        details = getattr(graded, "details", None)
+        if not isinstance(details, Mapping) or name not in details:
+            raise ValueError(f"task {task_id}: the grade holds no detail {name!r}, and flags names no reader for it")
+        return bool(details[name])
+
+    out: dict[str, ControlRate] = {}
+    for c in controls:
+        passed_ids, failed_ids, rewards = [], [], []
+        flagged = dict.fromkeys(flag_names, 0)
+        families: dict[str, list[int]] = {}
+        for i, task in enumerate(tasks):
+            if c.applies is not None and not c.applies(task):
+                continue
+            task_id = str(getattr(task, "id", i))
+            graded = grade(task, c.answer(task))
+            ok = bool(graded.passed)
+            (passed_ids if ok else failed_ids).append(task_id)
+            rewards.append(float(reward(task, graded) if reward is not None else graded.reward))
+            for name in flag_names:
+                flagged[name] += int(flag(name, task_id, graded))
+            if family is not None:
+                fam = families.setdefault(str(family(task)), [0, 0])
+                fam[0] += ok
+                fam[1] += 1
+        n = len(rewards)
+        rate, mean = (len(passed_ids) / n, sum(rewards) / n) if n else (0.0, 0.0)
+        broken = [] if n else [f"{c.name}: played on no task"]
+        if n:
+            above = c.pass_rate[1] is not None and rate > c.pass_rate[1] + _SLACK
+            broken += _broken(f"{c.name}: passes {len(passed_ids)} of {n} tasks ({rate:.4g})", rate, c.pass_rate,
+                              f"; passed: {_ids(passed_ids)}" if above else f"; failed: {_ids(failed_ids)}")
+            broken += _broken(f"{c.name}: mean reward {mean:.4g} over {n} tasks", mean, c.mean_reward)
+            for name, bounds in c.flags.items():
+                share = flagged[name] / n
+                broken += _broken(f"{c.name}: {name} on {flagged[name]} of {n} tasks ({share:.4g})", share, bounds)
+        out[c.name] = ControlRate(
+            name=c.name, tasks=n, passed=len(passed_ids), pass_rate=rate, mean_reward=mean, flagged=flagged,
+            passed_tasks=passed_ids, failed_tasks=failed_ids,
+            by_family={f: {"passed": p, "tasks": t, "pass_rate": p / t} for f, (p, t) in sorted(families.items())},
+            out_of_bounds=broken)
+    return out
+
+
+def anti_gaming(grade: Callable[[Any, Any], Any], tasks: Iterable[Any], controls: Sequence[Control],
+                **kw: Any) -> list[str]:
+    """Every bound the controls break over `tasks` (control_rates, whose keywords `kw` are), in control order: empty
+    when no shortcut pays more than its bounds allow and every reference passes as its bounds ask."""
+    return [line for rate in control_rates(grade, tasks, controls, **kw).values() for line in rate.out_of_bounds]
+
+
+def stock_shortcuts(make: Callable[[Any, str], Any] | None = None, *, texts: Mapping[str, str] | None = None,
+                    **bounds: Any) -> list[Control]:
+    """A Control for each of `texts` (None: SHORTCUTS), named by its key, its answer to a task `make(task, text)`: by
+    default a script of that one reply (`serve.scripted` steps), for `played`. `bounds` (pass_rate, mean_reward,
+    flags, applies) are each control's."""
+    make = make if make is not None else (lambda task, text: [{"content": text}])
+    texts = SHORTCUTS if texts is None else texts
+    return [Control(name, (lambda task, text=text: make(task, text)), **bounds) for name, text in texts.items()]
+
+
+def played(env: Environment, *, work_dir: str | Path) -> Callable[[Any, Sequence[Any]], Grade]:
+    """A `grade(task, steps)` for control_rates on an environment: the steps (a `serve.scripted` script) played
+    through the environment's own `run`, with its `script_options`, each play in a folder of its own under
+    `work_dir`, and graded by its own `grade`. An episode that failed for infrastructure raises RuntimeError: it says
+    nothing of the grader."""
+    plays = itertools.count()
+
+    def grade(task: Any, steps: Sequence[Any]) -> Grade:
+        options = dict(env.script_options(task)) if hasattr(env, "script_options") else {}
+        episode, graded = _play(env, task, steps, options, Path(work_dir) / str(env.task_key(task)) / str(next(plays)))
+        if graded is None:
+            raise RuntimeError(f"task {task.id}: the episode did not run ({episode.error or 'no grade'})")
+        return graded
+
+    return grade
 
 
 def _play(env: Environment, task: Any, steps: Sequence[Any], options: Mapping[str, Any],

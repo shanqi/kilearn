@@ -64,7 +64,7 @@ FETCH, RELEASE = "kilearn_run/hub/fetch.py", "kilearn_run/hub/release.py"
 TEMPLATES, ADMISSION = "kilearn_run/hub/templates.py", "kilearn_run/hub/admission.py"
 PROBES, SCORING, TEXT = "kilearn_run/evals/probes.py", "kilearn_run/evals/scoring.py", "kilearn_run/evals/text.py"
 CALIBRATION = "kilearn_run/evals/calibration.py"
-ARMS = "kilearn_run/evals/arms.py"
+ARMS, VERIFIER = "kilearn_run/evals/arms.py", "kilearn_run/evals/verifier.py"
 TEACHER_ANSWERS = "kilearn_run/sources/teacher_answers.py"
 CLI = "kilearn_run/cli.py"
 MUTATIONS = [
@@ -1249,6 +1249,49 @@ MUTATIONS = [
     ('verifier: a screen hit is ignored', 'kilearn_run/evals/verifier.py',
      'if not check("metadata.task_and_screen", not errors and not hits):',
      'if not check("metadata.task_and_screen", not errors):'),
+    ("verifier: a shortcut above its pass-rate bound passes", VERIFIER,
+     "    if hi is not None and value > hi + _SLACK:",
+     "    if False:"),
+    ("verifier: a reference below its pass-rate bound passes", VERIFIER,
+     "    if lo is not None and value < lo - _SLACK:",
+     "    if False:"),
+    ("verifier: a bound holds no slack, so 1 of 3 breaks a bound of 0.3333333333", VERIFIER,
+     "_SLACK = 1e-9",
+     "_SLACK = 0.0"),
+    ("verifier: a control is played on every task, whatever its applies picks", VERIFIER,
+     "            if c.applies is not None and not c.applies(task):\n                continue",
+     "            if False:\n                continue"),
+    ("verifier: a control's flag bounds are not checked", VERIFIER,
+     "            for name, bounds in c.flags.items():",
+     "            for name, bounds in ():"),
+    ("verifier: a control's mean reward is not bounded", VERIFIER,
+     '{n} tasks", mean, c.mean_reward)',
+     '{n} tasks", mean, (None, None))'),
+    ("verifier: a flag the grade does not hold reads as false", VERIFIER,
+     "        if not isinstance(details, Mapping) or name not in details:\n            raise ValueError(",
+     "        if not isinstance(details, Mapping) or name not in details:\n            return False\n"
+     "        if False:\n            raise ValueError("),
+    ("verifier: a flag is counted only where a control bounds it", VERIFIER,
+     "flag_names = list(dict.fromkeys([*readers, *(f for c in controls for f in c.flags)]))",
+     "flag_names = list(dict.fromkeys(f for c in controls for f in c.flags))"),
+    ("verifier: a control played on no task passes", VERIFIER,
+     'broken = [] if n else [f"{c.name}: played on no task"]',
+     "broken = []"),
+    ("verifier: two controls of one name are accepted, the second's results kept", VERIFIER,
+     "    if len(set(names)) != len(names):",
+     "    if False:"),
+    ("verifier: the caller's reward rule is ignored", VERIFIER,
+     "float(reward(task, graded) if reward is not None else graded.reward)",
+     "float(graded.reward)"),
+    ("verifier: every stock shortcut gives the last text", VERIFIER,
+     "Control(name, (lambda task, text=text: make(task, text)), **bounds)",
+     "Control(name, (lambda task: make(task, text)), **bounds)"),
+    ("verifier: an episode that failed for infrastructure is handed on as no grade", VERIFIER,
+     '        if graded is None:\n            raise RuntimeError(f"task {task.id}: the episode did not run',
+     '        if False:\n            raise RuntimeError(f"task {task.id}: the episode did not run'),
+    ("verifier: every play of a task shares one folder", VERIFIER,
+     "str(env.task_key(task)) / str(next(plays))",
+     'str(env.task_key(task)) / "0"'),
     ("arms: a run's seed is not compared", ARMS,
      'keys = {(r.get("seed"), r.get("samples"),',
      'keys = {(r.get("samples"),'),

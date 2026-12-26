@@ -1049,10 +1049,18 @@ module kilearn_run.evals.text
 
 module kilearn_run.evals.verifier
   CHECKS: tuple = ('metadata.task_and_screen', 'runtime.no_infra_error', 'semantic.oracle_max', 'runtime.episode_checks', 'semantic.floor_gap', 'semantic.canary_floor', 'runtime.episode_determinism', 'semantic.grader_sensitivity')
+  Control: class kilearn_run.evals.verifier.Control(object)(name: 'str', answer: 'Callable[[Any], Any]', pass_rate: 'tuple[float | None, float | None]' = (None, 0.0), mean_reward: 'tuple[float | None, float | None]' = (None, None), flags: 'Mapping[str, tuple[float | None, float | None]]' = <factory>, applies: 'Callable[[Any], bool] | None' = None) -> None
+  ControlRate: class kilearn_run.evals.verifier.ControlRate(object)(name: 'str', tasks: 'int', passed: 'int', pass_rate: 'float', mean_reward: 'float', flagged: 'dict[str, int]', passed_tasks: 'list[str]', failed_tasks: 'list[str]', by_family: 'dict[str, dict[str, Any]]', out_of_bounds: 'list[str]') -> None
+    .to_json(self) -> 'dict[str, Any]'
   FLOOR: tuple
+  SHORTCUTS: dict
   Verdict: class kilearn_run.evals.verifier.Verdict(object)(task: 'str', family: 'str', passed: 'bool', failed_checks: 'list[str]' = <factory>, checks: 'dict[str, bool]' = <factory>, oracle_reward: 'float | None' = None, floor_reward: 'float | None' = None, canary_reward: 'float | None' = None, replay_reward: 'float | None' = None, failures: 'list[str] | None' = None, screen: 'list[dict[str, Any]] | None' = None, infra_error: 'bool' = False, infra_details: 'list[str] | None' = None) -> None
     .to_json(self) -> 'dict[str, Any]'
+  anti_gaming: def kilearn_run.evals.verifier.anti_gaming(grade: 'Callable[[Any, Any], Any]', tasks: 'Iterable[Any]', controls: 'Sequence[Control]', **kw: 'Any') -> 'list[str]'
+  control_rates: def kilearn_run.evals.verifier.control_rates(grade: 'Callable[[Any, Any], Any]', tasks: 'Iterable[Any]', controls: 'Sequence[Control]', *, reward: 'Callable[[Any, Any], float] | None' = None, flags: 'Mapping[str, Callable[[Any], bool]] | None' = None, family: 'Callable[[Any], str] | None' = None) -> 'dict[str, ControlRate]'
   misses: def kilearn_run.evals.verifier.misses(grade: 'Callable[[Episode], Grade]', mutations: 'Iterable[Sequence[Any]]') -> 'list[str]'
+  played: def kilearn_run.evals.verifier.played(env: 'Environment', *, work_dir: 'str | Path') -> 'Callable[[Any, Sequence[Any]], Grade]'
+  stock_shortcuts: def kilearn_run.evals.verifier.stock_shortcuts(make: 'Callable[[Any, str], Any] | None' = None, *, texts: 'Mapping[str, str] | None' = None, **bounds: 'Any') -> 'list[Control]'
   verify: def kilearn_run.evals.verifier.verify(env: 'Environment', task: 'Any', *, work_dir: 'str | Path', screen: 'Callable[[Any], Sequence[Any]] | None' = None, controls: 'Mapping[str, Sequence[Any]] | None' = None, min_oracle_reward: 'float' = 1.0, min_floor_gap: 'float' = 0.5, same_details: 'Sequence[str]' = ()) -> 'Verdict'
   verify_suite: def kilearn_run.evals.verifier.verify_suite(env: 'Environment', tasks: 'Iterable[Any]', *, out_dir: 'str | Path', work_dir: 'str | Path', workers: 'int' = 1, stamp: 'Mapping[str, Any] | None' = None, **kw: 'Any') -> 'dict[str, Any]'
 
