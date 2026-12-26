@@ -12,8 +12,8 @@ from typing import Sequence
 import torch
 from torch import nn
 
-from kilearn.w2.rotation import (ANGLES, HELD_PRODUCT, HELD_ROTATION, ROTATION_PRODUCTS, SHARED_ANGLES, SIGN_BOUND,
-                                 _angles_mark, _butterfly, _full_fp32, angle_shape)
+from kilearn.w2.rotation import (ANGLES, FACTORS, FUSED, HELD_PRODUCT, HELD_ROTATION, ROTATION_PRODUCTS, SHARED_ANGLES,
+                                 SIGN_BOUND, _angles_mark, _butterfly, _full_fp32, angle_shape, factors)
 from kilearn.w2.layer import W2Linear
 
 __all__: list[str] = []
@@ -285,6 +285,56 @@ def rotation_moved(model: nn.Module) -> tuple[float, float]:
         return 0.0, 0.0
     every = torch.cat(angles)
     return float(every.abs().max()), float(every.square().mean().sqrt())
+
+
+def fuse(model: nn.Module) -> int:
+    """Turn a training model's trained rotations by their two factors (`factors`) in place of their matrices, and
+    return how many linears do so: the activation's turn, the master's from its stored basis and both backward
+    passes, two batched products of width √block where the matrix takes one of width block. It is how the
+    rotation is computed, not what: it agrees with the matrix to fp32 rounding, and nothing it changes is in a
+    checkpoint, a manifest or a record. A linear whose angles are all zero still takes the Hadamard matrix's own
+    pass, and the layer reading's master is not turned at all.
+
+    Each forward of the model makes every set of angles' factors once, before its first layer (a hook on the
+    model, which runs after any sharding hook registered before it), and its linears take them from there while
+    the angles are where they were; elsewhere a linear makes its own. Call it once the model is sharded, if it is.
+    `unfuse(model)` goes back."""
+    sites = [module for module in linears(model).values() if module.block is not None]
+    for module in sites:
+        module.__dict__[FUSED] = True
+    if "_w2_fuse_hook" not in model.__dict__:
+        model.__dict__["_w2_fuse_hook"] = model.register_forward_pre_hook(_make_factors)
+    return len(sites)
+
+
+def unfuse(model: nn.Module) -> None:
+    """Back to the matrices: `fuse` undone, its hook and every forward's factors let go."""
+    for module in model.modules():
+        module.__dict__.pop(FUSED, None)
+        module.__dict__.pop(FACTORS, None)
+    hook = model.__dict__.pop("_w2_fuse_hook", None)
+    if hook is not None:
+        hook.remove()
+
+
+def _make_factors(model: nn.Module, _inputs) -> None:
+    """`fuse`'s hook: the factors of every set of trained angles that has moved, made once for this forward in
+    its grad mode and kept on the holder of the angles, keyed by where they are and how often they were written,
+    so a linear takes them only while they are still these angles' (`W2Linear._factors`)."""
+    made = {}
+    for module in linears(model).values():
+        if not module.__dict__.get(FUSED):
+            continue
+        holder = module.__dict__.get("_shared_angles", module)
+        angles = module.angles() if module.trained_angles()[0] is not None else None
+        if (id(holder), module.width) in made:
+            continue
+        if angles is None or not bool(angles.detach().any()):
+            holder.__dict__.get(FACTORS, {}).pop(module.width, None)
+            continue
+        packed = factors(angles, module.block)
+        holder.__dict__.setdefault(FACTORS, {})[module.width] = ((_angles_mark(angles), torch.is_grad_enabled()), packed)
+        made[id(holder), module.width] = packed
 
 
 @torch.no_grad()

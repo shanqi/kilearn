@@ -12,7 +12,8 @@ import torch.nn.functional as F
 
 from kilearn.w2.grid import FP16_MAX, FP16_TINY, Grid, W2
 from kilearn.w2.codec import _fwht, _ids, _value
-from kilearn.w2.rotation import SIGN_BOUND, _rebased, _reflect, _sign_gradient, _staged, _staged_back
+from kilearn.w2.rotation import (SIGN_BOUND, Factored, _factored, _factored_back, _product, _rebased, _reflect,
+                                 _sign_gradient, _staged, _staged_back)
 
 __all__: list[str] = []
 
@@ -138,8 +139,11 @@ class _HardLinear(torch.autograd.Function):
         # A trained rotation, read as a choice of basis: what takes the stored master to the basis in use — the
         # matrix, or for a wide block the angles — kept as a value for the same reason. None while the rotation
         # is where the master was stored; the angles of a wide block are kept either way, for their gradient.
-        ctx.turn = module._turn_value(turn) if moved else None
-        ctx.angles = None if turn is None or module.block <= module.scheme.products_to else turn.detach().clone()
+        # A fused linear's factors are kept whether or not the rotation has moved: the angles' gradient goes through them.
+        ctx.factors = module._turn_value(turn) if turn is not None and turn.dim() == 1 else None
+        ctx.turn = (ctx.factors if ctx.factors is not None else module._turn_value(turn)) if moved else None
+        ctx.angles = (None if turn is None or ctx.factors is not None or module.block <= module.scheme.products_to
+                      else turn.detach().clone())
         ctx.save_for_backward(x)
         # The hard weight is made in fp32, exactly; the product is taken in the activation's dtype. Under a
         # 16-bit compute contract that rounds each operand to bf16, the weight's values among them.
@@ -193,10 +197,13 @@ class _HardLinear(torch.autograd.Function):
                 recentred = turn is not None and shift is not None and (needs_rho or needs_offset)
                 if needs_master or needs_turn or recentred:
                     to_master, back = to_hard.mul_(passes).flatten(1), None  # dL/d(the master in the basis in use)
-                    if needs_turn and ctx.angles is None:
+                    if needs_turn and ctx.factors is not None:  # a fused linear: the factors' gradient, and Bᵀ undone
+                        value = master if shift is None else master + shift  # the weight in the basis in use
+                        to_turn, back = _factored_back(value, to_master, ctx.factors.packed, module.block)
+                    elif needs_turn and ctx.angles is None:
                         # that master is the stored weight times the matrix: dL/dT = Σ Wᵀ·(dL/dM·T)
                         stored = module.weight if shift is None else module.weight + shift
-                        to_turn = stored.reshape(-1, module.block).T @ to_master.reshape(-1, module.block)
+                        to_turn = _product(stored.reshape(-1, module.block).T, to_master.reshape(-1, module.block))
                     elif needs_turn:  # a wide block: the angles' own gradient, back through the stages
                         value = master if shift is None else master + shift  # the weight in the basis in use
                         value = value.clone() if value is module.weight else value  # the stored tensor is not overwritten
@@ -206,6 +213,8 @@ class _HardLinear(torch.autograd.Function):
                         to_master = None
                     elif flips is not None:  # the stored master is in the basis of the stored signs
                         to_master = _reflect(to_master, flips, module.block)
+                    elif isinstance(turn, Factored) and back is not None:  # in the stored rotation's: B_s applied
+                        to_master = _factored(back, turn.stored, module.block)
                     elif turn is not None and back is not None:  # in the stored rotation's: the stages are undone
                         stored = turn[0]
                         to_master = (_fwht(back, module.block, owned=True) if stored is None else
