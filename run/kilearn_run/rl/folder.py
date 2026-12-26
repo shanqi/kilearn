@@ -145,6 +145,41 @@ class Folder:
                 raise TimeoutError(f"none of {[str(p) for p in done]} after {self.timeout:.0f} s")
             time.sleep(self.poll)
 
+    def wait_soup(self, *, log: Callable[[str], None] = print) -> dict | None:
+        """The training side's soup record, soup/soup.json (`train_rounds(soup_every=...)`): the rounds, weights,
+        form and digest of soup/adapter (soup/peft for the "served" form), or "skipped" and why. None when there is
+        none to wait for: the run's training settings (init/run.json) ask for no soup, the training side ended
+        without one (any end but after all its rounds: ENDED.training "stopped", "refused", "failed" or "lost"), or a
+        side died (FAILED).
+        Unlike `wait`, a STOP does not end it. The sampling side STOPs the run as it ends after all its rounds, and
+        the training side soups after that, once its last round is trained: soup.json, then ENDED.training, then its
+        own STOP. Another host may see ENDED.training before soup.json (the soup folder and the rounds folder are
+        refreshed apart on a shared file system), so the wait goes on for a training side that ended after all its
+        rounds. A training side killed without a word while it soups (its heartbeat unchanged for the folder's
+        `stale` seconds) is marked lost, as the other side's heartbeat thread marks it while that side runs: None.
+        TimeoutError after `timeout`."""
+        soup, t0, look = self.root / "soup" / "soup.json", time.monotonic(), _Look(self)
+        while True:
+            if soup.exists():
+                return _read_json(soup)
+            ended = self.ended("training")
+            if self.failed is not None or (ended is not None and ended.get("ended") != "rounds"):
+                return None
+            try:
+                training = _read_json(self.init / "run.json").get("training")
+            except (FileNotFoundError, ValueError):  # not there yet, or not whole yet
+                training = None
+            if isinstance(training, dict) and training.get("soup_every") is None:
+                return None
+            if ended is None:
+                holder = self.alive("training")
+                if holder and look.see(holder) == "stale" and _lose(self, "training", holder, by="sampling", log=log):
+                    continue  # ENDED.training "lost" now: the next look ends the wait
+            if time.monotonic() - t0 > self.timeout:
+                after = ", though the training side ended after all its rounds (ENDED.training)" if ended else ""
+                raise TimeoutError(f"no {soup} after {self.timeout:.0f} s{after}")
+            time.sleep(self.poll)
+
 
 def _write_json(path: Path, payload: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)

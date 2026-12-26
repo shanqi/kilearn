@@ -18,11 +18,11 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 from torch import nn
 
-from kilearn import loop
 from kilearn import manifest as mf
 from kilearn import model as km
 from kilearn import onboard
 from kilearn import params as kp
+from kilearn import scoring
 from kilearn import signals as ks
 
 __all__ = ["Stored", "compact", "header", "load", "rows_batch", "targets", "tokens_sha256", "write"]
@@ -44,7 +44,7 @@ def targets(model: nn.Module, batch: ks.Batch, *, k: int, temperature: float, pr
     kp.assert_realized(model, precision)
     with km.in_mode(model, training=False), kp.compute(precision, model, onboard.fp32_modules(model, precision),
                                                        onboard.lowered(model, precision)):
-        logits = loop._logits(model, batch)
+        logits = scoring._logits(model, batch)
     logp = torch.log_softmax(logits.float() / temperature, dim=-1)
     if k > logp.shape[-1]:
         raise ValueError(f"k={k} exceeds the vocabulary of {logp.shape[-1]}")

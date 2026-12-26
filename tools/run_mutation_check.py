@@ -1340,7 +1340,7 @@ T1 = [
     ("t1 loop: a signal's group denominators stay on the CPU", LOOP_K,
      "denominator = totals[s.name][g].to(device=weighted.device, dtype=weighted.dtype)",
      "denominator = totals[s.name][g].to(dtype=weighted.dtype)"),
-    ("t1 loop: the chunked head scores every weighed position in one chunk", LOOP_K,
+    ("t1 loop: the chunked head scores every weighed position in one chunk", "kilearn/scoring.py",
      "    return [slice(start, start + head_chunk) for start in range(0, max(total, 1), head_chunk)]\n",
      "    return [slice(0, max(total, 1))]\n"),
     ("t1 adapters: a LoRA layer's matrices are made on the CPU, whatever the base's device", ADAPTERS_K,
@@ -1390,8 +1390,9 @@ def stage(directory: Path) -> Path:
 
 
 def run(mutations=MUTATIONS, *, pytest_args: tuple[str, ...] = (), log_dir: Path | None = None,
-        timeout: float = 300) -> int:
-    """kilearn's runner on a staged copy: 0 all caught, 1 some survived, 2 invalid (its own exit codes)."""
+        timeout: float | None = None) -> int:
+    """kilearn's runner on a staged copy: 0 all caught, 1 some survived, 2 invalid (its own exit codes). `timeout` as
+    the runner takes it: None bounds each mutant by what the baseline took."""
     with tempfile.TemporaryDirectory(prefix="kilearn-run-mutation-stage-") as directory:
         return mc.run(stage(Path(directory)), mutations, pytest_args=pytest_args, log_dir=log_dir, timeout=timeout)
 
@@ -1410,7 +1411,9 @@ def t1_pytest_args(device: str) -> tuple[str, ...]:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     parser.add_argument("--log-dir", type=Path, help="parent directory for retained per-run evidence")
-    parser.add_argument("--timeout", type=float, default=300, help="seconds allowed for each pytest process")
+    parser.add_argument("--timeout", type=float, default=None,
+                        help="seconds allowed for each pytest process (default: as tools/mutation_check.py, the "
+                             "baseline's own time bounds each mutant)")
     parser.add_argument("--t1", metavar="DEVICE", help="the device tier's registry on DEVICE (mps, cuda:0, cuda:0,1)")
     args, pytest_args = parser.parse_known_args(argv)
     if pytest_args[:1] == ["--"]:

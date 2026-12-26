@@ -15,7 +15,7 @@ from kilearn_run.device import backend_for
 from kilearn_run.device.replicated import ReplicaError, ReplicatedBackend, shares
 from kilearn_run.device.torch_backend import TorchBackend
 from kilearn_run.run.runner import Runner
-from kilearn_run.testing import VALID, adapter_recipe, admitter, copy_task, variant
+from kilearn_run.testing import VALID, adapter_recipe, admitter, copy_task, isolated_site, variant
 
 pytestmark = pytest.mark.t0
 
@@ -165,18 +165,17 @@ def test_replicas_prepare_with_the_device_defaults_of_a_site_registered_after_th
     """A project that registers its site in its command's `main`, not when its modules are imported: the spawned
     replicas import no such registration, and still start and prepare with the options replica 0 got from the site,
     so every replica's facts record the same options applied. (Before 2026-12-06 replica 1 ran without them.)"""
-    held = list(site._SITE)
-    site._SITE[:] = [site.Site(name="a-project", device_defaults=_cpu_options)]
-    backend = ReplicatedBackend(["cpu", "cpu"])
-    try:
-        recipe = rc.from_dict(variant(base=str(tiny_base)))
-        loaded = backend.load(tiny_base, base_dtype="fp32")
-        backend.prepare(loaded, params=recipe.params, precision="fp32", optimizer=recipe.optimizer,
-                        admit=admitter("strict", tiny_records), run_options={"mps_pool_trim": False})
-        _, (theirs,) = backend._everywhere("facts", backend._same(), lambda: None)
-        mine = TorchBackend.facts(backend)
-    finally:
-        backend.close()
-        site._SITE[:] = held
+    with isolated_site():
+        site.register(site.Site(name="a-project", device_defaults=_cpu_options))
+        backend = ReplicatedBackend(["cpu", "cpu"])
+        try:
+            recipe = rc.from_dict(variant(base=str(tiny_base)))
+            loaded = backend.load(tiny_base, base_dtype="fp32")
+            backend.prepare(loaded, params=recipe.params, precision="fp32", optimizer=recipe.optimizer,
+                            admit=admitter("strict", tiny_records), run_options={"mps_pool_trim": False})
+            _, (theirs,) = backend._everywhere("facts", backend._same(), lambda: None)
+            mine = TorchBackend.facts(backend)
+        finally:
+            backend.close()
     assert "sdp_backends" in mine["run_options_applied"]["applied"]  # control: the site's option did something
     assert theirs["run_options_applied"] == mine["run_options_applied"]

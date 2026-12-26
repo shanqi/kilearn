@@ -5,7 +5,7 @@
 
 prints `ships=true` or `ships=false` and `tests=<the test files it adds or changes>` (lines for $GITHUB_OUTPUT) and,
 on stderr, each reason. T0's `packages` job
-(the built wheels on Python 3.12) builds and tests them on every push to main and every manual run; on a pull request
+(the built wheels on Python 3.13) builds and tests them on every push to main and every manual run; on a pull request
 it does when this says the change touches what ships, so that a failure only the built wheels show cannot merge
 unseen (otherwise its parts pass without building, so the required checks still report). What
 ships changes when:
@@ -21,8 +21,8 @@ a package's path). So a pull request that adds or changes test files (`test_*.py
 `kilearn/tests/`, `cloud/tests/`, `run/tests/`) and ships nothing else runs just those files against the built wheels,
 in T0's `tests` job. Three kinds of test change run the whole `packages` job
 instead, since one job could not hold them in the twenty minutes: a `conftest.py` (it governs every test below it),
-the records guard the conftests load (`tools/records_guard.py`, every test), and a file `tools/t0_halves.py`
-spreads over the parts by case (`BY_CASE`, each nearly a part by itself).
+the guards the conftests load (`tools/records_guard.py` and `tools/registry_guard.py`, every test), and a file
+`tools/t0_halves.py` spreads over the parts by case (`BY_CASE`, each nearly a part by itself).
 Only the Python standard library is used.
 """
 from __future__ import annotations
@@ -37,7 +37,8 @@ PACKAGES = ("kilearn/kilearn/", "cloud/kilearn_cloud/", "run/kilearn_run/")
 NAMES = ("pyproject.toml", "MANIFEST.in", "LICENSE")
 FILES = ("tools/verify_installation.py", "tools/t0_halves.py", "tools/t0_parts.json", "Makefile",
          ".github/workflows/t0.yml")
-GUARD = "tools/records_guard.py"  # the conftests load it into every test
+GUARDS = {"tools/records_guard.py": "the records guard",  # the conftests load each into every test
+          "tools/registry_guard.py": "the registry guard"}
 SUITES = ("kilearn", "cloud", "run")  # each suite's tests are <suite>/tests/
 TEST = re.compile(r"(kilearn|cloud|run)/tests/(?:.+/)?test_[^/]*\.py")
 
@@ -79,8 +80,8 @@ def reasons(lines: Iterable[str]) -> list[str]:
                 found.append(f"{status[0]} {path}: the files a wheel holds")
             elif name == "conftest.py":
                 found.append(f"{status[0]} {path}: a conftest, every test it governs")
-            elif path == GUARD:
-                found.append(f"{status[0]} {path}: the records guard, every test it governs")
+            elif path in GUARDS:
+                found.append(f"{status[0]} {path}: {GUARDS[path]}, every test it governs")
             elif TEST.fullmatch(path) and _case_key(path) in BY_CASE:
                 found.append(f"{status[0]} {path}: a test file spread over the parts by case")
     return found

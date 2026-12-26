@@ -3,6 +3,7 @@ the experts and n-gram table merged as transformers' loader merges them, the spa
 no gradient by design, packed rows refused until G7 passes, and LoRA on each group of its non-expert linears."""
 
 import collections
+import copy
 import json
 import sys
 
@@ -15,6 +16,7 @@ from kilearn import data as kd
 from kilearn import loop
 from kilearn import model as km
 from kilearn import onboard
+from kilearn import scoring
 from kilearn import signals as ks
 from kilearn.cli import onboard as script
 from kilearn.testing import sequences
@@ -99,12 +101,17 @@ def test_a_missing_expert_is_refused(tmp_path):
 
 
 def test_the_selector_is_declared_to_receive_no_gradient_and_g8_names_it_otherwise(tmp_path, monkeypatch):
+    """G8 passes the model with its selector declared, and fails the same weights without the declaration, naming
+    the selector's parameters. 30 steps are enough for this model's loss to halve, as G8 asks (5 are not, and G8
+    would fail either way); G8 trains the model it is given, so the negative control starts from a copy."""
     model, _ = _model(tmp_path)
     declared = onboard.no_gradient(model)
     assert declared and all(".self_attn.indexer." in n for n in declared)
-    assert onboard.g8(model, steps=5)["no_gradient"] == []
-    monkeypatch.setattr(onboard, "NO_GRADIENT", {})  # negative control: without the declaration G8 fails on it
-    result = onboard.g8(model, steps=5)
+    untrained = copy.deepcopy(model)
+    passed = onboard.g8(model, steps=30)
+    assert passed["passed"], passed
+    monkeypatch.delitem(onboard.NO_GRADIENT, QWEN4)  # negative control: without the declaration G8 fails on it
+    result = onboard.g8(untrained, steps=30)
     assert not result["passed"] and result["no_gradient"] == sorted(declared)
 
 
@@ -376,7 +383,7 @@ def _loop_calls(monkeypatch) -> list[int]:
 # The shrunk selector's budget is 8 tokens; a row of n tokens is an input of n - 1 positions.
 @pytest.mark.parametrize("lengths,past", [((6, 9), False), ((9, 4, 7), False), ((6, 25), True), ((40, 25, 6), True)])
 def test_a_padded_training_batch_through_kilearns_loop_is_the_selector_loops(tmp_path, monkeypatch, lengths, past):
-    """kilearn's own training path (loop._logits, loop.step_loss) on rows of different lengths padded as training pads
+    """kilearn's own training path (scoring._logits, loop.step_loss) on rows of different lengths padded as training pads
     them: the selector sees the model's causal mask (the right padding comes after every real token), returns it while
     the batch fits its budget and chooses for every query at once past it, never running transformers' loop, and the
     logits at every real position and every gradient are the loop's to the bit."""
@@ -388,7 +395,7 @@ def test_a_padded_training_batch_through_kilearns_loop_is_the_selector_loops(tmp
     for name, model in (("fast", fast), ("loop", loop_)):
         before = calls[0]
         with torch.no_grad():
-            logits = loop._logits(model, batch)
+            logits = scoring._logits(model, batch)
         model.requires_grad_(True)
         model.zero_grad(set_to_none=True)
         loop.step_loss(model, [batch], [ks.CrossEntropy()], precision="fp32")

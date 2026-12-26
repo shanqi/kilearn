@@ -14,7 +14,7 @@ The core is five modules (model, loop, mesh, checkpoint, data); the rest are bui
 | Module | What it is |
 |---|---|
 | `kilearn.model` | HF classes under HF names; strict load |
-| `kilearn.loop` | `train(model, params, data, signals, precision)`, the one loop: `start()`, then `step()` |
+| `kilearn.loop` | `train(model, params, data, signals, precision)`, the one loop: `start()`, then `step()`; its scorers (`scores`, `token_logprobs`) and the chunked head are kept in the internal `kilearn.scoring` |
 | `kilearn.mesh` | the mesh's shard axis: one model's weights, gradients and optimizer state sharded across a process group by torch's `fully_shard`; `step` is the loop's step on each rank, with the step's totals shared |
 | `kilearn.checkpoint` | artifacts on disk: HF layout, manifest written last, verify, load |
 | `kilearn.data` | `TokenStream` over raw sequences and `ShardStream` over compiled sets: order = f(seed, index); every drop counted; packing and routing where certified; consent checked when a set is read |
@@ -50,6 +50,7 @@ Two-bit weights, a precision contract with its own training recipes:
 | `kilearn.w2.policy` | the on-policy stages (OPD, RL) on a two-bit student: the sampler, rollouts, the reverse KL, the rollout step files (`kiln.rollout_step/1`) |
 | `kilearn.w2.packed` | the packed export of a two-bit model (`kiln.w2-packed/1`): each two-bit linear's codes, FP16 scales and signs, read back to the bit before it is kept |
 | `kilearn.gguf.ternary` | import of a published ternary GGUF (llama.cpp's Qwen3.5 layout, Hadamard-folded) as a model on a two-bit contract, checked against its 16-bit teacher |
+| `kilearn.gptq` | GPTQ onto a given affine grid (the grid's scales and minimums stay, only the codes are chosen), with act order and error feedback in full float32; the codes packed into 32-bit words as one bit stream a row (MLX's layout for 2- to 8-bit weights) and back; `kept`, how much of an update a set of codes keeps on the layer's inputs. With `kilearn.peft.deltas`, an adapter folded into a quantized model from the weight its grid was fitted to keeps a sub-step update that the decoded model's own weight rounds away |
 
 The stored format names, such as `kiln.chat_rows/1` or `kiln_manifest.json`, are kept as first written, so existing files stay readable.
 

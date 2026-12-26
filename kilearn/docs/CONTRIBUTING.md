@@ -37,8 +37,8 @@ the project's own changes follow.
 
 | | Limit |
 |---|---|
-| `kilearn/loop.py` | ~1,000 lines (1,045 on 2026-12-21): the signal and resume paths, the scorers' context |
-| the core: the package's modules and command lines without the two-bit family (`kilearn.w2`, `kilearn.cli.w2_*`, `kilearn.gguf`) and without the examples | ~11k lines (10,861 on 2026-12-21) |
+| `kilearn/loop.py` | ~1,000 lines (701 on 2026-12-24, its scorers moved to `kilearn/scoring.py`): the signal and resume paths |
+| the core: the package's modules and command lines without the two-bit family (`kilearn.w2`, `kilearn.cli.w2_*`, `kilearn.gguf`) and without the examples | ~11k lines (11,250 on 2026-12-25): past the budget on purpose, for a mesh across machines, for `kilearn.testing.patched` refusing a copy of what it patches, for the header of the new `kilearn/scoring.py`, and for `kilearn.gptq` with `kilearn.peft.deltas` (202 lines on 2026-12-25): a trained adapter folded into a quantized model's own grid, only the codes chosen again, and `kept`, the measure that shows how much of the update a fold keeps (folded from the model's decoded weight, a sub-step update rounds back to the base; from the weight its grid was fitted to, it is kept); a downstream project held its own copy of that GPTQ core and deletes it. Until something moves out of the core or the budget is raised, every line added to it needs its own written reason |
 | T0 test tier | ≤20 minutes on CPU for each job: the T0 workflow (`.github/workflows/t0.yml`) runs each install mode as eight parts in parallel, and each part's test step times out at twenty minutes |
 
 Exceeding a budget needs a written reason.
@@ -91,7 +91,9 @@ checking anything. So a test changes what kilearn reads through a named seam in 
   module is split into a package, and a copy that another loaded kilearn module binds is refused by name, where
   `patched(kilearn, ...)` would refuse no copy, and would be refused itself once any kilearn module bound something
   else under the name. The test checks what the patch changed (what a spy was asked, the slices a smaller bound cut,
-  the pins a refusal names), so that a patch that reaches no reader fails it.
+  the pins a refusal names), so that a patch that reaches no reader fails it. A name the module imports rather than
+  defines (`patched(fp, load_file=...)`, safetensors') is never refused as a copy, so that check is all that catches a
+  reader binding it elsewhere.
 - **A registry**: its own seam puts it back in place after the block (`kilearn_records`, `isolated_onboarding`,
   `isolated_contracts`; kilearn-run's `isolated_signal_kinds`).
 - **The mesh** (`kilearn.mesh`): a test that plays a rank replaces what it reads of the mesh with `patched(kmesh,
@@ -104,20 +106,33 @@ checking anything. So a test changes what kilearn reads through a named seam in 
   on the test's time well clear of the real wait. A patch that reaches nothing would otherwise pass, only slower.
   kilearn-run's `backoff` fixture records the waits `kilearn_run.serve` asks for between tries
   (`patched(serve, _sleep=...)`), and the tests that retry assert them.
+- **A hook replaced only to save memory** is seen to reach its reader on something small first, since a patch that
+  reaches nothing would spend the memory before an assert could fail. The test that fingerprints a model's whole
+  vocabulary with 4 probes (`patched(fp, N_PROBES=4, probes=...)`) first saves a tiny model and checks it was
+  fingerprinted with 4. kilearn's modules read the fingerprint through its module (`fp.write(...)`), and
+  `tests/test_testing_seams.py` fails while one binds a function of it itself.
 
 kilearn-run's environments and kilearn-cloud's providers have registry seams of their own too:
 `kilearn_run.testing.isolated_environments` and `kilearn_cloud.testing.isolated_providers`. kilearn-cloud does not
-depend on kilearn, so its seam has its own copy of `restored`.
+depend on kilearn, so its seam has its own copy of `restored`. kilearn-run's site has one as well,
+`kilearn_run.testing.isolated_site()`: its block starts with no site, so it may register another project's, which
+`site.register` refuses outside it, and the list `register` fills in place gets back what it held, in place.
 
 A test replaces how kilearn-run builds a backend with `patched(kilearn_run.device, backend_for=...)`. kilearn-run's
 modules import `backend_for` inside the function that calls it (`from kilearn_run.device import backend_for`), never
 at import, so the patch reaches every reader: `tests/test_testing_seams.py` imports every module of kilearn-run too, and
 fails while one binds a function of `kilearn_run.device` itself. Its types (`Backend`, `Session`) may be imported for
-annotations.
+annotations. A hook of a module directly under `kilearn_run` is patched on that module, as onboard's is:
+`patched(site, admit_for=...)`, `patched(site, environment=...)`. kilearn-run's modules read the site through it when
+they call it (`from kilearn_run import site`, then `site.environment()`), and the same test fails while one binds a
+function of `kilearn_run.site` itself.
 
 `monkeypatch.setitem` on a registry's own dict reaches every reader already, and so does a setting read through its
-package when it is used (`w2.DENSE_BLOCK`). What belongs to the process (`sys.argv`, `sys.path`, `torch.load`) is
-patched as before. Older tests that patch module globals are converted as their files are next touched.
+package when it is used (`w2.DENSE_BLOCK`). What belongs to the process (`sys.argv`, `sys.path`, `torch.load`,
+`subprocess.run`) is patched as before, on its own module (`subprocess`, not a gate's `gate.subprocess`), so that the
+patch names nothing of kilearn's for a move to take away. Older tests that patch module globals are converted as their
+files are next touched. A stub that the test's path no longer reaches (the test still passes with the real function
+made to raise) is removed instead.
 
 A registry that another package fills when it is imported (kilearn-run's pair and soft signals, in `kilearn.spec`'s
 tables) is cut down to kilearn's own entries in place, inside `restored`, never rebound to filtered copies:
@@ -131,8 +146,22 @@ at the end of the run (`tools/records_guard.py`): a test that writes, changes or
 tear-down, naming what it touched, and the run fails too. What the folder held when the run started (your own edits,
 committed or not) fails nothing.
 
+A test registers inside the registry's seam, in the test or in a fixture of the test's own scope: kilearn's onboard
+tables (`isolated_onboarding()`), contracts (`isolated_contracts()`) and spec tables (`restored` over all four),
+kilearn-run's signal kinds (`isolated_signal_kinds()`), environments (`isolated_environments()`) and site
+(`isolated_site()`), kilearn-cloud's providers (`isolated_providers()`). The conftests compare each registry's tables,
+and every kilearn-run module's binding of `SIGNAL_KINDS`, before and after every test (`tools/registry_guard.py`): a
+test that leaves one changed fails at its tear-down, naming each change, and the guard puts it back as it was before
+the test; a registration while the tests are collected fails the run and no test. A fixture of a wider scope that
+registers is blamed on its first test, so kilearn-run's tests register the site they run as for each test
+(`run/tests/conftest.py`'s `site_of_the_tests`). A control that shows what a run did before a guard turns it off:
+`-p no:kilearn-registry-guard` (or its first name, `-p no:kilearn-signal-kind-guard`), or `-p no:kilearn-records-guard`
+for the records guard.
+
 A value kilearn binds anew as it runs, such as what `kilearn.contributions` has loaded (`_LOADED`, bound when a load
 ends), is patched in the module that binds and reads it. A copy bound in another module, such as a re-export after a
 split, keeps the value it was imported with: once anything has loaded, `patched` on the package would take that copy
 for the one to replace and leave the loader's alone. `tests/test_contributions.py`'s `installed` finds the loader
-through `contributions.loaded`.
+through `contributions.loaded`. A seam that only puts such a value back, setting nothing, puts back every binding of
+it, each to what it held, and need not know which module binds it anew: kilearn-run's `isolated_signal_kinds` does so
+for `recipe.SIGNAL_KINDS`, which `register_signal_kind` binds anew.

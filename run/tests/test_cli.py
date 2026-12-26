@@ -68,44 +68,46 @@ def tiny_release(folder):
     return folder
 
 
-def test_a_gate_writes_into_the_projects_records_after_its_declarations(capsys, tmp_path, monkeypatch):
+def test_a_gate_writes_into_the_projects_records_after_its_declarations(capsys, tmp_path):
     release = tiny_release(tmp_path / "release")
     gate = ("gate", release, "--precision", "fp32", "--source", "tiny (kilearn-run cli test)")
     code, _, err = run(capsys, *gate)
     assert code == 2 and "the following arguments are required: --records" in err  # kilearn-run alone: name a folder
     order = []
+    import kilearn_run.hub
     from kilearn_run.hub import admission
 
     real = admission.gate
-    monkeypatch.setattr(admission, "gate", lambda *a, **k: order.append("gate") or real(*a, **k))
     settings = cli.Settings(records=tmp_path / "support", declarations=lambda: order.append("declarations") or {})
-    code, out, _ = run(capsys, *gate, settings=settings)
-    shown = json.loads(out)
-    assert code == 0 and shown["passed"] and order == ["declarations", "gate"]
-    assert shown["record"] == str(tmp_path / "support" / "Qwen3_5ForCausalLM.fp32.json")
-    assert json.loads((tmp_path / "support" / "Qwen3_5ForCausalLM.fp32.json").read_text())["passed"]
-    code, _, _ = run(capsys, *gate, "--records", tmp_path / "elsewhere", settings=settings)  # given, it wins
+    with patched(kilearn_run.hub, gate=lambda *a, **k: order.append("gate") or real(*a, **k)):
+        code, out, _ = run(capsys, *gate, settings=settings)
+        shown = json.loads(out)
+        assert code == 0 and shown["passed"] and order == ["declarations", "gate"]
+        assert shown["record"] == str(tmp_path / "support" / "Qwen3_5ForCausalLM.fp32.json")
+        assert json.loads((tmp_path / "support" / "Qwen3_5ForCausalLM.fp32.json").read_text())["passed"]
+        code, _, _ = run(capsys, *gate, "--records", tmp_path / "elsewhere", settings=settings)  # given, it wins
     assert code == 0 and (tmp_path / "elsewhere" / "Qwen3_5ForCausalLM.fp32.json").is_file()
 
 
-def test_an_import_is_handed_the_projects_declarations(capsys, tmp_path, monkeypatch):
-    from kilearn_run.hub import release
+def test_an_import_is_handed_the_projects_declarations(capsys, tmp_path):
+    import kilearn_run.hub.release  # loaded: patched reaches the modules that are
 
     seen = {}
 
     def imported(release_dir, out_dir, **options):
-        seen.update(options)
+        seen.update(options, folders=(release_dir, out_dir))
         return {"architecture": "A", "dtype": options["dtype"], "loaded_tensors": 1, "dropped_tensors": {},
                 "artifact_digest": "d", "codec": {}}
 
-    monkeypatch.setattr(release, "import_release", imported)
     declarations = dict
-    code, out, _ = run(capsys, "import-release", tmp_path / "r", tmp_path / "o", "--dtype", "bf16", "--source", "x@1",
-                    "--template-kwarg", "enable_thinking=false", settings=cli.Settings(declarations=declarations))
-    assert code == 0 and json.loads(out)["dtype"] == "bf16"
-    assert seen["declarations"] is declarations and seen["template_kwargs"] == {"enable_thinking": False}
-    assert seen["source"] == {"what": "x@1"}
-    run(capsys, "import-release", tmp_path / "r", tmp_path / "o", "--dtype", "fp32", "--source", "x@1")
+    with patched(kilearn_run.hub, import_release=imported):
+        code, out, _ = run(capsys, "import-release", tmp_path / "r", tmp_path / "o", "--dtype", "bf16", "--source",
+                           "x@1", "--template-kwarg", "enable_thinking=false",
+                           settings=cli.Settings(declarations=declarations))
+        assert code == 0 and json.loads(out)["dtype"] == "bf16"
+        assert seen["declarations"] is declarations and seen["template_kwargs"] == {"enable_thinking": False}
+        assert seen["source"] == {"what": "x@1"} and seen["folders"] == (str(tmp_path / "r"), str(tmp_path / "o"))
+        run(capsys, "import-release", tmp_path / "r", tmp_path / "o", "--dtype", "fp32", "--source", "x@1")
     assert seen["declarations"] is None  # kilearn's own
 
 
@@ -167,33 +169,43 @@ def test_a_base_with_the_qwen35_template_imports_with_its_variant_and_is_refused
     assert codec.identity == {k: record["codec"][k] for k in codec.identity}
 
 
-def test_the_views_of_runs_show_the_projects_environment_keys_on_its_port(capsys, tmp_path, monkeypatch):
+def test_the_views_of_runs_show_the_projects_environment_keys_on_its_port(capsys, tmp_path):
+    import socket
+
+    import kilearn_run.run
     from kilearn_run.run import dashboard
 
-    calls = []
-    monkeypatch.setattr(dashboard, "serve", lambda roots, port, environment=None, notes=None: calls.append(
-        (roots, port, environment, notes)))
-    settings = cli.Settings(environment=("project_commit", "kilearn_commit"), port=8123, notes=tmp_path / "n.html")
-    assert run(capsys, "dashboard", "--runs", tmp_path, settings=settings)[0] == 0
-    assert run(capsys, "dashboard", "--runs", tmp_path, "--port", 0, settings=settings)[0] == 0
-    assert run(capsys, "dashboard", "--runs", tmp_path, "--notes", tmp_path / "other.html", settings=settings)[0] == 0
-    assert calls == [([tmp_path], 8123, ("project_commit", "kilearn_commit"), tmp_path / "n.html"),
-                     ([tmp_path], 0, ("project_commit", "kilearn_commit"), tmp_path / "n.html"),
-                     ([tmp_path], 8123, ("project_commit", "kilearn_commit"), tmp_path / "other.html")]
-    del calls[:]
-    code, _, err = run(capsys, "dashboard", "--runs", tmp_path)
-    assert code == 2 and "the following arguments are required: --port" in err  # kilearn-run alone: name the port
-    code, _, err = run(capsys, "dashboard", "--runs", tmp_path, "--port", 65536)
-    assert code == 2 and "argument --port: must be at most 65535, got 65536" in err and not calls
-    assert run(capsys, "dashboard", "--runs", tmp_path, "--port", 0)[0] == 0
-    assert calls == [([tmp_path], 0, None, None)]  # kilearn-run alone: no notes
-    seen = []
+    calls, seen = [], []
     real = dashboard.collect
-    monkeypatch.setattr(dashboard, "collect", lambda roots, now=None, environment=None: seen.append(environment)
-                        or real(roots, now, environment=environment))
-    assert run(capsys, "status", "--runs", tmp_path, settings=settings)[0] == 0
-    assert run(capsys, "status", "--runs", tmp_path, "--table")[0] == 0
-    assert seen == [("project_commit", "kilearn_commit"), None]
+
+    def served(roots, port, environment=None, notes=None):
+        calls.append((roots, port, environment, notes))
+
+    def collected(roots, now=None, environment=None):
+        seen.append((roots, now, environment))
+        return real(roots, now, environment=environment)
+
+    # the project's port is held open here, so a dashboard the patch missed fails to listen on it, not serves forever
+    with socket.create_server((dashboard.HOST, 0)) as held, patched(kilearn_run.run, serve=served, collect=collected):
+        port = held.getsockname()[1]
+        settings = cli.Settings(environment=("project_commit", "kilearn_commit"), port=port, notes=tmp_path / "n.html")
+        assert run(capsys, "dashboard", "--runs", tmp_path, settings=settings)[0] == 0
+        assert run(capsys, "dashboard", "--runs", tmp_path, "--port", 0, settings=settings)[0] == 0
+        other = ("--notes", tmp_path / "other.html")
+        assert run(capsys, "dashboard", "--runs", tmp_path, *other, settings=settings)[0] == 0
+        assert calls == [([tmp_path], port, ("project_commit", "kilearn_commit"), tmp_path / "n.html"),
+                         ([tmp_path], 0, ("project_commit", "kilearn_commit"), tmp_path / "n.html"),
+                         ([tmp_path], port, ("project_commit", "kilearn_commit"), tmp_path / "other.html")]
+        del calls[:]
+        code, _, err = run(capsys, "dashboard", "--runs", tmp_path)
+        assert code == 2 and "the following arguments are required: --port" in err  # kilearn-run alone: name the port
+        code, _, err = run(capsys, "dashboard", "--runs", tmp_path, "--port", 65536)
+        assert code == 2 and "argument --port: must be at most 65535, got 65536" in err and not calls
+        assert run(capsys, "dashboard", "--runs", tmp_path, "--port", 0)[0] == 0
+        assert calls == [([tmp_path], 0, None, None)]  # kilearn-run alone: no notes
+        assert run(capsys, "status", "--runs", tmp_path, settings=settings)[0] == 0
+        assert run(capsys, "status", "--runs", tmp_path, "--table")[0] == 0
+    assert seen == [([tmp_path], None, ("project_commit", "kilearn_commit")), ([tmp_path], None, None)]
 
 
 def test_a_refusal_is_one_line_with_status_1_and_a_bug_keeps_its_traceback(capsys, tmp_path, word_tokenizer,
@@ -306,8 +318,7 @@ def test_a_train_is_refused_before_it_says_where_the_run_is_written(capsys, tmp_
 
 
 @pytest.mark.slow
-def test_a_recipe_runs_from_plan_to_verdict_through_the_command_line(capsys, tmp_path, word_tokenizer, tiny_base,
-                                                                     monkeypatch):
+def test_a_recipe_runs_from_plan_to_verdict_through_the_command_line(capsys, tmp_path, word_tokenizer, tiny_base):
     from kilearn.codec import Codec
     from kilearn_run import site
 
@@ -347,17 +358,19 @@ def test_a_recipe_runs_from_plan_to_verdict_through_the_command_line(capsys, tmp
         cli.main(["conclude", str(tmp_path / "runs" / "tiny")])
     asked, built = [], []
     real = site.admit_for
-    monkeypatch.setattr(site, "admit_for", lambda policy, records_dir=None: asked.append(policy)
-                        or real(policy, records_dir))
     import kilearn_run.device
 
     build = kilearn_run.device.backend_for
-    with patched(kilearn_run.device, backend_for=lambda name, run_options=None: built.append(run_options)
-                 or build(name, run_options=run_options)):
+    with (patched(site, admit_for=lambda policy, records_dir=None: asked.append((policy, records_dir))
+                  or real(policy, records_dir)),
+          patched(kilearn_run.device, backend_for=lambda name, run_options=None: built.append(run_options)
+                  or build(name, run_options=run_options))):
         code, _, _ = run(capsys, "profile", recipe, "--warmup", 1, "--steps", 1, "--top", 3, "--out",
                          tmp_path / "p.json")
     profile = json.loads((tmp_path / "p.json").read_text())
-    assert code == 0 and asked == ["strict"] and profile["recipe"] == "tiny-copy" and profile["rows_per_step"] == 8
+    # the recipe's policy, through the project's own records: a profile has no run folder to name
+    assert code == 0 and asked == [("strict", None)]
+    assert profile["recipe"] == "tiny-copy" and profile["rows_per_step"] == 8
     # the recipe's run options reach the backend as it is built (its CUDA allocator is applied before CUDA starts)
     assert built == [{"compile": []}]
 
@@ -500,12 +513,11 @@ def test_a_conclude_seeds_the_global_generators_for_the_control_it_trains(capsys
 
 
 @pytest.mark.slow
-def test_a_probe_builds_its_backend_with_the_runs_options(capsys, tmp_path, word_tokenizer, tiny_base, monkeypatch):
+def test_a_probe_builds_its_backend_with_the_runs_options(capsys, tmp_path, word_tokenizer, tiny_base):
     import shutil
 
     import kilearn_run.device
     from kilearn.codec import Codec
-    from kilearn_run.evals import probes
 
     codec = Codec.load(word_tokenizer)
     shutil.copytree(word_tokenizer, tiny_base.parent / "tokenizer")  # a probe reads the codec beside the base
@@ -527,7 +539,6 @@ def test_a_probe_builds_its_backend_with_the_runs_options(capsys, tmp_path, word
         built.append((name, run_options))
         raise Stop  # what follows needs a task's items, which a copy task has not
 
-    monkeypatch.setattr(probes, "items", lambda set_dir, split, n: [{"id": "test-0000"}])
     with patched(kilearn_run.device, backend_for=backend_for):
         with pytest.raises(Stop):
             cli.main(["probe", str(tmp_path / "runs" / "tiny"), "--data", str(tmp_path)])

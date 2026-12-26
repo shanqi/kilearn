@@ -30,10 +30,19 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1] / "kilearn"  # the project: kilearn/ (the package) and tests/
+
+# How long each pytest process may take when the caller names no --timeout. The baseline is the whole suite, unmodified
+# (in one process on a loaded Mac, 2026-12-24: kilearn's 846 s, kilearn-run's 389 s); the ceiling only stops a hung
+# one. A mutant gets RELATIVE times what the baseline took, and at least FLOOR: one that survives runs the whole suite,
+# as the baseline did, and one that hangs is stopped. Until 2026-12-24 both had a fixed 300 s, which neither suite met,
+# so `make mutation` ended "BASELINE invalid" before its first mutant.
+BASELINE_LIMIT = 4 * 3600
+RELATIVE, FLOOR = 3, 300
 
 # (incident class, file, old text, new text)
 MUTATIONS = [
@@ -80,7 +89,7 @@ MUTATIONS = [
      "logprobs_of(model, batch, precision=precision, temperature=1.0)"),
     ("the sampler accepts a temperature that is not a finite positive number", "kilearn/rollout.py",
      '        raise ValueError("sampling temperature must be a finite positive number")', "        pass"),
-    ("a scorer accepts a temperature that is not a finite positive number", "kilearn/loop.py",
+    ("a scorer accepts a temperature that is not a finite positive number", "kilearn/scoring.py",
      '        raise ValueError("scoring temperature must be a finite positive number")', "        pass"),
     ("the adapter that did nothing: optimizer misses the adapter", "kilearn/loop.py",
      "    if orphans:\n        raise ValueError", "    if False:\n        raise ValueError"),
@@ -334,7 +343,7 @@ MUTATIONS = [
     ("packed rows accepted for an architecture whose segments leak", "kilearn/onboard.py",
      '    """Packed rows are allowed only if every piece of evidence shows segments isolated."""\n',
      '    """Packed rows are allowed only if every piece of evidence shows segments isolated."""\n    return True\n'),
-    ("the forward ignores the segments of a packed row", "kilearn/loop.py",
+    ("the forward ignores the segments of a packed row", "kilearn/scoring.py",
      '    if "segment_ids" in batch.fields:\n        if batch.fields', '    if False:\n        if batch.fields'),
     ("G7: a leak below the tolerance passes", "kilearn/onboard.py",
      '"passed": leak == 0.0 and drift < 1e-4', '"passed": drift < 1e-4'),
@@ -727,7 +736,7 @@ MUTATIONS = [
     ('accelerator gate starts a CUDA gate without cuBLAS settings', 'kilearn/cli/accelerator_gate.py',
      '    if torch.device(profile["device"]).type == "cuda" and os.environ.get("CUBLAS_WORKSPACE_CONFIG")',
      '    if False and os.environ.get("CUBLAS_WORKSPACE_CONFIG")'),
-    ('device loss silently ignores masked negative token labels', 'kilearn/loop.py',
+    ('device loss silently ignores masked negative token labels', 'kilearn/scoring.py',
      '    if ((batch.labels < 0) | (batch.labels >= logits.shape[-1])).any():',
      '    if False:'),
     ('device normalizer follows ambient default device', 'kilearn/loop.py',
@@ -806,10 +815,10 @@ MUTATIONS = [
      '    if False:\n        raise ValueError("a step needs at least one micro-batch")'),
     ("a quarantined partition trains again after a resume", "kilearn/loop.py",
      "    for name in quarantined:\n        for p in partitions[name]:\n            p.requires_grad_(False)\n", "    pass\n"),
-    ("sliding-attention layers get the full block-causal mask", "kilearn/loop.py",
+    ("sliding-attention layers get the full block-causal mask", "kilearn/scoring.py",
      '    if "sliding_attention" not in layer_types:\n        return segment_inputs(segment_ids)',
      '    if True:\n        return segment_inputs(segment_ids)'),
-    ("the sliding window is not applied inside a segment", "kilearn/loop.py",
+    ("the sliding window is not applied inside a segment", "kilearn/scoring.py",
      "        allowed = allowed & ((idx[:, None] - idx[None, :]) < sliding_window)", "        allowed = allowed"),
     ("a tempered sampler record is read as the student's logprobs", "kilearn/rollout.py",
      "    if not bool((temperature == 1.0).all()):", "    if False:"),
@@ -963,7 +972,7 @@ MUTATIONS = [
     ("signals: a loss mask that is not bool weights its tokens", "kilearn/signals.py",
      "    if batch.loss_mask.dtype != torch.bool:", "    if False:"),
     ("reference KL: the exact form's log-ratio stays in the graph, so its rounding remainder moves a fresh adapter",
-     "kilearn/loop.py",
+     "kilearn/scoring.py",
      "            per_position = (policy.exp() * (policy - reference_full.to(policy.device)).detach()).sum(-1)",
      "            per_position = (policy.exp() * (policy - reference_full.to(policy.device))).sum(-1)"),
     ("advantages: GRPO's null form is left to the rounding of a mean", "kilearn/advantages.py",
@@ -2208,12 +2217,12 @@ MUTATIONS = [
     ("pg ppo: the form is ignored and the masked loss trains", "kilearn/signals.py",
      '        if self.form == "ppo":\n            return self._ppo_loss(',
      '        if False:\n            return self._ppo_loss('),
-    ("kl start: the reference is the base whatever the signal is against", "kilearn/loop.py",
+    ("kl start: the reference is the base whatever the signal is against", "kilearn/scoring.py",
      "    from kilearn import adapters  # adapters imports params and model, never the loop; kept local all the same\n"
      "\n    reference = adapters.disabled(model) if start is None else adapters.at(model, start)",
      "    from kilearn import adapters  # adapters imports params and model, never the loop; kept local all the same\n"
      "\n    reference = adapters.disabled(model)"),
-    ("head chunk: the chunked reference is the base whatever the signal is against", "kilearn/loop.py",
+    ("head chunk: the chunked reference is the base whatever the signal is against", "kilearn/scoring.py",
      "    from kilearn import adapters\n\n    reference = adapters.disabled(model) if start is None else "
      "adapters.at(model, start)",
      "    from kilearn import adapters\n\n    reference = adapters.disabled(model)"),
@@ -2237,24 +2246,24 @@ MUTATIONS = [
     ("head chunk: only the first signal's positions are scored", "kilearn/loop.py",
      "                scored |= value.detach().to(scored.device) > 0",
      "                scored |= value.detach().to(scored.device) > 0\n                break"),
-    ("head chunk: the chunks are held to the backward pass, not made again", "kilearn/loop.py",
+    ("head chunk: the chunks are held to the backward pass, not made again", "kilearn/scoring.py",
      "            pieces.append(_checkpoint(\n                _head_scores,",
      "            pieces.append((lambda f, *a, **k: f(*a))(\n                _head_scores,"),
-    ("head chunk: a micro-batch no signal weighs runs no output layer", "kilearn/loop.py",
+    ("head chunk: a micro-batch no signal weighs runs no output layer", "kilearn/scoring.py",
      "range(0, max(total, 1), head_chunk)", "range(0, total, head_chunk)"),
-    ("head chunk: the logit cap is not applied", "kilearn/loop.py",
+    ("head chunk: the logit cap is not applied", "kilearn/scoring.py",
      "    if softcap is None:\n        return logits\n    return torch.tanh",
      "    if True:\n        return logits\n    return torch.tanh"),
-    ("head chunk: an adapter bank on the output layer is accepted", "kilearn/loop.py",
+    ("head chunk: an adapter bank on the output layer is accepted", "kilearn/scoring.py",
      "    if isinstance(head, adapters.BankLinear):", "    if False:"),
-    ("head chunk: the exact reference KL is taken through an output layer that carries an adapter", "kilearn/loop.py",
+    ("head chunk: the exact reference KL is taken through an output layer that carries an adapter", "kilearn/scoring.py",
      "    if exact_reference and isinstance(head, adapters.LoRALinear):", "    if False:"),
-    ("head chunk: a label outside the vocabulary is accepted at a position not scored", "kilearn/loop.py",
+    ("head chunk: a label outside the vocabulary is accepted at a position not scored", "kilearn/scoring.py",
      "        if bool(((batch.labels < 0) | (batch.labels >= vocabulary)).any()):",
      "        if bool(((batch.labels[scored] < 0) | (batch.labels[scored] >= vocabulary)).any()):"),
-    ("head chunk: a teacher id outside the vocabulary is accepted", "kilearn/loop.py",
+    ("head chunk: a teacher id outside the vocabulary is accepted", "kilearn/scoring.py",
      "            if bool((whole.ids >= vocabulary).any()):", "            if False:"),
-    ("head chunk: a malformed head_chunk is accepted", "kilearn/loop.py",
+    ("head chunk: a malformed head_chunk is accepted", "kilearn/scoring.py",
      "    if head_chunk is not None and (isinstance(head_chunk, bool)",
      "    if False and (isinstance(head_chunk, bool)"),
     ("head chunk: start() takes it without the record's certification", "kilearn/loop.py",
@@ -2495,7 +2504,7 @@ MUTATIONS = [
     ("soup: the lineage names no source", "kilearn/adapters.py",
      "train_state=None, soup=record, soup_form=form)", "train_state=None, soup=None, soup_form=form)"),
     # round 4: guards whose tests were added with the fixes
-    ('loop: a step inside a run asks the global records about packing', 'kilearn/loop.py',
+    ('loop: a step inside a run asks the global records about packing', 'kilearn/scoring.py',
      '    with params.bind(model, batch), kp.compute(precision, model, onboard.fp32_modules(model, precision),\n                                                onboard.lowered(model, precision)):\n        yield',
      '    _check_packed(model, batch, precision)\n    with params.bind(model, batch), kp.compute(precision, model, onboard.fp32_modules(model, precision),\n                                                onboard.lowered(model, precision)):\n        yield'),
     ('loop: masked is counted in tokens under constant aggregation', 'kilearn/loop.py',
@@ -2619,8 +2628,10 @@ def _source_problem(root: Path) -> str | None:
 
 
 def run(root: Path, mutations=MUTATIONS, *, pytest_args: tuple[str, ...] = (),
-        log_dir: Path | None = None, timeout: float = 300) -> int:
-    """Check fresh source copies. Only test-call failures count; any invalid case makes the run invalid (exit 2)."""
+        log_dir: Path | None = None, timeout: float | None = None) -> int:
+    """Check fresh source copies. Only test-call failures count; any invalid case makes the run invalid (exit 2).
+    `timeout` bounds every pytest process; None gives the baseline BASELINE_LIMIT and each mutant RELATIVE times the
+    baseline's seconds, at least FLOOR."""
     root = Path(root).resolve()
     if log_dir is not None:
         Path(log_dir).mkdir(parents=True, exist_ok=True)
@@ -2647,11 +2658,16 @@ def run(root: Path, mutations=MUTATIONS, *, pytest_args: tuple[str, ...] = (),
     with tempfile.TemporaryDirectory(prefix="kilearn-mutation-source-") as tmp:
         baseline = Path(tmp) / "baseline"
         shutil.copytree(root, baseline, ignore=ignore)
-        result = _pytest(baseline, logs, "baseline", pytest_args, timeout)
+        started = time.monotonic()
+        result = _pytest(baseline, logs, "baseline", pytest_args, BASELINE_LIMIT if timeout is None else timeout)
+        took = time.monotonic() - started
+        limit = max(FLOOR, RELATIVE * took) if timeout is None else timeout
         summary["baseline"] = asdict(result)
-        print(f"BASELINE {result.status}: {result.reason} ({logs / 'baseline.log'})", flush=True)
+        summary["baseline_seconds"], summary["mutant_timeout"] = round(took, 1), round(limit, 1)
+        print(f"BASELINE {result.status}: {result.reason} in {took:.0f} s ({logs / 'baseline.log'})", flush=True)
         if result.status != "passed":
             return finish(2)
+        print(f"Each mutant may take {limit:.0f} s", flush=True)
         for index, (label, rel, old, new) in enumerate(mutations, 1):
             name = f"mutant-{index:03}"
             work = Path(tmp) / name
@@ -2669,7 +2685,7 @@ def run(root: Path, mutations=MUTATIONS, *, pytest_args: tuple[str, ...] = (),
                 entry = {"label": label, "file": rel, "status": "stale", "reason": problem}
             else:
                 target.write_text(text.replace(old, new, 1), encoding="utf-8")
-                result = _pytest(work, logs, name, pytest_args, timeout)
+                result = _pytest(work, logs, name, pytest_args, limit)
                 status = {"passed": "survived", "failed": "caught", "invalid": "invalid"}[result.status]
                 entry = {**asdict(result), "status": status, "label": label, "file": rel}
             summary["mutations"].append(entry)
@@ -2687,13 +2703,15 @@ def main(argv=None) -> int:
                                      epilog="Arguments after -- are forwarded to pytest, for example: -- -k test_name")
     parser.add_argument("--root", type=Path, default=ROOT, help="project containing kilearn/ and its tests")
     parser.add_argument("--log-dir", type=Path, help="parent directory for retained per-run evidence")
-    parser.add_argument("--timeout", type=float, default=300, help="seconds allowed for each pytest process")
+    parser.add_argument("--timeout", type=float, default=None,
+                        help="seconds allowed for each pytest process (default: the baseline up to "
+                             f"{BASELINE_LIMIT} s, each mutant {RELATIVE} times what the baseline took, at least {FLOOR} s)")
     args, pytest_args = parser.parse_known_args(argv)
     if pytest_args[:1] == ["--"]:
         pytest_args = pytest_args[1:]
     if problem := _source_problem(args.root):
         parser.error(problem)
-    if args.timeout <= 0:
+    if args.timeout is not None and args.timeout <= 0:
         parser.error("--timeout must be positive")
     return run(args.root, pytest_args=tuple(pytest_args), log_dir=args.log_dir, timeout=args.timeout)
 

@@ -15,17 +15,15 @@ from kilearn_run import recipe as rc
 from kilearn_run.data import checks, compiled
 from kilearn_run.data.compiled import DatasetError, Example
 from kilearn_run.hashing import sha256_json
-from kilearn_run.testing import isolated_signal_kinds
+from kilearn_run.testing import isolated_signal_kinds, isolated_site
 
 pytestmark = pytest.mark.t0
 
 
 @pytest.fixture
 def no_site():
-    held = list(site._SITE)
-    site._SITE.clear()
-    yield
-    site._SITE[:] = held
+    with isolated_site():
+        yield
 
 
 def _admit(model, precision, *, policy, records):
@@ -53,6 +51,30 @@ def test_a_site_gives_its_environment_and_admission_and_without_one_kilearn_runs
         site.register(site.Site(name="another"))
     with pytest.raises(TypeError, match="takes a Site"):
         site.register({"name": "a-project"})
+
+
+def test_a_site_registered_inside_the_seam_is_gone_after_it(site_of_the_tests):
+    """`isolated_site()` starts its block with no site, so the block may register another project's, which `register`
+    refuses outside it. After the block the registry is the same list, holding what it held, so whatever holds the
+    list (a module of a split site, here `registry`) reads the block's site in the block and the one before after it.
+    A block entered with none leaves none; a block that raises puts the site back too."""
+    registry = site._SITE
+    assert registry == [site_of_the_tests] and registry[0] is site.current()
+    with pytest.raises(ValueError, match="runs for kilearn-run-tests"):
+        site.register(site.Site(name="another"))  # outside the seam, another project's is refused
+    with isolated_site():
+        assert site.current() is None and site._SITE is registry and registry == []
+        with isolated_site():
+            site.register(site.Site(name="a-third"))
+            assert site.current().name == "a-third"
+        assert site.current() is None  # entered with none, left with none
+        site.register(site.Site(name="another"))
+        assert site.current().name == "another" and registry == [site.current()]
+    assert site._SITE is registry and registry == [site_of_the_tests] and registry[0] is site_of_the_tests
+    with pytest.raises(RuntimeError, match="the block fails"), isolated_site():
+        site.register(site.Site(name="another"))
+        raise RuntimeError("the block fails")
+    assert site._SITE is registry and registry == [site_of_the_tests] and site.current() is site_of_the_tests
 
 
 @pytest.fixture

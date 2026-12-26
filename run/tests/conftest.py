@@ -18,19 +18,30 @@ from kilearn.codec import Codec
 from kilearn.testing import patched, tiny_config, word_level_tokenizer
 
 from kilearn_run import serve, site, testing
+from kilearn_run import envs, recipe, signals  # noqa: F401 - loaded before the registry guard, which compares from here
+# (`site` above too: the guard compares its list from before the first test file is collected)
 
 
-# The records guard (tools/records_guard.py), as kilearn's tests register it: for a run of this suite alone.
+# The records guard (tools/records_guard.py), as kilearn's tests register it, and the registry guard
+# (tools/registry_guard.py), as the root conftest registers both: for a run of this suite alone. A source
+# distribution has these tests without tools/, and runs them without either.
 GUARD = Path(__file__).resolve().parents[2] / "tools" / "records_guard.py"
+REGISTRY_GUARD = GUARD.with_name("registry_guard.py")
+
+
+def _load(path: Path):
+    spec = importlib.util.spec_from_file_location(path.stem, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def pytest_configure(config):
     config.addinivalue_line("markers", "slow: an end-to-end run on the tiny model (tens of seconds)")
     if GUARD.is_file():
-        spec = importlib.util.spec_from_file_location("records_guard", GUARD)
-        guard = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(guard)
-        guard.register(config, onboard.RECORDS)
+        _load(GUARD).register(config, onboard.RECORDS)
+    if REGISTRY_GUARD.is_file():
+        _load(REGISTRY_GUARD).register(config)
 
 
 def _admit(model, precision, *, records):
@@ -68,16 +79,18 @@ def _admission(policy, records_dir, *, records):
     return testing.admitter(policy, records_dir if records_dir is not None else records)
 
 
-@pytest.fixture(scope="session", autouse=True)
+@pytest.fixture(autouse=True)
 def site_of_the_tests(tiny_records):
     """The tests run as a project: a site whose admission goes through support records, so that a runner or a rollout
-    trainer given `records_dir=tiny_records` admits through them. The site there was before is back afterwards (a
-    registration lasts for the process)."""
-    held = list(site._SITE)
-    site._SITE.clear()
-    site.register(site.Site(name="kilearn-run-tests", admission=functools.partial(_admission, records=tiny_records)))
-    yield site.current()
-    site._SITE[:] = held
+    trainer given `records_dir=tiny_records` admits through them. Each test registers it, inside
+    `testing.isolated_site()`, and the site there was before is back after the test (a registration lasts for the
+    process), so the registry guard sees every test leave the site as it found it. Registered for the session, it
+    would be set up in the first test's set-up: the guard would fail that test and take the site away from the rest.
+    No fixture of a wider scope reads the site."""
+    with testing.isolated_site():
+        site.register(site.Site(name="kilearn-run-tests",
+                                admission=functools.partial(_admission, records=tiny_records)))
+        yield site.current()
 
 
 @pytest.fixture

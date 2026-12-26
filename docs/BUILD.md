@@ -52,7 +52,10 @@ their identically named test modules do not collide. The root `conftest.py` load
 collection can create namespaces from the outer project directories, and guards kilearn's own support records: a
 test that writes, changes or deletes anything in the `support` folder of the kilearn it imported fails, and so does the
 run (`tools/records_guard.py`). kilearn's and kilearn-run's test conftests register the same guard, for a run of one
-suite alone, which takes the suite's directory as its root and does not load the root `conftest.py`.
+suite alone, which takes the suite's directory as its root and does not load the root `conftest.py`. A test that
+leaves a registry changed (a kilearn-run signal kind registered outside `kilearn_run.testing.isolated_signal_kinds()`,
+say) fails the same way, and so does the run (`tools/registry_guard.py`, registered by the root conftest and each
+suite's).
 `.venv/bin/python -m pytest -q` is the equivalent direct command; workspace checks require all three
 packages installed. `make test-isolated` runs the same suites against installed packages from a neutral directory
 and reports success only when pytest succeeds.
@@ -92,8 +95,8 @@ checkout fixture through a package's path (`onboard.__file__`) passes from the c
 So a pull request that ships nothing else but adds or changes test files (`test_*.py` under `kilearn/tests/`,
 `cloud/tests/` or `run/tests/`) runs a third job, `tests`: it builds the wheels as `packages` does and runs just those
 files against them, from a neutral directory (`tools/verify_installation.py --require-wheels --file PATH ...`).
-`ships` lists the files. A changed `conftest.py` or `tools/records_guard.py` (which the conftests load into every
-test), or a changed file that `tools/t0_halves.py` spreads over the parts
+`ships` lists the files. A changed `conftest.py`, `tools/records_guard.py` or `tools/registry_guard.py` (which
+the conftests load into every test), or a changed file that `tools/t0_halves.py` spreads over the parts
 by case (`BY_CASE`), turns the whole `packages` job on instead, since one job could not hold every test it touches in
 twenty minutes. A test finds its own data from its own file (`Path(__file__).parent / "fixtures"`), never through a
 package's path.
@@ -101,14 +104,14 @@ package's path.
 | Job | Python | Install | Runs |
 |---|---|---|---|
 | `ships` | the runner's | none | `tools/what_ships.py` on a pull request's diff: whether `packages` runs, and which test files `tests` runs |
-| `tests` | 3.12 | the built wheels, as `packages` | `tools/verify_installation.py --require-wheels --file ...`: the pull request's test files, from a neutral directory |
+| `tests` | 3.13 | the built wheels, as `packages` | `tools/verify_installation.py --require-wheels --file ...`: the pull request's test files, from a neutral directory |
 
 The two that run every test:
 
 | Job | Python | Install | Runs |
 |---|---|---|---|
-| `suite`, parts 1 to 8 | 3.13 | editable, from the checkout | `make test` from the root with `--part 1/8` to `--part 8/8`, and `--durations=20` so the slowest cases are in the log |
-| `packages`, parts 1 to 8 | 3.12, the oldest supported | the built wheels with their `dev` extras, into a clean interpreter | `tools/verify_installation.py --require-wheels --part 1/8` to `8/8`: the three suites from a neutral directory, every import, and every read of a package's file, required to come from the installed wheel |
+| `suite`, parts 1 to 8 | 3.12, the oldest supported | editable, from the checkout | `make test` from the root with `--part 1/8` to `--part 8/8`, and `--durations=20` so the slowest cases are in the log |
+| `packages`, parts 1 to 8 | 3.13 | the built wheels with their `dev` extras, into a clean interpreter | `tools/verify_installation.py --require-wheels --part 1/8` to `8/8`: the three suites from a neutral directory, every import, and every read of a package's file, required to come from the installed wheel |
 
 A test file belongs to exactly one part, and which one is a function of the file's name within its suite
 ([`tools/t0_halves.py`](../tools/t0_halves.py)): the eight parts of a job together run every test of that install
@@ -122,12 +125,15 @@ plan keeps for new files). One part failing does not cancel the others.
 
 Each part keeps what its tests took, as an artifact of the run named `t0-times-<job>-part-<N>`: every test's own
 seconds, and apart from them each fixture of a wider scope that cost a second or more, and which files use the shared
-ones. A shared fixture costs a part its whole set-up once if any of its tests uses it: the two-bit shape records
-(`kilearn/tests/conftest.py`) take 110 to 230 s by the runner's processor, and until 2026-12-19, when the split was
-by hash alone, every part set them up. The plan keeps the files that use them to six of the eight parts and puts the
-rest beside them. Since the same fixture does the same work on every runner, its set-ups also give each processor's
-pace, and the plan is made at the pace of the median runner. When the parts drift apart as files are added, or one
-nears its limit, write the plan again from a recent run (a run on `main` builds the wheels, so it has both jobs):
+ones. A shared fixture costs a part its whole set-up once if any of its tests uses it, so the plan keeps the files
+that use a costly one (30 s or more) to some parts and puts the rest beside them. Until 2026-12-24 that was the
+two-bit shape records (`kilearn/tests/conftest.py`), 110 to 230 s by the runner's processor, which every part set up
+while the split was by hash alone (until 2026-12-19) and six of the eight parts after; since then a shape is gated
+in the first test of a part that names it (`shape_records`), a few seconds a shape, inside that test's own time.
+Since the same fixture does the same work on every runner, the set-ups of the shared fixtures also give each
+processor's pace, and the plan is made at the pace of the median runner. When the parts drift apart as files are
+added, or one nears its limit, write the plan again from a recent run (a run on `main` builds the wheels, so it has
+both jobs):
 
 ```bash
 gh run download RUN --pattern 't0-times-*' --dir times/   # from the checkout

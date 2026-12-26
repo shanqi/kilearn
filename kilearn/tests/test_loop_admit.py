@@ -26,7 +26,7 @@ from kilearn import model as km
 from kilearn import onboard
 from kilearn import params as kp
 from kilearn import signals as ks
-from kilearn.testing import kilearn_records, sequences
+from kilearn.testing import kilearn_records, patched, sequences
 
 pytestmark = pytest.mark.t0
 
@@ -71,7 +71,7 @@ def _packed(seed: int) -> ks.Batch:
 # --- admission ------------------------------------------------------------------------------------------------------
 
 
-def test_an_injected_policy_decides_alone_and_its_answer_is_kept(model, monkeypatch):
+def test_an_injected_policy_decides_alone_and_its_answer_is_kept(model):
     calls = []
 
     def policy(m, precision):
@@ -81,10 +81,11 @@ def test_an_injected_policy_decides_alone_and_its_answer_is_kept(model, monkeypa
     def kilearns(*args, **kwargs):
         raise onboard.NotOnboarded("kilearn's own records were consulted")
 
-    monkeypatch.setattr(onboard, "require", kilearns)
-    with pytest.raises(onboard.NotOnboarded, match="consulted"):  # negative control: the default is kilearn's record
-        _started(model, kp.Full())
-    run = _started(model, kp.Full(), admit=policy)
+    with patched(onboard, require=kilearns):
+        # negative control: the default is kilearn's record
+        with pytest.raises(onboard.NotOnboarded, match="consulted"):
+            _started(model, kp.Full())
+        run = _started(model, kp.Full(), admit=policy)
     assert calls == [(model, "fp32")]
     assert run.admission == {"policy": "example", "admitted": True}
     assert run.packing is False  # what it returned is not a support record, so it certifies no packing

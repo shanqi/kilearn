@@ -23,7 +23,9 @@ from kilearn.w2 import sft
 
 from kilearn.testing import tiny_config, two_bit_start
 
-pytestmark = [pytest.mark.t0, pytest.mark.usefixtures("two_bit_shapes")]  # the study shapes (conftest.py)
+# The study shapes (conftest.py), and those whose support records its admissions read.
+pytestmark = [pytest.mark.t0, pytest.mark.usefixtures("two_bit_shapes"),
+              pytest.mark.shape_records("w2m4-h32-v4-fp32")]
 
 PARTS = ("thinking_off", "thinking_on")
 PAD = 255

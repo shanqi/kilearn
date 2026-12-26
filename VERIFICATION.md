@@ -15,8 +15,10 @@ GPU, no model weights, no dataset and no network: the models are tiny random one
 the tokenizers and configurations it reads are fixtures in the repository. A gate's test feeds it a known-bad input
 that must be refused, beside the good one that must pass. `PYTEST_ARGS="--part N/M"` runs one part of the suite, split
 by test file (`tools/t0_halves.py`); the parts together run every test. A test that writes into kilearn's own support
-records fails, and so does the run (`tools/records_guard.py`). The suite also compares the packages' public
-names with the committed snapshot `docs/public-api.txt` (`make api` rewrites it, [PUBLIC-API.md](docs/PUBLIC-API.md)).
+records fails, and so does the run (`tools/records_guard.py`), and so does a test that leaves a registry changed, a
+kilearn-run signal kind or a kilearn-cloud provider registered, say (`tools/registry_guard.py`). The suite also compares
+the packages' public names with the committed snapshot `docs/public-api.txt` (`make api` rewrites it,
+[PUBLIC-API.md](docs/PUBLIC-API.md)).
 
 ## Installed packages and built wheels
 
@@ -55,7 +57,9 @@ behaviour a test is meant to protect. The runner copies the source, requires the
 one entry at a time and runs pytest. An entry counts as caught only when a test fails; a collection, setup or
 infrastructure error, a timeout or a missing report invalidates the run instead. An entry whose text is no longer in
 its file is stale and also invalidates it, and `tools/tests/test_mutation_registry.py` holds every entry's text to
-exactly one occurrence. Exit status: 0 every entry caught, 1 one survived, 2 an invalid run.
+exactly one occurrence. Exit status: 0 every entry caught, 1 one survived, 2 an invalid run. With no `--timeout`, the
+baseline, the whole suite, may take up to four hours, and each entry three times what the baseline took (at least
+300 s); the summary keeps both. A `--timeout` given bounds the baseline and every entry alike.
 
 ```bash
 make mutation                                      # kilearn's registry, tools/mutation_check.py

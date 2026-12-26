@@ -12,6 +12,7 @@ import pytest
 from kilearn_run import site
 from kilearn_run.device import backend_for
 from kilearn_run.device import defaults as dd
+from kilearn_run.testing import isolated_site
 
 pytestmark = pytest.mark.t0
 
@@ -19,10 +20,8 @@ pytestmark = pytest.mark.t0
 @pytest.fixture
 def provider():
     """No site for the test, and the one there was back after it: a registration lasts for the process."""
-    held = list(site._SITE)
-    site._SITE.clear()
-    yield
-    site._SITE[:] = held
+    with isolated_site():
+        yield
 
 
 def test_without_a_provider_a_backend_starts_with_no_options(provider):
@@ -69,8 +68,10 @@ def test_a_refusing_provider_stops_the_backend_before_it_exists(provider):
     site.register(site.Site(name="a-project", device_defaults=refuse))
     with pytest.raises(ValueError, match="refused on cpu"):
         backend_for("torch:cpu")
-    site._SITE.clear()
-    assert backend_for("torch:cpu").name == "torch:cpu"  # the negative control: without it the backend starts
+    with isolated_site():
+        assert backend_for("torch:cpu").name == "torch:cpu"  # the negative control: without it the backend starts
+    with pytest.raises(ValueError, match="refused on cpu"):  # and it is back after the block
+        backend_for("torch:cpu")
 
 
 def test_the_recipe_fields_map_as_the_backend_always_applied_them(provider):

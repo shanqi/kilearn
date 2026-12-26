@@ -54,7 +54,8 @@ SAVED, while the trainer's state and the round's record are written (TRAINED, wh
                                                   either, with STOP: the other side's heartbeat went stale, "lost"
     ENDED.<side> "rounds", STOP                   each its own: that side ended after all its rounds, and STOPs the
                                                   run, so the other side, asked for more, stops at once
-    soup/adapter or soup/peft, soup/soup.json     training: the late/mid/early soup, when asked
+    soup/adapter or soup/peft, soup/soup.json     training: the late/mid/early soup, when asked, after its last
+                                                  round and before its ENDED.training (Folder.wait_soup)
     done.json                                     sampling: how the run ended
     resumes/NNN/resume.json, resumes/NNN/set_aside/   training: a resume (where, from what, what it runs on now) and
                                                   what it set aside
@@ -79,6 +80,8 @@ never comes: a sampling side so stopped ends with done.json "training ended", a 
 done.json so marks a normal end as well. The training side's STOP may show on another host before the last TRAINED it
 wrote does (a round's folder and the rounds folder are refreshed apart on a shared file system), so the sampling side
 waits on for a round that ENDED.training counts among those it trained.
+The training side soups, when asked, only once its last round is trained, so its soup may come after the sampling
+side's STOP: whoever wants it waits with `Folder.wait_soup`, which a STOP does not end, rather than `Folder.wait`.
 
 A side that sees STOP or FAILED stops at once, the sampling side in the middle of a round too. While it rolls a
 round, a thread looks for them at every poll, and for its own heartbeat taken by another process. The round then

@@ -12,7 +12,8 @@ tests may use them too; nothing at run time does.
   recipe's policy; what a site's `admission` gives a backend (a partial of a module-level function, which pickles
   for replicas).
 - `isolated_signal_kinds` and `isolated_environments`: the signal kinds a recipe may name, and the environments a run
-  may name, as they are, back after the block (the seams beside `kilearn.testing.patched`).
+  may name, as they are, back after the block (the seams beside `kilearn.testing.patched`). `isolated_site`: the
+  process's site, back after a block that starts with none.
 
 `kilearn_run.testing.rl` holds the RL tests' harness. `WordsRun` runs both sides of a whole run on the tiny model
 (kilearn's trainer on the CPU, a device or replicas; a vLLM stand-in; the toy `words_env`). Fakes of a run's parts
@@ -24,12 +25,13 @@ from __future__ import annotations
 import contextlib
 import copy
 import functools
+import sys
 from pathlib import Path
 
 import torch
 
 __all__ = ["VALID", "adapter_recipe", "admit", "admitter", "bf16_base", "copy_task", "isolated_environments",
-           "isolated_signal_kinds", "recorded_ranks", "variant"]
+           "isolated_signal_kinds", "isolated_site", "recorded_ranks", "variant"]
 
 
 VALID = {
@@ -169,13 +171,22 @@ def admitter(policy: str, records: Path) -> functools.partial:
 def isolated_signal_kinds():
     """The signal kinds a recipe may name (`recipe.register_signal_kind`), and what each trains on, as they are now,
     back after the block: a kind the block registers lasts for the block, not for the process."""
-    from kilearn.testing import patched, restored
+    from kilearn.testing import restored
 
     from kilearn_run import recipe as rc
 
-    # register_signal_kind rebinds SIGNAL_KINDS: patched to itself, every binding of it is put back after the block
-    with restored(rc._SIGNAL_KINDS, rc._TRAINS_ON), patched(rc, SIGNAL_KINDS=rc.SIGNAL_KINDS):
-        yield
+    # register_signal_kind writes its two tables in place and binds SIGNAL_KINDS anew in its own module. Each module of
+    # kilearn-run that binds SIGNAL_KINDS gets back the tuple it held, whichever one the block rebound. After a split
+    # the package's re-export is a binding apart, and `patched(rc, SIGNAL_KINDS=...)` would put back only the modules
+    # holding the package's tuple, leaving the module that rebinds it with the block's kinds.
+    held = {m: vars(m)["SIGNAL_KINDS"] for k, m in sys.modules.copy().items()
+            if k.split(".")[0] == "kilearn_run" and m is not None and "SIGNAL_KINDS" in vars(m)}
+    try:
+        with restored(rc._SIGNAL_KINDS, rc._TRAINS_ON):
+            yield
+    finally:
+        for module, kinds in held.items():
+            module.SIGNAL_KINDS = kinds
 
 
 def isolated_environments():
@@ -186,3 +197,22 @@ def isolated_environments():
     from kilearn_run import envs
 
     return restored(envs.ENVIRONMENTS, envs._BY)
+
+
+@contextlib.contextmanager
+def isolated_site():
+    """The process's site (`site.register`), as it is now, back in place after the block, which starts with none: a
+    site the block registers, another project's too, lasts for the block, not for the process."""
+    from kilearn_run import site
+
+    # register fills its list in place and refuses another project's site. The block starts with the list empty, so it
+    # may register any project's, and the list gets back what it held, in place: every module that binds the list (a
+    # split of the site, say) reads the block's site in the block and the one before after it, where a test that bound
+    # `site._SITE` to a list of its own would reach only the module it named.
+    registry = site._SITE
+    held = list(registry)
+    registry.clear()
+    try:
+        yield
+    finally:
+        registry[:] = held
