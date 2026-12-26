@@ -102,7 +102,8 @@ def gather_student(model: nn.Module, stored: tuple[str, ...], mesh, folder: str 
 
 
 def read_gathered(gathered: str | Path, *, unrecorded: bool = False) -> tuple[nn.Module, dict]:
-    """The model a sharded run gathered, whole in its master dtype, and the run's record of it: the two-bit graph
+    """The model a sharded run gathered, whole in its master dtype (or in the dtypes it was gathered in, for a run
+    whose student was loaded in its stored dtypes), and the run's record of it: the two-bit graph
     and the frozen-code grids (`frozen_codes`, a site map) rebuilt from the record, the tensors checked against their recorded entries, a strict load. A record without the
     entries (the first sharded runs', written before records carried them) is refused unless `unrecorded` is asked
     for by name (`assemble --unrecorded`): its tensors cannot be checked, and an unchecked load is never a default."""
@@ -117,7 +118,11 @@ def read_gathered(gathered: str | Path, *, unrecorded: bool = False) -> tuple[nn
         if mismatches:
             raise km.StrictLoadError(mismatches)
     contract = kp.contract(meta["precision"])
-    model = km.build(meta["config"], dtype=contract.master, init=False)
+    # A run whose student was loaded in its stored dtypes (a base kept in bf16, `checkpoint.load_as_saved`) gathers
+    # those dtypes: the model is built in its config's and each tensor takes its own, as that load does.
+    stored = "tensors" in meta and not ck.stored_as_masters(meta["precision"], meta["tensors"])
+    build = ck._build_dtype(meta["config"]) if stored else contract.master
+    model = km.build(meta["config"], dtype=build, init=False)
     if contract.tables is not None:  # as checkpoint.load: the vocabulary tables first
         w2.rebuild_tables(model, *onboard.tables(model, meta["precision"]), contract.tables)
     if meta["sites"]:
@@ -129,7 +134,12 @@ def read_gathered(gathered: str | Path, *, unrecorded: bool = False) -> tuple[nn
     # Its rotations: the angles an earlier stage stored on its linears, and those this run was training, in the
     # reading their names say. Both are among the tensors, as in a checkpoint (`checkpoint.load`).
     w2.rebuild_rotation(model, tensors)
+    if stored:
+        ck.as_stored(model, tensors, meta.get("held_dtypes"))
     km.load_state_strict(model, tensors)
+    if stored and build != contract.master:
+        kp.hold_base(model, build)
+        model.requires_grad_(False)
     return model, meta
 
 
@@ -239,7 +249,7 @@ def teacher_slice(teacher: ks.Teacher | kt.Stored, index: torch.Tensor, device) 
 def take_targets(teacher_dir: str | Path, rows_path: str | Path, out: str | Path, *, k: int = 128,
                  temperature: float = 1.0, batch_rows: int = 8, device: str = "cpu") -> dict:
     """The teacher's targets for every row, under the teacher artifact's own precision contract."""
-    model, manifest = ck.load(teacher_dir)
+    model, manifest = ck.load_as_saved(teacher_dir)  # a teacher kept in bf16 too
     model.to(device)
     rows = read_rows(rows_path)
     parts = []

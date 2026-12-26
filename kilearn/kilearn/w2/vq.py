@@ -53,7 +53,7 @@ import hashlib
 import math
 import re
 from dataclasses import asdict, dataclass, fields, replace
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Collection, Mapping, Sequence
 
 import torch
 from torch import nn
@@ -61,7 +61,7 @@ from torch import nn
 from kilearn import w2
 
 __all__ = ["KINDS", "Affine", "Codebook", "FrozenCodes", "Reassignment", "Rotation", "Site", "SiteMap", "Storage",
-           "check", "decode_in", "frozen", "grid_bits", "hold_decoded", "install", "keep_decoded", "param_groups", "reassign", "rotation_moved",
+           "check", "decode_in", "frozen", "grid_bits", "held_dtypes", "hold_decoded", "hold_in", "in_islands", "install", "keep_decoded", "param_groups", "reassign", "rotation_moved",
            "to_plain", "trained_names"]
 
 KINDS = ("affine_scales", "affine_mins", "codebook", "row_scales", "rotation")  # optimizer groups, by what they hold
@@ -743,36 +743,41 @@ def decode_in(model: nn.Module, dtype: torch.dtype, names: Sequence[str] | None 
 
 
 @torch.no_grad()
-def _keep(model: nn.Module, dtype: torch.dtype | None = None) -> list[tuple[nn.Module, str]]:
+def _keep(model: nn.Module, dtype: torch.dtype | None = None,
+          islands: Collection[str] = ()) -> list[tuple[nn.Module, str]]:
     """Every held parameter not kept already, decoded once as its forward decodes it (in its `decode_dtype`, then
-    the layer's dtype), then in `dtype` if given, and kept where the layer reads it. Returns what it kept."""
+    the layer's dtype), then in `dtype` if given unless `islands` names it, and kept where the layer reads it.
+    Returns what it kept."""
     parts = _sharded(model)
     if parts:
         raise ValueError(f"the model is sharded: this rank holds its part of {len(parts)} held parameters, e.g. "
                          f"{parts[:3]}, which decode to nothing. A model whose weights are held whole decodes them")
     mine = []
-    for owner in model.modules():
+    for path, owner in model.named_modules():
         for attr, q in _held(owner).items():
             kept = owner.__dict__.setdefault(_KEPT, {})
             if attr in kept:
                 continue
             weight = q().to(owner._frozen_codes_dtype[attr])
-            kept[attr] = weight if dtype is None else weight.to(dtype)
+            own = (f"{path}.{attr}" if path else attr) in islands
+            kept[attr] = weight if dtype is None or own else weight.to(dtype)
             object.__setattr__(owner, attr, kept[attr])
             mine.append((owner, attr))
     return mine
 
 
 @contextlib.contextmanager
-def hold_decoded(model: nn.Module, dtype: torch.dtype | None = None):
+def hold_decoded(model: nn.Module, dtype: torch.dtype | None = None, *, islands: Collection[str] = ()):
     """While the weights do not change (a sampler writing a continuation a token at a time): each held parameter is
     decoded once and kept, and every forward reads that weight in place of decoding it again; a forward of a large
     mixture of experts would otherwise decode every expert of every layer at each token. The values are the
     forward's own, so the tokens and their log-probabilities are the plain forward's to the bit; in `dtype` where a
     contract computes below the layer's dtype, the cast its matmuls make (autocast), made once. Let go when the
     block ends; a parameter kept already for longer (`keep_decoded`) is left as it is. Nothing kept takes a
-    gradient: a block for writing, not for a step. A sharded model is refused (its rank holds parts)."""
-    mine = _keep(model, dtype)
+    gradient: a block for writing, not for a step. A sharded model is refused (its rank holds parts). `islands`
+    names the held parameters whose layer an fp32 island runs with autocast off (`in_islands`): those are kept in
+    the layer's own dtype, as their forward reads them, not in `dtype`."""
+    mine = _keep(model, dtype, islands)
     try:
         yield
     finally:
@@ -784,12 +789,31 @@ def hold_decoded(model: nn.Module, dtype: torch.dtype | None = None):
             _placeholder(owner, attr, _held(owner)[attr])
 
 
-def keep_decoded(model: nn.Module, dtype: torch.dtype | None = None) -> int:
+def keep_decoded(model: nn.Module, dtype: torch.dtype | None = None, *, islands: Collection[str] = ()) -> int:
     """For a model that will never train again in this process (a writer's copy of a student): each held parameter
     decoded once, as `hold_decoded` does, and kept for the model's life. Returns how many it kept. The codes and trained
     parts stay (they are small beside the decoded weights) and the model saves as before; its weights no longer
-    follow a change to them."""
-    return len(_keep(model, dtype))
+    follow a change to them. `islands`: as in `hold_decoded`."""
+    return len(_keep(model, dtype, islands))
+
+
+def in_islands(model: nn.Module, precision: str) -> frozenset[str]:
+    """The held parameters whose layer sits inside an fp32 island of `model`'s architecture under `precision` and is
+    not one of the island's children the contract lowers (`onboard.fp32_modules`, `onboard.lowered`): the island
+    runs them with autocast off, so their weight is read in the layer's own dtype (fp32 for a base kept in bf16, as
+    for one in fp32 masters), never in the compute dtype. What `hold_decoded` and `keep_decoded` keep as they are."""
+    from kilearn import onboard  # onboard imports the w2 package
+
+    classes, lowered = set(onboard.fp32_modules(model, precision)), onboard.lowered(model, precision)
+    out = set()
+    for path, module in model.named_modules():
+        if type(module).__name__ not in classes:
+            continue
+        children = lowered.get(type(module).__name__, ())
+        for name in frozen(module):
+            if name.split(".", 1)[0] not in children:
+                out.add(f"{path}.{name}" if path else name)
+    return frozenset(out)
 
 
 def frozen(model: nn.Module) -> dict[str, FrozenCodes]:
@@ -799,6 +823,38 @@ def frozen(model: nn.Module) -> dict[str, FrozenCodes]:
         for attr, q in _held(owner).items():
             out[f"{path}.{attr}" if path else attr] = q
     return out
+
+
+_DTYPES = {str(d).removeprefix("torch."): d for d in (torch.float32, torch.bfloat16, torch.float16)}
+
+
+def held_dtypes(model: nn.Module) -> dict[str, str]:
+    """Each held parameter's dtype by the name the parameter had: what its decoded weight is cast to before the layer
+    reads it, the dtype the parameter had when it was installed. A checkpoint and a gathered record keep it, so a
+    load in the stored dtypes holds each parameter as it was held (`hold_in`), where the model it builds would give
+    every parameter the build dtype (an fp32 island's linear in a base stored in bf16)."""
+    out = {}
+    for path, owner in model.named_modules():
+        for attr in _held(owner):
+            out[f"{path}.{attr}" if path else attr] = str(owner._frozen_codes_dtype[attr]).removeprefix("torch.")
+    return out
+
+
+def hold_in(model: nn.Module, dtypes: Mapping[str, str]) -> None:
+    """Each held parameter of `dtypes` (`held_dtypes`' form) cast to that dtype after its decode from here on. The map
+    must name exactly the model's held parameters, each a floating dtype."""
+    held = frozen(model)
+    if set(dtypes) != set(held):
+        raise ValueError(f"held dtypes for {sorted(set(dtypes) ^ set(held))[:3]} that are not, or are not alone, the "
+                         "model's held parameters")
+    unknown = sorted({d for d in dtypes.values() if d not in _DTYPES})
+    if unknown:
+        raise ValueError(f"a held parameter's dtype is one of {sorted(_DTYPES)}, got {unknown}")
+    for name, dtype in dtypes.items():
+        owner, attr = _owner(model, name)
+        owner._frozen_codes_dtype[attr] = _DTYPES[dtype]
+        if attr not in owner.__dict__.get(_KEPT, {}):
+            _placeholder(owner, attr, held[name])
 
 
 def check(model: nn.Module, sites: SiteMap) -> None:

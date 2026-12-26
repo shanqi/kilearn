@@ -76,7 +76,7 @@ def main(argv=None) -> int:
     if args.command == "assemble":
         print(json.dumps(distill.assemble(args.gathered, args.out, unrecorded=args.unrecorded), sort_keys=True))
     elif args.command == "probe-offsets":
-        model, manifest = ck.load(args.student)
+        model, manifest = ck.load_as_saved(args.student)
         precision = manifest["precision"] if args.compute is None else kp.sibling(manifest["precision"], args.compute)
         rows = distill.read_rows(args.rows)
         digest = ck.verify(args.teacher, mode="header")["digest"]

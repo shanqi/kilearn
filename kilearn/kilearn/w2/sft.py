@@ -264,7 +264,7 @@ def train(args) -> list[dict]:
     if resume is None:
         if args.student is None:
             raise ValueError("a run starts from --student, or goes on from --resume")
-        model, manifest = ck.load(args.student)
+        model, manifest = ck.load_as_saved(args.student)
         saved, (parent, held_on) = manifest["precision"], distill.quantized_start(args.student, manifest)
         precision = distill.run_precision(saved, args.compute)  # the same weights on the same grids; the run's compute dtype
         start = {"teacher_digest": parent, "student": manifest["digest"]}
@@ -465,7 +465,7 @@ def _run(args, model: nn.Module, precision: str, start: dict, chat: ChatRows, ta
     recorded = lambda step: {"precision": precision, "step": step, "trainable": list(params.names),
                              "parent": start["teacher_digest"], "sites": sorted(sites), "config": model.config.to_dict(),
                              "sign_latents": False, "rotation": args.rotation if w2.angle_names(model) else None,
-                             "frozen_codes": held_on}
+                             "frozen_codes": held_on, "held_dtypes": vq.held_dtypes(model) if held_on else None}
     saved_every = getattr(args, "checkpoint_every", 0)
     for step in range(first, args.steps):
         if step % args.eval_every == 0 and not (resume is not None and step == first):  # logged before the checkpoint

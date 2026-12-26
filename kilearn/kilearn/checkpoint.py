@@ -26,13 +26,14 @@ from kilearn import params as kp
 from kilearn import w2
 from kilearn.w2 import vq
 
-__all__ = ["WEIGHTS_FILE", "capture_rng_state", "load", "load_train_state", "restore_rng_state", "save", "verify",
-           "write_atomically"]
+__all__ = ["WEIGHTS_FILE", "as_stored", "capture_rng_state", "load", "load_as_saved", "load_train_state",
+           "restore_rng_state", "save", "stored_as_masters", "verify", "write_atomically"]
 
 
 WEIGHTS_FILE = "model.safetensors"
 TRAIN_STATE_FILE = "kiln_train_state.pt"
 FROZEN_CODES_FILE = "kiln_frozen_codes.json"  # the site map of a model held on frozen-code grids (vq.SiteMap.to_record)
+HELD_DTYPES_FILE = "kiln_held_dtypes.json"  # beside it: each held parameter's dtype (vq.held_dtypes)
 
 
 def capture_rng_state() -> dict:
@@ -149,7 +150,8 @@ def save(
     `frozen_codes` is the site map of a model held on frozen-code grids, as `vq.SiteMap.to_record()` writes it:
     required for such a model and checked against it, it is written as a declared file of the artifact
     (FROZEN_CODES_FILE), and `load` installs the same structure from it. A model that holds nothing takes none,
-    and its artifact is what it was before these grids existed.
+    and its artifact is what it was before these grids existed. Beside the record goes each held parameter's dtype
+    (HELD_DTYPES_FILE, `vq.held_dtypes`), which a load in the stored dtypes holds it in.
     """
     codec = _codec_identity(codec)
     sites = _frozen_code_sites(model, frozen_codes)
@@ -176,6 +178,9 @@ def save(
             record = json.dumps(sites.to_record(), indent=1, sort_keys=True)
             (tmp / FROZEN_CODES_FILE).write_text(record, encoding="utf-8")
             files[FROZEN_CODES_FILE] = mf.file_entry(tmp / FROZEN_CODES_FILE)
+            dtypes = json.dumps(vq.held_dtypes(model), indent=1, sort_keys=True)
+            (tmp / HELD_DTYPES_FILE).write_text(dtypes, encoding="utf-8")
+            files[HELD_DTYPES_FILE] = mf.file_entry(tmp / HELD_DTYPES_FILE)
         config = json.loads((tmp / "config.json").read_text(encoding="utf-8"))
         written = load_file(str(tmp / WEIGHTS_FILE))  # hash the tensors as written, not as held in memory
         return mf.build(
@@ -247,6 +252,51 @@ def _frozen_code_sites(model: nn.Module, record: Mapping[str, Any] | None) -> vq
         raise ValueError("frozen_codes describes held parameters and the model holds none (vq.install)")
     vq.check(model, sites)
     return sites
+
+
+def read_held_dtypes(artifact_dir: str | Path, manifest: Mapping) -> dict | None:
+    """Each held parameter's dtype as the artifact records it, or None for one that records none (saved before the
+    record existed, or holding nothing), for a manifest the caller has verified; the bytes are checked first."""
+    if HELD_DTYPES_FILE not in manifest["files"]:
+        return None
+    payload = (Path(artifact_dir) / HELD_DTYPES_FILE).read_bytes()
+    if {"sha256": mf.sha256_bytes(payload), "bytes": len(payload)} != manifest["files"][HELD_DTYPES_FILE]:
+        raise ValueError(f"artifact file content mismatch before parsing: {HELD_DTYPES_FILE}")
+    return json.loads(payload.decode("utf-8"))
+
+
+def as_stored(model: nn.Module, tensors: Mapping[str, torch.Tensor], held: Mapping[str, str] | None) -> None:
+    """Before a strict load in the stored dtypes: each of the model's tensors that `tensors` holds takes that tensor's
+    dtype (an empty tensor the load fills, so nothing is converted), and each held parameter the dtype `held` records
+    (`vq.hold_in`). A model holding parameters on frozen-code grids with no record of their dtypes is refused: built
+    in one dtype, a held parameter inside an fp32 island would decode to the wrong one."""
+    owners = {**dict(model.named_buffers()), **dict(model.named_parameters())}
+    for name, t in tensors.items():
+        owner = owners.get(name)
+        if owner is not None and t.is_floating_point() and owner.dtype != t.dtype:
+            owner.data = torch.empty(owner.shape, dtype=t.dtype)  # the strict load fills it: nothing is converted
+    if vq.frozen(model):
+        if held is None:
+            raise ValueError("a model held on frozen-code grids loads in its stored dtypes only with a record of each "
+                             "held parameter's dtype (vq.held_dtypes); this one carries none")
+        vq.hold_in(model, held)
+
+
+def stored_as_masters(precision: str, tensors: Mapping[str, Mapping]) -> bool:
+    """Whether every floating tensor of a manifest's (or a gathered record's) entries is stored in the precision
+    contract's master dtype: the default load's case. A base stored in bf16 with its fp32 islands is not."""
+    master = str(kp.contract(precision).master).removeprefix("torch.")
+    return all(e["dtype"] == master for e in tensors.values() if e["dtype"] in _BUILD_DTYPES)
+
+
+def load_as_saved(artifact_dir: str | Path, *, device: str | torch.device | None = None) -> tuple[nn.Module, dict]:
+    """`load` in the master dtype where the artifact stores every floating tensor in it, else in the stored dtypes
+    (`stored_dtypes=True`): what a stage loads a student or a teacher with, so a base kept in bf16 (its fp32 islands in
+    fp32) and a student saved from it load as they were saved, and every artifact the default load took loads as
+    before."""
+    manifest = verify(artifact_dir, mode="header")
+    return load(artifact_dir, stored_dtypes=not stored_as_masters(manifest["precision"], manifest["tensors"]),
+                device=device)
 
 
 def read_frozen_codes(artifact_dir: str | Path, manifest: Mapping) -> vq.SiteMap | None:
@@ -404,11 +454,7 @@ def load(artifact_dir: str | Path, *, stored_dtypes: bool = False,
     if held is not None:
         vq.install(model, held, fit=False)
     if stored_dtypes:
-        owners = {**dict(model.named_buffers()), **dict(model.named_parameters())}
-        for name, t in tensors.items():
-            owner = owners.get(name)
-            if owner is not None and t.is_floating_point() and owner.dtype != t.dtype:
-                owner.data = torch.empty(owner.shape, dtype=t.dtype)  # the strict load fills it: nothing is converted
+        as_stored(model, tensors, read_held_dtypes(artifact_dir, manifest))
     if device is None:
         km.load_state_strict(model, tensors)
     else:
