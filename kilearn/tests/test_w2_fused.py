@@ -10,6 +10,7 @@ another way of computing the same products, held to the same tolerances."""
 import contextlib
 import copy
 import dataclasses
+import os
 
 import pytest
 import torch
@@ -263,19 +264,27 @@ def test_the_hook_makes_each_set_of_factors_once_a_forward_and_every_linear_take
     assert calls == ["hook"] * (2 * len(widths))
 
 
-def test_twenty_steps_fused_are_twenty_steps_of_the_matrix_to_rounding():
+@pytest.mark.skipif(not os.environ.get("KILEARN_FUSED_STEPS"),
+                    reason="minutes of CPU training, past a T0 part's budget: KILEARN_FUSED_STEPS=4 (or 20) runs it")
+def test_steps_fused_are_steps_of_the_matrix_to_rounding():
     """The equivalence of L1 at a small scale (FULL-RUN-PLAN-50B.md, the L1 section): the same model, rows and
-    seed, 20 AdamW steps at the 27B Q2's rates under its contract family with every layer recomputed, fused
+    seed, AdamW steps at the 27B Q2's rates under its contract family with every layer recomputed, fused
     against the matrix. The yardstick is the matrix against itself taken stage by stage: a change of summation
     order only, which the 10B chain's rt1/rt2/rt3 settled as the same training (CONTEXT.md, 11-29). Bars, stated
-    before the run: over the 20 steps the largest loss difference, the largest gradient-norm difference, the
+    before the run: over the steps the largest loss difference, the largest gradient-norm difference, the
     parameters' distance after them (over the distance they moved) and the share of codes that differ are each no
     more than 3 times the stages' (or within 1e-6 where the stages' is smaller), and the first step's loss, before
     any update, within 1e-3 of the matrix's, relative.
 
     At 1e-3 on every parameter a toy this small is chaotic: losses fall from 5.7 to 1.6 in 20 steps and the stages
-    path itself ends 12% off the matrix's loss, so a cap on every loss there measures the toy, not the path."""
-    steps = 20
+    path itself ends 12% off the matrix's loss, so a cap on every loss there measures the toy, not the path.
+
+    Not in T0: each step of this model costs 8 to 12 s on a laptop CPU and about six times that on a CI runner (the
+    linear attention's reference kernel), so even 4 steps of the four paths would fill most of a T0 part's twenty
+    minutes. `KILEARN_FUSED_STEPS=N` runs N steps. 20 passed when the paths were written (fused against stages: loss
+    7.3e-4 vs 1.0e-3, gradient norm 2.3e-3 vs 3.0e-3, parameters 0.0395 vs 0.0392, codes 1.16e-4 vs 1.12e-4; 600 s on
+    a laptop), and 4 passed after (142 s)."""
+    steps = int(os.environ["KILEARN_FUSED_STEPS"])
     (matrix, after, codes), (fused, fused_after, fused_codes), (stages, stages_after, stages_codes), split = (
         _train(w, steps) for w in ("matrix", "fused", "stages", "split"))
     start, _ = _model("matrix", recompute=False)

@@ -502,6 +502,7 @@ module kilearn.w2
   sign_latent_names: def kilearn.w2.training.sign_latent_names(model: 'nn.Module') -> 'tuple[str, ...]'
   signed_fwht: def kilearn.w2.codec.signed_fwht(x: 'torch.Tensor', signs: 'torch.Tensor', block: 'int' = 32) -> 'torch.Tensor'
   signs_flipped: def kilearn.w2.training.signs_flipped(model: 'nn.Module') -> 'tuple[int, int]'
+  split_products: def kilearn.w2.rotation.split_products(enabled: 'bool' = True) -> 'bool'
   table_latent_names: def kilearn.w2.training.table_latent_names(model: 'nn.Module') -> 'tuple[str, ...]'
   table_scale_names: def kilearn.w2.training.table_scale_names(model: 'nn.Module') -> 'tuple[str, ...]'
   tables: def kilearn.w2.training.tables(model: 'nn.Module') -> 'dict[str, W2Linear]'
