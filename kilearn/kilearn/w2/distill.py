@@ -19,7 +19,7 @@ import json
 import math
 import shutil
 from pathlib import Path
-from typing import Mapping
+from typing import Mapping, Sequence
 
 import torch
 from safetensors import safe_open
@@ -43,9 +43,9 @@ from kilearn.w2.codec import _float64
 __all__ = ["CODES_FILE", "CodeLog", "GATHERED_FILE", "GATHERED_WEIGHTS", "WeightAverage", "angle_count", "assemble",
            "codes_changed", "confidence", "evaluate", "gather_student", "memory", "mesh_memory", "offset_line",
            "offset_numbers", "offset_ramp", "offset_steps", "offsets_changed", "offsets_in_use", "packed_codes",
-           "part_folder", "probe_offsets", "protected_names", "read_gathered", "read_rows", "refuse_existing",
+           "part_folder", "probe_offsets", "protected_names", "quantized_start", "read_gathered", "read_rows", "refuse_existing", "run_precision",
            "rotation_moved", "rotation_trains", "schedule", "shards_file", "sign_count", "signs_flipped",
-           "stage_optimizer", "take_targets", "teacher_slice", "write_gathered"]
+           "stage_optimizer", "take_targets", "teacher_slice", "vq_rates", "write_gathered"]
 
 
 def read_rows(path: str | Path) -> torch.Tensor:
@@ -103,7 +103,7 @@ def gather_student(model: nn.Module, stored: tuple[str, ...], mesh, folder: str 
 
 def read_gathered(gathered: str | Path, *, unrecorded: bool = False) -> tuple[nn.Module, dict]:
     """The model a sharded run gathered, whole in its master dtype, and the run's record of it: the two-bit graph
-    rebuilt from the record, the tensors checked against their recorded entries, a strict load. A record without the
+    and the frozen-code grids (`frozen_codes`, a site map) rebuilt from the record, the tensors checked against their recorded entries, a strict load. A record without the
     entries (the first sharded runs', written before records carried them) is refused unless `unrecorded` is asked
     for by name (`assemble --unrecorded`): its tensors cannot be checked, and an unchecked load is never a default."""
     gathered = Path(gathered)
@@ -120,7 +120,10 @@ def read_gathered(gathered: str | Path, *, unrecorded: bool = False) -> tuple[nn
     model = km.build(meta["config"], dtype=contract.master, init=False)
     if contract.tables is not None:  # as checkpoint.load: the vocabulary tables first
         w2.rebuild_tables(model, *onboard.tables(model, meta["precision"]), contract.tables)
-    w2.rebuild(model, meta["sites"], contract.w2)
+    if meta["sites"]:
+        w2.rebuild(model, meta["sites"], contract.w2)
+    if meta.get("frozen_codes"):  # parameters held on frozen-code grids: the structure from the record, as a load does
+        vq.install(model, vq.SiteMap.from_record(meta["frozen_codes"]), fit=False)
     if meta.get("sign_latents"):  # the run was training its signs: their latents are among the tensors
         w2.train_signs(model)
     # Its rotations: the angles an earlier stage stored on its linears, and those this run was training, in the
@@ -128,6 +131,56 @@ def read_gathered(gathered: str | Path, *, unrecorded: bool = False) -> tuple[nn
     w2.rebuild_rotation(model, tensors)
     km.load_state_strict(model, tensors)
     return model, meta
+
+
+def vq_rates(pairs: Sequence[str] | Mapping[str, float] | None) -> dict[str, float] | None:
+    """`--lr-vq KIND=RATE ...` as `stage_optimizer`'s `lr_vq`: the frozen-code kinds that train, each at its rate
+    (`vq.KINDS`); None when none is given. A mapping (a run built in a program) is taken as it is. A kind named
+    twice, or not one of `vq.KINDS`, is refused."""
+    if not pairs:
+        return None
+    if isinstance(pairs, Mapping):
+        rates = dict(pairs)
+    else:
+        rates = {}
+        for pair in pairs:
+            kind, sep, rate = pair.partition("=")
+            if not sep or kind in rates:
+                raise ValueError(f"--lr-vq takes KIND=RATE once a kind, got {pair!r}")
+            rates[kind] = float(rate)
+    unknown = sorted(set(rates) - set(vq.KINDS))
+    if unknown:
+        raise ValueError(f"unknown frozen-code kinds {unknown}; known: {list(vq.KINDS)}")
+    return {kind: float(rate) for kind, rate in rates.items()}
+
+
+def quantized_start(artifact: str | Path, manifest: Mapping) -> tuple[str, dict | None]:
+    """What a stage starts from: a quantized student whose parent is its teacher's digest. Its weights are held on
+    two-bit linears (a `w2` contract), on frozen-code grids (`kilearn.w2.vq`, the site map its artifact carries), or
+    both. Returns the parent and the frozen-code record (None without one), which the run's saves carry on, so that
+    each loads held as the start was. Anything else is refused."""
+    parent, sites = manifest["lineage"]["parent"], ck.read_frozen_codes(artifact, manifest)
+    if (kp.contract(manifest["precision"]).w2 is None and sites is None) or not parent:
+        raise ValueError(f"{artifact} is not a quantized student: an artifact whose weights are held on two-bit linears "
+                         "(a w2 contract) or on frozen-code grids (its site map), and whose parent is its teacher's digest")
+    return parent, None if sites is None else sites.to_record()
+
+
+def run_precision(saved: str, compute: str) -> str:
+    """The contract a stage runs a student under, from the one it was saved under and the run's compute dtype ("fp32"
+    or "bf16"). A two-bit student: its sibling (`params.sibling`), the same grids computing in that dtype. A student
+    held on frozen-code grids alone, saved under a plain contract: `fp32`, or for bf16 the saved contract where it
+    computes in bf16 already (`bf16`, `bf16-narrow`), else `bf16`; its grids decode the same under each."""
+    spec = kp.contract(saved)
+    if spec.w2 is not None:
+        return kp.sibling(saved, compute)
+    if compute not in ("fp32", "bf16"):
+        raise ValueError(f"unknown compute dtype {compute!r}; known: bf16, fp32")
+    if spec.tables is not None or spec.master != torch.float32:
+        raise ValueError(f"{saved!r} is not a plain contract with fp32 masters: a stage has no contract to run it under")
+    if compute == "fp32":
+        return "fp32"
+    return saved if spec.compute == torch.bfloat16 else "bf16"
 
 
 def refuse_existing(path: str | Path | None) -> None:
@@ -150,7 +203,8 @@ def assemble(gathered: str | Path, out: str | Path, *, unrecorded: bool = False)
     angles = set(w2.angle_names(model))
     stored = w2.fix_rotation(model) if angles else None
     manifest = ck.save(model, out, precision=meta["precision"], parent=meta["parent"], step=meta["step"],
-                       trainable=[name for name in meta["trainable"] if name not in latents | angles])
+                       trainable=[name for name in meta["trainable"] if name not in latents | angles],
+                       frozen_codes=meta.get("frozen_codes"))
     return {"artifact": str(out), "digest": manifest["digest"], "precision": meta["precision"], "step": meta["step"],
             "signs_flipped": flipped, "rotations_stored": stored}
 
@@ -310,7 +364,7 @@ def codes_changed(model: nn.Module, before: dict[str, torch.Tensor],
         device = module.weight.device
         changed += _codes_set(_differing(now[name].to(device), before[name].to(device)))
         total += now[name].numel() * 4
-    return changed / total, now
+    return (changed / total if total else None), now  # None: no two-bit codes (a model on frozen-code grids alone)
 
 
 @torch.no_grad()
@@ -325,7 +379,7 @@ def codes_back(model: nn.Module, now: dict[str, torch.Tensor], last: dict[str, t
         here, was, first = now[name].to(device), last[name].to(device), earlier[name].to(device)
         back += _codes_set(_differing(here, was) & ~_differing(here, first) & 0x55)
         total += now[name].numel() * 4
-    return back / total
+    return back / total if total else None
 
 
 class CodeLog:
@@ -549,6 +603,9 @@ def stage_optimizer(model: nn.Module, frozen: bool, lr_scale: float, lr_latent: 
     # its own on top of the run's (`offset_ramp`).
     groups = [{"params": [model.get_parameter(n) for n in names], "lr": lr, "base": lr, "kind": kind}
               for kind, names, lr in chosen if names]
+    if not groups:
+        raise ValueError("nothing to train: the model has no two-bit linears, and no frozen-code kind is given a rate "
+                         f"(lr_vq, --lr-vq KIND=RATE, of {list(vq.KINDS)})")
     optimizer = torch.optim.AdamW(groups, weight_decay=0.0, **({"fused": True} if fused else {"foreach": False}))
     # The offset latents as the optimizer holds them, by name, for `offset_adam_parts`: on a mesh the module's own
     # attribute is not always the parameter the optimizer's state is keyed by.

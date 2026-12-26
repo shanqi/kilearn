@@ -19,9 +19,9 @@ from kilearn import params as kp
 from kilearn import signals as ks
 from kilearn import teacher as kt
 from kilearn.w2 import distill
-from kilearn.w2 import sft
+from kilearn.w2 import sft, vq
 
-from kilearn.testing import tiny_config, two_bit_start
+from kilearn.testing import frozen_code_sites, frozen_code_start, tiny_config, two_bit_start
 
 # The study shapes (conftest.py), and those whose support records its admissions read.
 pytestmark = [pytest.mark.t0, pytest.mark.usefixtures("two_bit_shapes"),
@@ -441,7 +441,7 @@ def test_a_mask_is_refused_unless_it_is_the_mask_of_these_rows(files, tmp_path):
 
 def test_a_run_is_refused_unless_its_inputs_belong_together(files, tmp_path):
     held = files["held"]
-    with pytest.raises(ValueError, match="not a two-bit student"):  # the 16-bit teacher is not a student
+    with pytest.raises(ValueError, match="not a quantized student"):  # the 16-bit teacher is not a student
         sft.train(_args(files, tmp_path / "x.jsonl", student=str(files["teacher"])))
     with pytest.raises(ValueError, match="other token rows"):  # targets taken on other rows
         sft.train(_args(files, tmp_path / "x.jsonl", targets=str(held["targets"])))
@@ -492,3 +492,28 @@ def test_the_stage_runs_on_an_accelerator_and_scores_what_the_cpu_scores(files, 
     assert on_device[0]["held_out"]["chat"]["kl"] == pytest.approx(on_cpu[0]["held_out"]["chat"]["kl"], abs=1e-4)
     assert all(math.isfinite(e["held_out"]["chat"]["kl"]) and e["peak_memory_bytes"] > 0 for e in on_device)
     assert all(e["train_kl"] > 0 and e["positions_per_second"] > 0 for e in on_device[1:])
+
+
+def test_a_student_on_frozen_code_grids_trains_its_grids_parts_and_saves_held(files, tmp_path):
+    """SFT on a student held on frozen-code grids (`frozen_code_start`): with a rate for each kind the grids' parts
+    move and nothing else does, and the saved student carries the site map, loads held, and scores what the run last
+    scored. Negative control: without --lr-vq there is nothing to train."""
+    frozen_code_start(files["teacher"], tmp_path / "start")
+    rates = {"codebook": 1e-2, "row_scales": 1e-2, "affine_scales": 1e-2, "affine_mins": 1e-2, "rotation": 1e-3}
+    records = sft.train(_args(files, tmp_path / "held.jsonl", student=str(tmp_path / "start"), save=str(tmp_path / "out"),
+                              lr_vq=[f"{k}={v}" for k, v in rates.items()]))
+    start, evals = records[0], [r for r in records if r["event"] == "eval"]
+    assert start["frozen_code_parameters"] == 16 and start["two_bit_linears"] == 0 and start["lr_vq"] == rates
+    assert evals[-1]["held_out"]["chat"]["kl"] != evals[0]["held_out"]["chat"]["kl"]
+    before, _ = ck.load(tmp_path / "start")
+    after, manifest = ck.load(tmp_path / "out")
+    assert ck.read_frozen_codes(tmp_path / "out", manifest) == frozen_code_sites()
+    a, b = km.stored_state(before), km.stored_state(after)
+    trained = {n for names in vq.trained_names(after).values() for n in names}
+    assert {n for n in a if not torch.equal(a[n], b[n])} == trained
+    held = sft.read_chat(files["held"]["rows"], files["held"]["mask"])
+    targets = kt.load(files["held"]["targets"], rows=held.rows, teacher_digest=start["teacher_digest"])
+    final = sft.evaluate(after, manifest["precision"], held, targets, batch_rows=8, device="cpu")
+    assert final["kl"] == pytest.approx(evals[-1]["held_out"]["chat"]["kl"], abs=1e-6)
+    with pytest.raises(ValueError, match="nothing to train"):
+        sft.train(_args(files, tmp_path / "none.jsonl", student=str(tmp_path / "start"), steps=1))

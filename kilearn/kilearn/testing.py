@@ -257,6 +257,34 @@ def two_bit_start(teacher_dir, out, *, tables: bool = False, offset_bits: int = 
     return {"teacher_digest": manifest["digest"], "precision": precision, "artifact": str(out), "digest": saved["digest"]}
 
 
+def frozen_code_sites():
+    """A site map for the tiny model (`tiny_config`): the MLP's projections on four-bit codebooks of pairs along the
+    output, the down projection's input rotated in blocks of 64, and the full attention's projections on 3-bit affine
+    groups of 16. Everything else stays as it is."""
+    from kilearn.w2 import vq
+
+    pairs = vq.Codebook(dim=2, bits=4, axis=0)
+    return vq.SiteMap({r".*\.mlp\.(gate|up)_proj\.weight": vq.Site(pairs),
+                       r".*\.mlp\.down_proj\.weight": vq.Site(pairs, vq.Rotation(64)),
+                       r".*\.self_attn\.[qkvo]_proj\.weight": vq.Site(vq.Affine(bits=3, group=16))})
+
+
+def frozen_code_start(teacher_dir, out, *, sites=None, seed: int = 0) -> dict:
+    """A start for a stage on frozen-code grids: the 16-bit teacher's own weights fitted onto the grids of `sites`
+    (default `frozen_code_sites`, `vq.install`) and saved with the site map as a checkpoint whose parent is the
+    teacher's digest, in the teacher's own precision: what a downstream tool that quantized the teacher hands over."""
+    from kilearn import checkpoint as ck
+    from kilearn.w2 import vq
+
+    sites = frozen_code_sites() if sites is None else sites
+    teacher, manifest = ck.load(teacher_dir)
+    vq.install(teacher, sites, seed=seed)
+    saved = ck.save(teacher, out, precision=manifest["precision"], parent=manifest["digest"], step=0,
+                    frozen_codes=sites.to_record())
+    return {"teacher_digest": manifest["digest"], "precision": manifest["precision"], "artifact": str(out),
+            "digest": saved["digest"], "held": sorted(vq.frozen(teacher))}
+
+
 def finish_shared(steps, *, only: int | None = None, timeout: float = 120.0) -> list:
     """`loop.finish(reduce=)` for in-process stand-ins of processes that share one step: `steps` is a list of
     (model, run, partial, optimizer), one a process, each finished in a thread of its own with a reduce that sums every
