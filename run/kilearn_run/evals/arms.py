@@ -35,6 +35,13 @@ templates resampled (`clusters`, each task's template; for templates not in the 
 family. A free draw can hold none of a small family's tasks, so a family's interval is over the draws that hold one or
 more of them (`draws_without` counts the others).
 
+Given only when asked for (`parts`, named sets of task ids), how much of D each set makes: its compared tasks'
+differences (mean over B's runs of p[r, t] less mean over A's runs) summed and divided by the number of tasks compared,
+so the parts of a partition of the compared tasks add up to D, and that part over D, its share (None when D is within
+stats.ZERO of 0; outside 0 to 1 when the other tasks moved the other way). A task a set names that was not compared
+(left out, or not in the suite) adds nothing and is not counted. Both are rounded to 4 places, a zero never as -0.0.
+No other number in the result depends on it.
+
 The bootstrap draws numpy's `default_rng(seed)` in chunks of 500 resamples, each chunk the tasks, then the templates,
 then A's runs, then B's: one of the bootstraps `stats.bootstrap` lists, kept apart so the intervals already recorded
 stay comparable. A verdict over these numbers (how wide a margin is "the same") is the caller's.
@@ -44,7 +51,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -151,10 +158,12 @@ def _interval(values: np.ndarray, level: float) -> list[float]:
 def compare(a: Sequence[Mapping[str, Any]], b: Sequence[Mapping[str, Any]],
             clusters: Mapping[str, str] | None = None, *, flags: Sequence[str] = (), resamples: int = RESAMPLES,
             seed: int = SEED, require: Sequence[str | Sequence[str]] = (),
-            when_recorded: Sequence[str | Sequence[str]] = ()) -> dict[str, Any]:
+            when_recorded: Sequence[str | Sequence[str]] = (),
+            parts: Mapping[str, Collection[str]] | None = None) -> dict[str, Any]:
     """B against A (module docstring). `a` and `b` are load_run's runs; `clusters` each task's template (None: each
     task its own); `flags` the true/false details whose rates are compared, each counted by load_run. `require` and
-    `when_recorded` go to same_runs, whose lines are `unchecked`."""
+    `when_recorded` go to same_runs, whose lines are `unchecked`. `parts` names sets of task ids: the result's "parts",
+    its last key and only then given, holds each one's compared tasks, the part of D they make and its share of D."""
     if not a or not b:
         raise ValueError("each arm needs a run")
     runs = [*a, *b]
@@ -240,6 +249,12 @@ def compare(a: Sequence[Mapping[str, Any]], b: Sequence[Mapping[str, Any]],
     ra_, rb_ = rate(a), rate(b)
     per_task = pb.mean(axis=0) - pa.mean(axis=0)
     gained, lost = int((per_task > stats.ZERO).sum()), int((per_task < -stats.ZERO).sum())
+    shares = {}
+    for name, ids in (parts or {}).items():
+        mask = np.isin(np.array(tasks), list(ids))
+        made = float(per_task[mask].sum() / n)
+        shares[name] = {"tasks": int(mask.sum()), "diff": round(made, 4) + 0.0,  # + 0.0: never a -0.0
+                        "share": round(made / d, 4) + 0.0 if abs(d) > stats.ZERO else None}
     return {
         "tasks": n, "templates": int(n_cl), "tasks_left_out": int(left_out),
         "runs": {"a": [r["label"] for r in a], "b": [r["label"] for r in b]},
@@ -256,4 +271,5 @@ def compare(a: Sequence[Mapping[str, Any]], b: Sequence[Mapping[str, Any]],
                       "ratio_interval_95": _interval(np.concatenate(flag_ratio[f]), 95)} for f in flags},
         "by_family": by_family, "unchecked": unchecked,
         "seed": runs[0]["seed"], "samples": runs[0]["samples"], "resamples": resamples,
+        **({"parts": shares} if parts is not None else {}),
     }
