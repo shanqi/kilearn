@@ -4,6 +4,7 @@ the checks that they can be compared, and B's difference from A with its crossed
 from __future__ import annotations
 
 import json
+import math
 
 import pytest
 
@@ -256,3 +257,69 @@ def test_the_draws_are_pinned(tmp_path):
               "draws_without": 0},
         "g": {"tasks": 30, "a": 0.587, "b": 0.6417, "diff": 0.0546, "interval_95": [-0.1165, 0.2203],
               "draws_without": 0}}
+
+
+def test_the_parts_of_a_partition_add_up_to_d(tmp_path):
+    """`parts`: each named set's part of D (its compared tasks' differences summed, over all the tasks compared) and
+    its share of D. The parts of a partition of the compared tasks add up to D, their shares to 1; a task a part names
+    that was not compared (left out, or not in the suite) adds nothing and is not counted."""
+    a = _run(tmp_path, "a", _tasks(40, 10), infra={"t039"})
+    b = _run(tmp_path, "b", {**_tasks(40, 10), **{f"t{i:03d}": [True, True] for i in range(10, 22)},
+                             "t000": [False, False], "t001": [True, False]})
+    # B gains t010 to t021 (12 tasks, +1 each), loses t000 (-1) and half of t001 (-0.5); t039 is left out
+    parts = {"up": {f"t{i:03d}" for i in range(10, 22)}, "down": ["t000", "t001"],
+             "rest": [f"t{i:03d}" for i in (*range(2, 10), *range(22, 40))] + ["no such task"]}
+    res = arms.compare([a], [b], resamples=200, parts=parts)
+    assert (res["tasks"], res["tasks_left_out"], res["diff"]) == (39, 1, round(10.5 / 39, 4))
+    assert res["parts"] == {"up": {"tasks": 12, "diff": round(12 / 39, 4), "share": round(12 / 10.5, 4)},
+                            "down": {"tasks": 2, "diff": round(-1.5 / 39, 4), "share": round(-1.5 / 10.5, 4)},
+                            "rest": {"tasks": 25, "diff": 0.0, "share": 0.0}}
+    assert sum(p["tasks"] for p in res["parts"].values()) == res["tasks"]
+    assert sum(p["diff"] for p in res["parts"].values()) == pytest.approx(res["diff"], abs=2e-4)
+    assert sum(p["share"] for p in res["parts"].values()) == pytest.approx(1.0, abs=2e-4)
+
+
+def test_a_parts_share_is_none_when_d_is_zero(tmp_path):
+    a = _run(tmp_path, "a", _tasks(20, 10))
+    b = _run(tmp_path, "b", {**_tasks(20, 15), **{f"t{i:03d}": [False, False] for i in range(5)}})
+    # B gains t010 to t014 and loses t000 to t004: D is 0, its parts are not
+    res = arms.compare([a], [b], resamples=100, parts={"gained": [f"t{i:03d}" for i in range(10, 15)],
+                                                       "lost": [f"t{i:03d}" for i in range(5)]})
+    assert res["diff"] == 0.0 and res["parts"] == {"gained": {"tasks": 5, "diff": 0.25, "share": None},
+                                                   "lost": {"tasks": 5, "diff": -0.25, "share": None}}
+
+
+def test_a_part_that_rounds_to_zero_is_never_minus_zero(tmp_path):
+    """Per-task differences +0.3, -0.1 and -0.2 sum to -2.8e-17 in floating point: rounded, -0.0, written "-0.0" in
+    JSON. A part and its share are given as 0.0."""
+    tries = lambda k: [True] * k + [False] * (10 - k)  # noqa: E731
+    a = _run(tmp_path, "a", {"x0": tries(0), "x1": tries(1), "x2": tries(2), "y0": tries(0)}, samples=10)
+    b = _run(tmp_path, "b", {"x0": tries(3), "x1": tries(0), "x2": tries(0), "y0": tries(10)}, samples=10)
+    res = arms.compare([a], [b], resamples=100, parts={"x": ["x0", "x1", "x2"], "y": ["y0"]})
+    assert res["diff"] == 0.25 and res["parts"] == {"x": {"tasks": 3, "diff": 0.0, "share": 0.0},
+                                                    "y": {"tasks": 1, "diff": 0.25, "share": 1.0}}
+    assert [math.copysign(1.0, v) for p in res["parts"].values() for v in (p["diff"], p["share"])] == [1.0] * 4
+    assert "-0.0" not in json.dumps(res["parts"])  # every value here is 0 or above, so this is a negative zero
+
+
+def test_parts_are_given_only_when_asked_for_last_and_move_nothing_else(tmp_path):
+    a, b = _run(tmp_path, "a", _tasks(30, 10)), _run(tmp_path, "b", _tasks(30, 20))
+    plain = arms.compare([a], [b], resamples=300)
+    asked = arms.compare([a], [b], resamples=300, parts={"x": ["t000", "t015"]})
+    assert "parts" not in plain and list(asked)[-1] == "parts"
+    assert {k: v for k, v in asked.items() if k != "parts"} == plain
+    assert arms.compare([a], [b], resamples=300, parts={})["parts"] == {}
+
+
+def test_the_parts_are_pinned(tmp_path):
+    """The pinned runs' parts, each number as the comparison this module was moved from gives it: the two families
+    make D between them, a part of no compared task makes nothing."""
+    a = [_pinned(tmp_path, "a1", 0, 11), _pinned(tmp_path, "a2", 1, 13), _pinned(tmp_path, "a3", 2, 17)]
+    b = [_pinned(tmp_path, "b1", 4, 7), _pinned(tmp_path, "b2", 5, 9)]
+    parts = {"f": [f"t{i:02d}" for i in range(0, 60, 2)], "g": [f"t{i:02d}" for i in range(1, 60, 2)],
+             "first ten": [f"t{i:02d}" for i in range(10)], "none": [], "elsewhere": ["u00"]}
+    res = arms.compare(a, b, {f"t{i:02d}": f"c{i % 12}" for i in range(60)}, resamples=1200, seed=11, parts=parts)
+    assert res["diff"] == 0.0731 and res["parts"] == {
+        "f": {"tasks": 30, "diff": 0.0458, "share": 0.6266}, "g": {"tasks": 30, "diff": 0.0273, "share": 0.3734},
+        "first ten": {"tasks": 10, "diff": 0.0245, "share": 0.3354}, "none": {"tasks": 0, "diff": 0.0, "share": 0.0},
+        "elsewhere": {"tasks": 0, "diff": 0.0, "share": 0.0}}
