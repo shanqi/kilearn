@@ -1916,3 +1916,39 @@ def test_a_moe_model_trains_on_bf16_decoded_experts_with_and_without_recompute(t
     vq.to_plain(models["fp32"])
     plain, reference = km.stored_state(bf16), km.stored_state(models["fp32"])
     assert plain.keys() == reference.keys() and all(torch.equal(plain[n], reference[n]) for n in plain)
+
+
+def test_held_weights_are_decoded_once_and_read_by_every_forward_until_let_go(tmp_path, monkeypatch):
+    """`hold_decoded` decodes each held parameter once, as its forward does, and every forward in the block reads it: the
+    logits are the plain forward's to the bit, with no decode a forward. When the block ends the placeholders are
+    back and a change to a trained part is what the next forward reads. In bf16 the kept weight is the forward's
+    weight rounded once, as a bf16 product rounds it. `keep_decoded` keeps them for the model's life, and a model so
+    held still goes back to plain parameters (`to_plain`) with the same logits."""
+    model, ids = _held_qwen4(tmp_path)
+    held = vq.frozen(model)
+    with torch.no_grad():
+        plain = model(ids).logits
+    calls, real = [], vq.FrozenCodes.forward
+    monkeypatch.setattr(vq.FrozenCodes, "forward", lambda self, dtype=None: calls.append(1) or real(self, dtype))
+    with torch.no_grad(), vq.hold_decoded(model):
+        assert len(calls) == len(held)
+        first, second = model(ids).logits, model(ids).logits
+    assert len(calls) == len(held) and torch.equal(first, plain) and torch.equal(second, plain)
+    monkeypatch.undo()
+    owner, attr = vq._owner(model, sorted(held)[0])
+    assert getattr(owner, attr).device.type == "meta" and vq._KEPT not in owner.__dict__
+    with vq.hold_decoded(model, torch.bfloat16):
+        assert getattr(owner, attr).dtype == torch.bfloat16
+        assert torch.equal(getattr(owner, attr), held[sorted(held)[0]]().detach().to(torch.bfloat16))
+    q = held[next(n for n in sorted(held) if ".experts." in n)]
+    with torch.no_grad():
+        q.codebook.mul_(1.5)
+        changed = model(ids).logits
+    assert not torch.equal(changed, plain)
+    assert vq.keep_decoded(model) == len(held)
+    with torch.no_grad(), vq.hold_decoded(model):  # nothing more to keep, and nothing let go after it
+        assert torch.equal(model(ids).logits, changed)
+    assert getattr(owner, attr).device.type != "meta"
+    vq.to_plain(model)
+    with torch.no_grad():
+        assert torch.equal(model(ids).logits, changed)

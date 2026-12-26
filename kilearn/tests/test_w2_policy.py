@@ -4,6 +4,7 @@ nothing, and otherwise lowers the reverse KL at the student's own tokens; a veri
 group-relative advantage and does not when the rewards are shuffled. Each claim has a negative control."""
 
 import argparse
+import contextlib
 import json
 import math
 
@@ -21,9 +22,9 @@ from kilearn import signals as ks
 from kilearn import teacher as kt
 from kilearn import w2
 from kilearn.w2 import distill
-from kilearn.w2 import policy
+from kilearn.w2 import policy, vq
 
-from kilearn.testing import patched, tiny_config, two_bit_start
+from kilearn.testing import frozen_code_sites, frozen_code_start, patched, tiny_config, two_bit_start
 
 # The study shapes (conftest.py), and those whose support records its admissions read.
 pytestmark = [pytest.mark.t0, pytest.mark.usefixtures("two_bit_shapes"),
@@ -1448,7 +1449,7 @@ def test_the_command_line_runs_both_stages(files, tmp_path, capsys):
 
 
 def test_a_run_is_refused_unless_its_inputs_belong_together(files, tmp_path):
-    with pytest.raises(ValueError, match="not a two-bit student"):
+    with pytest.raises(ValueError, match="not a quantized student"):
         policy.train(_args(files, tmp_path / "x.jsonl", "opd", student=str(files["teacher"])))
     other = tmp_path / "other-teacher"
     ck.save(km.build(tiny_config(), seed=3), other, precision="fp32")
@@ -1514,3 +1515,145 @@ def test_the_stages_run_on_an_accelerator(files, tmp_path, device):
     assert opd[0]["held_out"]["reverse_kl"] == pytest.approx(files["away"][-1]["held_out"]["reverse_kl"], rel=0.5)
     rl = _evals(policy.train(_args(files, tmp_path / "rl.jsonl", "rl", anchor=1.0, teacher_device="cpu", **how), reward=low))
     assert math.isfinite(rl[-1]["held_out"]["reward"]) and rl[-1]["train_anchor_kl"] > 0 and rl[-1]["peak_memory_bytes"] > 0
+
+
+# --- a student on frozen-code grids ---------------------------------------------------------------------------------
+
+RATES = {"codebook": 1e-2, "row_scales": 1e-2, "affine_scales": 1e-2, "affine_mins": 1e-2, "rotation": 1e-3}
+
+
+@pytest.fixture(scope="module")
+def held_start(files):
+    """The same teacher's weights fitted onto frozen-code grids (`frozen_code_start`): codebooks on the MLP, one of
+    them rotated, affine groups on the full attention."""
+    frozen_code_start(files["teacher"], files["root"] / "held-start")
+    return files["root"] / "held-start"
+
+
+def test_the_sampler_decodes_each_held_parameter_once_and_draws_what_the_plain_forward_draws(files, held_start,
+                                                                                            monkeypatch):
+    """While it writes, a student on frozen-code grids decodes each held parameter once (`vq.hold_decoded`), where its
+    forward would decode every one at every token, and draws the tokens the reference sampler draws, which reads the
+    whole prefix again at every token without holding anything. The weights are let go when it is done: a change to
+    a codebook afterwards is what the next forward reads. Negative control: the same sampling without the hold
+    decodes at every token."""
+    model, manifest = ck.load(held_start)
+    precision, held = manifest["precision"], vq.frozen(model)
+    calls, real = [], vq.FrozenCodes.forward
+
+    def counted(self, dtype=None):
+        calls.append(id(self))
+        return real(self, dtype)
+
+    prompt = torch.tensor([5, 9, 200, 17])
+    monkeypatch.setattr(vq.FrozenCodes, "forward", counted)
+    batch = policy.sample(model, prompt, 4, 6, seed=3, precision=precision)
+    decoded = len(calls)
+    calls.clear()
+    with patched(vq, hold_decoded=lambda model, dtype=None: contextlib.nullcontext()):
+        policy.sample(model, prompt, 4, 6, seed=3, precision=precision)
+    assert decoded == len(held) and len(calls) == 6 * len(held)
+    monkeypatch.undo()
+    reference = kr.sample(model, prompt[None].repeat(4, 1), 6, seed=3, precision=precision)
+    assert torch.equal(batch.input_ids, reference.input_ids)
+    ours = kr.logprobs_of(model, batch, precision=precision)
+    assert float((batch.fields["sampler_logprobs"] - ours)[batch.loss_mask].abs().max()) < 1e-5
+    owner = model.get_submodule("model.layers.0.mlp.up_proj")
+    assert owner.weight.device.type == "meta"  # let go: the placeholder between forwards
+    with torch.no_grad():
+        before = kr.logprobs_of(model, batch, precision=precision)
+        held["model.layers.0.mlp.up_proj.weight"].codebook.mul_(2.0)
+        after = kr.logprobs_of(model, batch, precision=precision)
+    assert float((after - before).abs().max()) > 1e-4
+
+
+def test_a_student_on_frozen_code_grids_trains_its_grids_parts_and_saves_held(files, held_start, tmp_path):
+    """opd on a student held on frozen-code grids: with a rate for each kind the grids' parts move (codebooks, row
+    scales, affine scales and minimums, the rotation's angles) and nothing else does: the codes, and every weight
+    that is on no grid. The saved student carries the site map, loads held as the start was, with the teacher as
+    its parent, and scores what the run last scored. Negative controls: without --lr-vq there is nothing to train,
+    and a plain 16-bit artifact is not a student."""
+    records = policy.train(_args(files, tmp_path / "held.jsonl", "opd", student=str(held_start), steps=3, eval_every=3,
+                                 lr_vq=["%s=%g" % kv for kv in RATES.items()], save=str(tmp_path / "out")))
+    start, evals = records[0], _evals(records)
+    assert start["frozen_code_parameters"] == 16 and start["two_bit_linears"] == 0 and start["lr_vq"] == RATES
+    assert records[-2]["event"] == "saved"
+    before, _ = ck.load(held_start)
+    after, manifest = ck.load(tmp_path / "out")
+    assert manifest["lineage"]["parent"] == ck.load(files["teacher"])[1]["digest"]
+    assert ck.read_frozen_codes(tmp_path / "out", manifest) == frozen_code_sites()
+    trained = {n for names in vq.trained_names(after).values() for n in names}
+    assert {n.rsplit(".", 1)[1] for n in trained} == {"codebook", "row_scales", "affine_scales", "affine_mins", "angles"}
+    a, b = km.stored_state(before), km.stored_state(after)
+    assert a.keys() == b.keys()
+    moved = {n for n in a if not torch.equal(a[n], b[n])}
+    assert moved == trained
+    assert all(torch.equal(a[n], b[n]) for n in a if n.endswith(".codes"))
+    prompts = policy.read_prompts(files["held"])
+    teacher, _ = ck.load(files["teacher"])
+    again = policy.evaluate(after, manifest["precision"], teacher, "fp32", prompts, count=8, samples=8,
+                            max_new_tokens=8, eos_token_id=None, reward=None)
+    assert again["reverse_kl"] == pytest.approx(evals[-1]["held_out"]["reverse_kl"], abs=1e-6)
+    with pytest.raises(ValueError, match="nothing to train"):
+        policy.train(_args(files, tmp_path / "none.jsonl", "opd", student=str(held_start), steps=1, eval_every=1))
+    with pytest.raises(ValueError, match="not a quantized student"):
+        policy.train(_args(files, tmp_path / "plain.jsonl", "opd", student=str(files["teacher"]), steps=1, eval_every=1))
+
+
+def test_a_gathered_student_on_frozen_code_grids_reads_back_and_assembles_held(files, held_start, tmp_path):
+    """What a sharded run or a trainer publishing for its writers writes (`write_gathered`) carries the site map: the
+    gathered student reads back held on the same grids with the same logits to the bit, and `assemble` makes the
+    checkpoint a next stage loads held. Negative control: the record without its site map does not load."""
+    model, manifest = ck.load(held_start)
+    state = {n: t.detach().clone() for n, t in km.stored_state(model).items()}
+    recorded = {"precision": manifest["precision"], "step": 0, "trainable": [], "parent": manifest["lineage"]["parent"],
+                "sites": [], "config": model.config.to_dict(), "sign_latents": False, "rotation": None,
+                "frozen_codes": frozen_code_sites().to_record()}
+    distill.write_gathered(tmp_path / "gathered", state, recorded)
+    back, meta = distill.read_gathered(tmp_path / "gathered")
+    ids = torch.randint(0, 255, (2, 9), generator=torch.Generator().manual_seed(0))
+    with torch.no_grad():
+        assert torch.equal(back(ids).logits, model(ids).logits)
+    assert sorted(vq.frozen(back)) == sorted(vq.frozen(model)) and meta["frozen_codes"] == recorded["frozen_codes"]
+    out = distill.assemble(tmp_path / "gathered", tmp_path / "assembled")
+    loaded, assembled = ck.load(tmp_path / "assembled")
+    assert out["digest"] == assembled["digest"] and ck.read_frozen_codes(tmp_path / "assembled", assembled) == frozen_code_sites()
+    with torch.no_grad():
+        assert torch.equal(loaded(ids).logits, model(ids).logits)
+    distill.write_gathered(tmp_path / "bare", state, {**recorded, "frozen_codes": None})
+    with pytest.raises(km.StrictLoadError):
+        distill.read_gathered(tmp_path / "bare")
+
+
+def test_the_rates_of_the_frozen_code_kinds_are_read_from_the_command_line():
+    assert distill.vq_rates(None) is None and distill.vq_rates([]) is None
+    assert distill.vq_rates(["codebook=1e-3", "rotation=2e-4"]) == {"codebook": 1e-3, "rotation": 2e-4}
+    assert distill.vq_rates({"row_scales": 1}) == {"row_scales": 1.0}
+    for bad in (["codebook"], ["codebook=1", "codebook=2"], ["latents=1e-3"]):
+        with pytest.raises(ValueError):
+            distill.vq_rates(bad)
+    args = policy.parser().parse_args(["opd", "--student", "s", "--teacher", "t", "--prompts", "p", "--held-out", "h",
+                                       "--steps", "1", "--log", "l", "--lr-vq", "codebook=1e-3", "--lr-vq", "rotation=1e-4"])
+    assert distill.vq_rates(args.lr_vq) == {"codebook": 1e-3, "rotation": 1e-4}
+
+
+def test_a_writer_holds_a_frozen_code_student_for_good_and_writes_its_steps(files, held_start, tmp_path):
+    """A writer (--rollouts) starts from a student on frozen-code grids: it decodes each held parameter once for the
+    model's life (`hold_for_good`), and the steps it writes carry, as the record each token was drawn with, the
+    log-probabilities the plain forward of the start gives those tokens."""
+    folder = tmp_path / "rollouts"
+    args = _args(files, tmp_path / "w.jsonl", "opd", student=str(held_start), rollouts=str(folder), steps=2, refresh=2,
+                 writer=0, writers=1, wait_minutes=0.02, lag=0, prompts_per_step=4, samples=4, eval_prompts=2,
+                 eval_samples=2)
+    model, manifest = ck.load(held_start)
+    policy._claim(folder, manifest["digest"], policy._written_under(args, policy.read_prompts(files["prompts"])), None)
+    with pytest.raises(TimeoutError, match="no student version"):
+        policy.write(args)  # no trainer here publishes the run's end
+    records = [json.loads(line) for line in (tmp_path / "w.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [r["version"] for r in records if r["event"] == "loaded"] == [0]
+    assert [r["step"] for r in records if r["event"] == "written"] == [0, 1]
+    for step in range(2):
+        for batch in policy.read_step(policy.step_file(folder, step), "cpu")[0]:
+            plain = kr.logprobs_of(model, batch, precision=manifest["precision"])
+            gap = (batch.fields["sampler_logprobs"] - plain)[batch.loss_mask].abs()
+            assert gap.numel() and float(gap.max()) < 1e-5

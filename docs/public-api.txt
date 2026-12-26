@@ -544,11 +544,13 @@ module kilearn.w2.distill
   part_folder: def kilearn.w2.distill.part_folder(folder: 'Path') -> 'Path'
   probe_offsets: def kilearn.w2.distill.probe_offsets(model: 'nn.Module', precision: 'str', rows: 'torch.Tensor', targets: 'kt.Stored', *, k: 'int', batch_rows: 'int', seed: 'int', lam: 'float', temperature: 'float', device: 'str', mesh=None) -> 'dict'
   protected_names: def kilearn.w2.distill.protected_names(model: 'nn.Module') -> 'tuple[str, ...]'
+  quantized_start: def kilearn.w2.distill.quantized_start(artifact: 'str | Path', manifest: 'Mapping') -> 'tuple[str, dict | None]'
   read_gathered: def kilearn.w2.distill.read_gathered(gathered: 'str | Path', *, unrecorded: 'bool' = False) -> 'tuple[nn.Module, dict]'
   read_rows: def kilearn.w2.distill.read_rows(path: 'str | Path') -> 'torch.Tensor'
   refuse_existing: def kilearn.w2.distill.refuse_existing(path: 'str | Path | None') -> 'None'
   rotation_moved: def kilearn.w2.distill.rotation_moved(model: 'nn.Module', mesh=None) -> 'tuple[float | None, float | None]'
   rotation_trains: def kilearn.w2.distill.rotation_trains(args, tokens: 'int') -> 'bool'
+  run_precision: def kilearn.w2.distill.run_precision(saved: 'str', compute: 'str') -> 'str'
   schedule: def kilearn.w2.distill.schedule(step: 'int', steps: 'int', warmup: 'int', floor: 'float' = 0.0) -> 'float'
   shards_file: def kilearn.w2.distill.shards_file(rank: 'int') -> 'str'
   sign_count: def kilearn.w2.distill.sign_count(model: 'nn.Module') -> 'int'
@@ -556,6 +558,7 @@ module kilearn.w2.distill
   stage_optimizer: def kilearn.w2.distill.stage_optimizer(model: 'nn.Module', frozen: 'bool', lr_scale: 'float', lr_latent: 'float', fused: 'bool' = False, *, lr_table: 'float | None' = None, lr_protected: 'float | None' = None, lr_signs: 'float | None' = None, lr_rotation: 'float | None' = None, rotation: 'str' = 'basis', lr_offset: 'float | None' = None, lr_vq: 'Mapping[str, float] | None' = None)
   take_targets: def kilearn.w2.distill.take_targets(teacher_dir: 'str | Path', rows_path: 'str | Path', out: 'str | Path', *, k: 'int' = 128, temperature: 'float' = 1.0, batch_rows: 'int' = 8, device: 'str' = 'cpu') -> 'dict'
   teacher_slice: def kilearn.w2.distill.teacher_slice(teacher: 'ks.Teacher | kt.Stored', index: 'torch.Tensor', device) -> 'ks.Teacher'
+  vq_rates: def kilearn.w2.distill.vq_rates(pairs: 'Sequence[str] | Mapping[str, float] | None') -> 'dict[str, float] | None'
   write_gathered: def kilearn.w2.distill.write_gathered(folder: 'str | Path', state: 'dict[str, torch.Tensor]', recorded: 'dict') -> 'None'
 
 module kilearn.w2.grid
@@ -670,7 +673,9 @@ module kilearn.w2.vq
   decode_in: def kilearn.w2.vq.decode_in(model: 'nn.Module', dtype: 'torch.dtype', names: 'Sequence[str] | None' = None) -> 'tuple[str, ...]'
   frozen: def kilearn.w2.vq.frozen(model: 'nn.Module') -> 'dict[str, FrozenCodes]'
   grid_bits: def kilearn.w2.vq.grid_bits(model: 'nn.Module') -> 'float'
+  hold_decoded: def kilearn.w2.vq.hold_decoded(model: 'nn.Module', dtype: 'torch.dtype | None' = None)
   install: def kilearn.w2.vq.install(model: 'nn.Module', sites: 'SiteMap', *, signs: 'Mapping[str, torch.Tensor] | None' = None, codes: 'Mapping[str, Mapping[str, torch.Tensor]] | None' = None, seed: 'int' = 0, fit: 'bool' = True) -> 'tuple[str, ...]'
+  keep_decoded: def kilearn.w2.vq.keep_decoded(model: 'nn.Module', dtype: 'torch.dtype | None' = None) -> 'int'
   param_groups: def kilearn.w2.vq.param_groups(model: 'nn.Module', rates: 'Mapping[str, float]') -> 'list[dict]'
   reassign: def kilearn.w2.vq.reassign(q: 'FrozenCodes', grad: 'torch.Tensor', *, alpha: 'float', cap: 'float', parts: 'Mapping[str, torch.Tensor] | None' = None) -> 'tuple[torch.Tensor, dict[str, list[int]]]'
   rotation_moved: def kilearn.w2.vq.rotation_moved(model: 'nn.Module', mesh=None) -> 'float'

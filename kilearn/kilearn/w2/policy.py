@@ -26,6 +26,12 @@ then ends, else 0. Any other checker is a Python function handed to `train(args,
 program: `reward(prompts, index, responses)` returns one number for each `(tokens, ended)` of `responses`; prompt `index`
 of `prompts` is prompt `prompts.index[index]` of its file.
 
+The student may hold its weights on two-bit linears (a `w2` contract) or on frozen-code grids (`kilearn.w2.vq`, the
+site map its artifact carries), or both. For frozen-code grids `--lr-vq KIND=RATE` names the parts that train (codebooks,
+row scales, affine scales and minimums, the rotation's angles); the codes stay. While it writes, each held parameter is
+decoded once (`vq.hold_decoded`; a writer's copy for good), every save and published version carries the site map, and the
+saved student loads held as the start did.
+
 Held-out numbers at fixed step intervals, on held-out prompts with fixed seeds: the reverse KL to the teacher on
 the student's own continuations, exact over the vocabulary at every written token; the mean reward; the share of
 continuations that end before the limit and their mean length; and, with --plain-held-out, the pilot's KL.
@@ -68,7 +74,7 @@ from kilearn import scoring
 from kilearn import signals as ks
 from kilearn import teacher as kt
 from kilearn import w2
-from kilearn.w2 import distill
+from kilearn.w2 import distill, vq
 from kilearn.w2.codec import _float64
 from kilearn.w2.sft import _ratio
 
@@ -214,7 +220,8 @@ def held_weights(model: nn.Module, dtype: torch.dtype | None = None):
     not: it makes only the rows it looks up). The values are the forward's own (`fast_weight`), in `dtype` where
     the contract computes below the master's (the forward's own cast, made once), so the tokens and their
     log-probabilities are the ones the plain forward gives. Let go when the block ends. A linear whose weight
-    is held already, for longer than this block (`hold_for_good`, a writer's), is left as it is."""
+    is held already, for longer than this block (`hold_for_good`, a writer's), is left as it is. A parameter on a
+    frozen-code grid is decoded once and held alike (`vq.hold_decoded`)."""
     mine = []
     try:
         for module in _sites(model):
@@ -226,7 +233,9 @@ def held_weights(model: nn.Module, dtype: torch.dtype | None = None):
             # held weight was made with them.
             module.fast_weight = lambda *_, held=held, **__: held
             mine.append(module)
-        yield
+        # Parameters on frozen-code grids (`vq`): each decoded once, where every forward would decode it again.
+        with vq.hold_decoded(model, dtype):
+            yield
     finally:
         for module in mine:
             module.__dict__.pop("fast_weight", None)
@@ -248,7 +257,10 @@ def hold_for_good(model: nn.Module, dtype: torch.dtype | None = None, *, rotatio
     With `rotation` each linear's rotation of its input is held too, as one matrix (`w2.hold_rotation`): the
     activation is then the staged rotation's to fp32 rounding, not to the bit, and a forward that reads one
     position is hundreds of operations in place of tens of thousands. `product`: how that one product is taken
-    (`w2.hold_rotation`; anything but "fp32" is a reader's choice that rounds what it turns)."""
+    (`w2.hold_rotation`; anything but "fp32" is a reader's choice that rounds what it turns).
+
+    A parameter on a frozen-code grid (`vq`) is decoded once and held for good too (`vq.keep_decoded`); nothing of
+    it is let go, as its codes and trained parts are small beside the decoded weight."""
     if product != "fp32" and not rotation:
         raise ValueError("a rotation product is a held rotation's: hold the rotation (rotation=True)")
     if rotation:
@@ -261,6 +273,7 @@ def hold_for_good(model: nn.Module, dtype: torch.dtype | None = None, *, rotatio
         module.fast_weight = lambda *_, held=held, **__: held
         freed += module.weight.numel() * module.weight.element_size()
         module.weight.data = torch.empty(0, dtype=module.weight.dtype, device=module.weight.device)
+    vq.keep_decoded(model, dtype)  # frozen-code grids: decoded once and held; their small codes and parts stay
     return freed
 
 
@@ -1301,14 +1314,16 @@ def write(args, reward: Reward | None = None) -> list[dict]:
         model = None
         if version == 0:
             model, manifest = ck.load(args.student)
-            saved, parent = manifest["precision"], manifest["lineage"]["parent"]
+            saved, (parent, _) = manifest["precision"], distill.quantized_start(args.student, manifest)
         else:
             _wait_for(version_folder(folder, version) / distill.GATHERED_FILE, args.wait_minutes, "student version")
             model, meta = distill.read_gathered(version_folder(folder, version))
             saved, parent = meta["precision"], meta["parent"]
-        if kp.contract(saved).w2 is None or parent != teacher_manifest["digest"]:
-            raise ValueError(f"version {version} is not a two-bit student of the teacher {teacher_manifest['digest'][:12]}")
-        precision, loaded = kp.sibling(saved, args.compute), version
+            if kp.contract(saved).w2 is None and not meta.get("frozen_codes"):
+                raise ValueError(f"version {version} is not a quantized student: no two-bit linears, no frozen codes")
+        if parent != teacher_manifest["digest"]:
+            raise ValueError(f"version {version} is not a student of the teacher {teacher_manifest['digest'][:12]}")
+        precision, loaded = distill.run_precision(saved, args.compute), version
         model.to(args.device)
         # A writer never trains: see there.
         freed = hold_for_good(model, kp.contract(precision).compute, rotation=getattr(args, "hold_rotation", False),
@@ -1433,6 +1448,7 @@ def _train(args, reward: Reward | None, opened: contextlib.ExitStack) -> list[di
     if args.stage == "opd" and (reward is not None or args.shuffle_rewards):
         raise ValueError("opd takes its advantage from the teacher: it has no reward to check or to shuffle")
     distill.refuse_existing(args.save)
+    rates = distill.vq_rates(getattr(args, "lr_vq", None))  # the frozen-code kinds that train, if the student has any
     saved_every, going_on = getattr(args, "checkpoint_every", 0), getattr(args, "resume", None)
     if (saved_every or going_on) and not (meshed and rollouts_dir is not None):
         raise ValueError("--checkpoint-every and --resume are a sharded trainer's that reads --rollouts: its gathered "
@@ -1453,14 +1469,13 @@ def _train(args, reward: Reward | None, opened: contextlib.ExitStack) -> list[di
         if resume.get("stage") != args.stage or "optimizers" not in resume:
             raise ValueError(f"{going_on} is not a checkpoint of an {args.stage} run in progress")
         precision, parent, manifest = resume["precision"], resume["parent"], {"digest": resume["start"]["student"]}
+        held_on = resume.get("frozen_codes")
     else:
         if args.student is None:
             raise ValueError("a run starts from --student, or goes on from --resume")
         model, manifest = ck.load(args.student)
-        saved, parent = manifest["precision"], manifest["lineage"]["parent"]
-        if kp.contract(saved).w2 is None or not parent:
-            raise ValueError(f"{args.student} is not a two-bit student: a two-bit artifact whose parent is its teacher's digest")
-        precision = kp.sibling(saved, args.compute)  # the same weights on the same grids; the run's compute dtype
+        saved, (parent, held_on) = manifest["precision"], distill.quantized_start(args.student, manifest)
+        precision = distill.run_precision(saved, args.compute)  # the same weights on the same grids; the run's compute dtype
     # As the pilot's: each decoder layer keeps only its input and makes its activations again in the backward pass,
     # so a trainer's pass holds many more written rows. The same gradients; one more forward of those layers a step.
     recomputed = km.recompute_layers(model, args.recompute) if getattr(args, "recompute", 0) else 0
@@ -1504,7 +1519,7 @@ def _train(args, reward: Reward | None, opened: contextlib.ExitStack) -> list[di
         # One run, so one set of numbers, as in the pilot: the ranks compare what they were started with and the
         # model they loaded, whole on the host, and refuse together.
         settings = {**{name: _setting(args, name) for name in SETTINGS}, "written": under,
-                    "lr_offset": getattr(args, "lr_offset", None),
+                    "lr_offset": getattr(args, "lr_offset", None), "lr_vq": rates,
                     "offset_from": getattr(args, "offset_from", 0), "offset_warmup": getattr(args, "offset_warmup", 0),
                     "pass_positions": getattr(args, "pass_positions", 0),
                     "student": manifest["digest"], "plain": kt.tokens_sha256(plain[0]) if plain else None,
@@ -1565,6 +1580,7 @@ def _train(args, reward: Reward | None, opened: contextlib.ExitStack) -> list[di
 
     emit({"event": "start", "stage": args.stage, "precision": precision, "teacher_precision": teacher_precision,
           "teacher_digest": parent, "student": manifest["digest"], "two_bit_linears": len(w2.linears(model)),
+          "frozen_code_parameters": len(vq.frozen(model)), "lr_vq": rates,
           "rotation_products_to": w2.DENSE_BLOCK,  # the widest block whose trained rotation is one matrix product
           "prompts": list(prompts.ids.shape), "held_out_prompts": list(held.ids.shape), "steps": args.steps,
           "prompts_per_step": args.prompts_per_step, "samples": args.samples, "pass_rows": args.pass_rows,
@@ -1585,7 +1601,7 @@ def _train(args, reward: Reward | None, opened: contextlib.ExitStack) -> list[di
         kmesh.shard(model, model.model.layers, mesh)
     params, optimizer = distill.stage_optimizer(model, False, args.lr_scale, args.lr_latent, args.fused,
                                      lr_rotation=args.lr_rotation, rotation=args.rotation,
-                                     lr_offset=getattr(args, "lr_offset", None))
+                                     lr_offset=getattr(args, "lr_offset", None), lr_vq=rates)
     if mesh is None:
         stored = tuple(km.stored_state(model))  # with the angles a trained rotation has just been given
     run = loop.start(model, params, precision, optimizer)
@@ -1630,7 +1646,7 @@ def _train(args, reward: Reward | None, opened: contextlib.ExitStack) -> list[di
         torch.save(kmesh.optimizer_shards(optimizer), path)
         record = {"precision": precision, "step": step, "trainable": list(params.names), "parent": parent,
                   "sites": sorted(sites), "config": model.config.to_dict(), "sign_latents": False,
-                  "rotation": args.rotation if w2.angle_names(model) else None,
+                  "rotation": args.rotation if w2.angle_names(model) else None, "frozen_codes": held_on,
                   "stage": args.stage, "settings": json.loads(json.dumps(settings)), "start": {"student": manifest["digest"]},
                   "ranks": ranks, "written": written, "optimizers": kmesh.gather(mf.file_entry(path), mesh)}
         if lead:
@@ -1657,7 +1673,7 @@ def _train(args, reward: Reward | None, opened: contextlib.ExitStack) -> list[di
         for `w2_pilot assemble`). Nothing is written over."""
         recorded = {"precision": precision, "step": step, "trainable": list(params.names), "parent": parent,
                     "sites": sorted(sites), "config": model.config.to_dict(), "sign_latents": False,
-                    "rotation": args.rotation if w2.angle_names(model) else None}
+                    "rotation": args.rotation if w2.angle_names(model) else None, "frozen_codes": held_on}
         if mesh is not None:
             let_cache_go()
             distill.gather_student(model, stored, mesh, folder, recorded)
@@ -1824,7 +1840,7 @@ def _train(args, reward: Reward | None, opened: contextlib.ExitStack) -> list[di
         angles = set(w2.angle_names(model))
         kept = w2.fix_rotation(model) if angles else None
         manifest = ck.save(model, args.save, precision=precision, parent=parent, step=args.steps,
-                           trainable=[name for name in params.names if name not in angles])
+                           trainable=[name for name in params.names if name not in angles], frozen_codes=held_on)
         emit({"event": "saved", "artifact": str(args.save), "digest": manifest["digest"], "rotations_stored": kept})
     emit({"event": "end", "steps": args.steps, "written_tokens": written, "seconds": round(time.monotonic() - began, 3)})
     if mesh is not None:
@@ -1839,7 +1855,7 @@ def parser() -> argparse.ArgumentParser:
     for stage, text in (("opd", "on-policy distillation: the teacher scores the student's own tokens"),
                         ("rl", "a checker rewards the student's continuations")):
         r = commands.add_parser(stage, help=text)
-        r.add_argument("--student", default=None, help="the two-bit student the stage starts from (not with --resume)")
+        r.add_argument("--student", default=None, help="the quantized student the stage starts from, on two-bit linears or frozen-code grids (not with --resume)")
         for name in ("prompts", "held-out", "log"):
             r.add_argument(f"--{name}", required=True)
         r.add_argument("--checkpoint", default=None, help="a folder for checkpoints of a sharded trainer in progress")
@@ -1962,6 +1978,9 @@ def parser() -> argparse.ArgumentParser:
         r.add_argument("--fused", action="store_true", help="torch's fused AdamW")
         r.add_argument("--lr-latent", type=float, default=2e-6)
         r.add_argument("--lr-scale", type=float, default=1e-4)
+        r.add_argument("--lr-vq", action="append", default=None, metavar="KIND=RATE",
+                       help="a frozen-code kind that trains, at its rate (one of %s); once a kind. Without, a student "
+                            "held on frozen-code grids trains nothing of them" % ", ".join(vq.KINDS))
         r.add_argument("--lr-offset", type=float, default=None,
                        help="train the groups' offsets at this rate, on a student whose grid has them (default: "
                             "they stay where the student has them)")

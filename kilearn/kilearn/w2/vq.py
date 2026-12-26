@@ -48,6 +48,7 @@ Which format a site takes in a given model is the downstream project's; this mod
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import math
 import re
@@ -60,7 +61,7 @@ from torch import nn
 from kilearn import w2
 
 __all__ = ["KINDS", "Affine", "Codebook", "FrozenCodes", "Reassignment", "Rotation", "Site", "SiteMap", "Storage",
-           "check", "decode_in", "frozen", "grid_bits", "install", "param_groups", "reassign", "rotation_moved",
+           "check", "decode_in", "frozen", "grid_bits", "hold_decoded", "install", "keep_decoded", "param_groups", "reassign", "rotation_moved",
            "to_plain", "trained_names"]
 
 KINDS = ("affine_scales", "affine_mins", "codebook", "row_scales", "rotation")  # optimizer groups, by what they hold
@@ -651,10 +652,14 @@ def _held(owner: nn.Module) -> dict[str, FrozenCodes]:
     return {n[:-len(SUFFIX)]: m for n, m in owner.named_children() if isinstance(m, FrozenCodes) and n.endswith(SUFFIX)}
 
 
+_KEPT = "_frozen_codes_kept"  # on an owner: {attr: its decoded weight}, while `hold_decoded` or `keep_decoded` keeps it
+
+
 def _decode(owner: nn.Module, args):
+    kept = owner.__dict__.get(_KEPT, {})
     for attr, q in _held(owner).items():
         # A plain tensor where the parameter was: the layer's own forward reads it as it read the parameter.
-        object.__setattr__(owner, attr, q().to(owner._frozen_codes_dtype[attr]))
+        object.__setattr__(owner, attr, kept[attr] if attr in kept else q().to(owner._frozen_codes_dtype[attr]))
 
 
 def _placeholder(owner: nn.Module, attr: str, q: FrozenCodes) -> None:
@@ -665,8 +670,10 @@ def _placeholder(owner: nn.Module, attr: str, q: FrozenCodes) -> None:
 
 
 def _release(owner: nn.Module, args, output):
+    kept = owner.__dict__.get(_KEPT, {})
     for attr, q in _held(owner).items():
-        _placeholder(owner, attr, q)
+        if attr not in kept:
+            _placeholder(owner, attr, q)
 
 
 def _attach(owner: nn.Module, attr: str, q: FrozenCodes, dtype: torch.dtype) -> None:
@@ -733,6 +740,56 @@ def decode_in(model: nn.Module, dtype: torch.dtype, names: Sequence[str] | None 
     for n in chosen:
         held[n].decode_dtype = dtype
     return tuple(chosen)
+
+
+@torch.no_grad()
+def _keep(model: nn.Module, dtype: torch.dtype | None = None) -> list[tuple[nn.Module, str]]:
+    """Every held parameter not kept already, decoded once as its forward decodes it (in its `decode_dtype`, then
+    the layer's dtype), then in `dtype` if given, and kept where the layer reads it. Returns what it kept."""
+    parts = _sharded(model)
+    if parts:
+        raise ValueError(f"the model is sharded: this rank holds its part of {len(parts)} held parameters, e.g. "
+                         f"{parts[:3]}, which decode to nothing. A model whose weights are held whole decodes them")
+    mine = []
+    for owner in model.modules():
+        for attr, q in _held(owner).items():
+            kept = owner.__dict__.setdefault(_KEPT, {})
+            if attr in kept:
+                continue
+            weight = q().to(owner._frozen_codes_dtype[attr])
+            kept[attr] = weight if dtype is None else weight.to(dtype)
+            object.__setattr__(owner, attr, kept[attr])
+            mine.append((owner, attr))
+    return mine
+
+
+@contextlib.contextmanager
+def hold_decoded(model: nn.Module, dtype: torch.dtype | None = None):
+    """While the weights do not change (a sampler writing a continuation a token at a time): each held parameter is
+    decoded once and kept, and every forward reads that weight in place of decoding it again; a forward of a large
+    mixture of experts would otherwise decode every expert of every layer at each token. The values are the
+    forward's own, so the tokens and their log-probabilities are the plain forward's to the bit; in `dtype` where a
+    contract computes below the layer's dtype, the cast its matmuls make (autocast), made once. Let go when the
+    block ends; a parameter kept already for longer (`keep_decoded`) is left as it is. Nothing kept takes a
+    gradient: a block for writing, not for a step. A sharded model is refused (its rank holds parts)."""
+    mine = _keep(model, dtype)
+    try:
+        yield
+    finally:
+        for owner, attr in mine:
+            kept = owner.__dict__[_KEPT]
+            del kept[attr]
+            if not kept:
+                del owner.__dict__[_KEPT]
+            _placeholder(owner, attr, _held(owner)[attr])
+
+
+def keep_decoded(model: nn.Module, dtype: torch.dtype | None = None) -> int:
+    """For a model that will never train again in this process (a writer's copy of a student): each held parameter
+    decoded once, as `hold_decoded` does, and kept for the model's life. Returns how many it kept. The codes and trained
+    parts stay (they are small beside the decoded weights) and the model saves as before; its weights no longer
+    follow a change to them."""
+    return len(_keep(model, dtype))
 
 
 def frozen(model: nn.Module) -> dict[str, FrozenCodes]:
@@ -807,6 +864,7 @@ def to_plain(model: nn.Module) -> tuple[str, ...]:
             with torch.no_grad():  # in fp32 whatever the training decoded in (`decode_in`), then the layer's dtype
                 dense = q(torch.float32).to(owner._frozen_codes_dtype[attr])
             delattr(owner, attr + SUFFIX)
+            owner.__dict__.get(_KEPT, {}).pop(attr, None)
             if attr in owner.__dict__:
                 del owner.__dict__[attr]
             owner.register_parameter(attr, nn.Parameter(dense))
@@ -815,6 +873,7 @@ def to_plain(model: nn.Module) -> tuple[str, ...]:
             for hook in getattr(owner, _HOOK):
                 hook.remove()
             del owner.__dict__[_HOOK], owner.__dict__["_frozen_codes_dtype"]
+            owner.__dict__.pop(_KEPT, None)
     return tuple(sorted(names))
 
 

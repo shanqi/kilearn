@@ -14,7 +14,9 @@ label of position j − 1), where each row ends (`length` [N]) and which part it
 into the header's `parts`); its header holds the hash of the rows it was made for, and it is read only with them.
 Padding follows the row and the model is causal, so nothing before it sees it; a batch is cut to its longest row.
 
-The student is a saved two-bit artifact whose parent is its teacher's digest (a start a study's program saved, or a run's --save).
+The student is a saved quantized artifact whose parent is its teacher's digest (a start a study's program saved, or a
+run's --save): its weights on two-bit linears (a `w2` contract), on frozen-code grids (`kilearn.w2.vq`, the site map
+the artifact carries; `--lr-vq KIND=RATE` names the parts that train), or both. Every save carries the site map on.
 """
 
 from __future__ import annotations
@@ -43,7 +45,7 @@ from kilearn import params as kp
 from kilearn import signals as ks
 from kilearn import teacher as kt
 from kilearn import w2
-from kilearn.w2 import distill
+from kilearn.w2 import distill, vq
 
 __all__ = ["ChatRows", "SCHEMA", "chat_batch", "check_chat", "epoch_order", "evaluate", "main", "read_chat", "train",
            "write_mask"]
@@ -230,6 +232,7 @@ def train(args) -> list[dict]:
     if getattr(args, "offset_from", 0) < 0 or getattr(args, "offset_warmup", 0) < 0:
         raise ValueError("--offset-from and --offset-warmup count steps: neither is negative")
     distill.refuse_existing(args.save)
+    distill.vq_rates(getattr(args, "lr_vq", None))  # refused here, before a model is loaded, if not KIND=RATE
     save_at = sorted(set(getattr(args, "save_at", None) or []))
     if save_at and (not args.save or save_at[0] < 1 or save_at[-1] >= args.steps):
         raise ValueError("--save-at names steps inside the run (1 to --steps − 1), saved beside --save: give --save")
@@ -252,7 +255,7 @@ def train(args) -> list[dict]:
         if resume.get("stage") != "sft" or "optimizers" not in resume:
             raise ValueError(f"{going_on} is not a checkpoint of an SFT run in progress")
         precision, start = resume["precision"], dict(resume["start"])
-        parent = start["teacher_digest"]
+        parent, held_on = start["teacher_digest"], resume.get("frozen_codes")
         if getattr(args, "recompute", 0):
             km.recompute_layers(model, args.recompute)
     for at in save_at:  # a resumed run kept the earlier ones before it was stopped
@@ -262,10 +265,8 @@ def train(args) -> list[dict]:
         if args.student is None:
             raise ValueError("a run starts from --student, or goes on from --resume")
         model, manifest = ck.load(args.student)
-        saved, parent = manifest["precision"], manifest["lineage"]["parent"]
-        if kp.contract(saved).w2 is None or not parent:
-            raise ValueError(f"{args.student} is not a two-bit student: a two-bit artifact whose parent is its teacher's digest")
-        precision = kp.sibling(saved, args.compute)  # the same weights on the same grids; the run's compute dtype
+        saved, (parent, held_on) = manifest["precision"], distill.quantized_start(args.student, manifest)
+        precision = distill.run_precision(saved, args.compute)  # the same weights on the same grids; the run's compute dtype
         start = {"teacher_digest": parent, "student": manifest["digest"]}
         if getattr(args, "recompute", 0):
             # As the pilot's: each decoder layer keeps only its input and makes its activations again in the backward
@@ -286,12 +287,14 @@ def train(args) -> list[dict]:
             rows = distill.read_rows(args.plain_held_out[0])
             stored = opened.enter_context(kt.Stored(args.plain_held_out[1], rows=rows, teacher_digest=parent))
             plain = (rows[:args.plain_rows] if args.plain_rows else rows, stored)
-        return _run(args, model, precision, start, chat, targets, held, plain, resume=resume)
+        return _run(args, model, precision, start, chat, targets, held, plain, resume=resume, held_on=held_on)
 
 
 def _run(args, model: nn.Module, precision: str, start: dict, chat: ChatRows, targets: kt.Stored, held: dict,
-         plain: tuple | None, *, resume: dict | None = None) -> list[dict]:
-    """The run itself, with its stored targets open. `resume` is the record of the checkpoint `model` was read from."""
+         plain: tuple | None, *, resume: dict | None = None, held_on: dict | None = None) -> list[dict]:
+    """The run itself, with its stored targets open. `resume` is the record of the checkpoint `model` was read from;
+    `held_on` the site map of the student's frozen-code grids (None without), which every save carries on."""
+    rates = distill.vq_rates(getattr(args, "lr_vq", None))  # the frozen-code kinds that train, if the student has any
     save_at = sorted(set(getattr(args, "save_at", None) or []))  # checked by `train`, before anything was loaded
     for stored in [targets, *(t for _, t in held.values()), *([plain[1]] if plain else [])]:
         if stored.temperature != args.temperature:
@@ -310,7 +313,7 @@ def _run(args, model: nn.Module, precision: str, start: dict, chat: ChatRows, ta
         settings = {**{name: getattr(args, name) for name in SETTINGS},
                     "save_at": save_at,  # a kept student is gathered by every rank at once
                     "recompute": getattr(args, "recompute", 0), "lr_offset": getattr(args, "lr_offset", None),
-                    "offset_from": getattr(args, "offset_from", 0), "offset_warmup": getattr(args, "offset_warmup", 0),
+                    "lr_vq": rates, "offset_from": getattr(args, "offset_from", 0), "offset_warmup": getattr(args, "offset_warmup", 0),
                     "length_window": getattr(args, "length_window", 1), "k": targets.k, "rows": chat_sha(chat)}
         if resume is not None:
             differ = {name: (resume["settings"].get(name), value) for name, value in json.loads(json.dumps(settings)).items()
@@ -355,6 +358,7 @@ def _run(args, model: nn.Module, precision: str, start: dict, chat: ChatRows, ta
     # The widest block whose trained rotation is one matrix product (`w2.DENSE_BLOCK`); wider ones go stage by stage.
     # A wheel fixes it, and a run's notes say which arithmetic each stage ran.
     emit({"event": "start", "stage": "sft", "precision": precision, **start, "two_bit_linears": len(sites), "ranks": ranks,
+          "frozen_code_parameters": len(vq.frozen(model)), "lr_vq": rates,
           "rotation_products_to": w2.DENSE_BLOCK,
           "rows": list(chat.rows.shape), "parts": {name: int((chat.part == i).sum()) for i, name in enumerate(chat.parts)},
           "trained_tokens_in_rows": int(chat.trained.sum()), "tokens_in_rows": int(chat.length.sum()),
@@ -368,7 +372,7 @@ def _run(args, model: nn.Module, precision: str, start: dict, chat: ChatRows, ta
           "seed": args.seed, "k": targets.k, "batch_rows": args.batch_rows, "micro_batches": args.micro_batches})
     params, optimizer = distill.stage_optimizer(model, False, args.lr_scale, args.lr_latent, args.fused,
                                      lr_rotation=args.lr_rotation, rotation=args.rotation,
-                                     lr_offset=getattr(args, "lr_offset", None))
+                                     lr_offset=getattr(args, "lr_offset", None), lr_vq=rates)
     first = resume["step"] if resume else 0
     if resume is not None:
         # This rank's part of the optimizer, its bytes checked against the checkpoint's record before they are read
@@ -460,7 +464,8 @@ def _run(args, model: nn.Module, precision: str, start: dict, chat: ChatRows, ta
 
     recorded = lambda step: {"precision": precision, "step": step, "trainable": list(params.names),
                              "parent": start["teacher_digest"], "sites": sorted(sites), "config": model.config.to_dict(),
-                             "sign_latents": False, "rotation": args.rotation if w2.angle_names(model) else None}
+                             "sign_latents": False, "rotation": args.rotation if w2.angle_names(model) else None,
+                             "frozen_codes": held_on}
     saved_every = getattr(args, "checkpoint_every", 0)
     for step in range(first, args.steps):
         if step % args.eval_every == 0 and not (resume is not None and step == first):  # logged before the checkpoint
@@ -525,7 +530,7 @@ def _run(args, model: nn.Module, precision: str, start: dict, chat: ChatRows, ta
         angles = set(w2.angle_names(model))
         stored = w2.fix_rotation(model) if angles else None
         manifest = ck.save(model, args.save, precision=precision, parent=start["teacher_digest"], step=args.steps,
-                           trainable=[name for name in params.names if name not in angles])
+                           trainable=[name for name in params.names if name not in angles], frozen_codes=held_on)
         emit({"event": "saved", "artifact": str(args.save), "digest": manifest["digest"], "rotations_stored": stored})
     emit({"event": "end", "steps": args.steps, **seen, "seconds": round(time.monotonic() - began, 3)})
     if mesh is not None:
@@ -537,7 +542,7 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     commands = parser.add_subparsers(dest="command", required=True)
     r = commands.add_parser("train", help="fine-tune a two-bit student on chat rows")
-    r.add_argument("--student", default=None, help="the two-bit student the stage starts from (not with --resume)")
+    r.add_argument("--student", default=None, help="the quantized student the stage starts from, on two-bit linears or frozen-code grids (not with --resume)")
     for name in ("rows", "mask", "targets", "log"):
         r.add_argument(f"--{name}", required=True)
     r.add_argument("--held-out", nargs=4, action="append", default=[], metavar=("NAME", "ROWS", "MASK", "TARGETS"),
@@ -563,6 +568,9 @@ def main(argv=None) -> int:
     r.add_argument("--temperature", type=float, default=1.0)
     r.add_argument("--lr-latent", type=float, default=2e-6)
     r.add_argument("--lr-scale", type=float, default=1e-4)
+    r.add_argument("--lr-vq", action="append", default=None, metavar="KIND=RATE",
+                   help="a frozen-code kind that trains, at its rate (one of %s); once a kind. Without, a student held "
+                        "on frozen-code grids trains nothing of them" % ", ".join(vq.KINDS))
     r.add_argument("--lr-offset", type=float, default=None,
                    help="train the groups' offsets at this rate, on a student whose grid has them (default: they "
                         "stay where the student has them)")
