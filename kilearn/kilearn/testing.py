@@ -257,6 +257,31 @@ def two_bit_start(teacher_dir, out, *, tables: bool = False, offset_bits: int = 
     return {"teacher_digest": manifest["digest"], "precision": precision, "artifact": str(out), "digest": saved["digest"]}
 
 
+
+def policy_command(values, *switches) -> list[str]:
+    """The `w2_policy` command line for a stage's settings (`values`, its argparse names with "stage"): each set value
+    as its option, True as a bare switch, a list as its items, None and False left out; `switches` after the stage.
+    A writer or a trainer in a process of its own: two in one process (threads) would build models at once, and
+    a model built in a dtype sets the process's default dtype while it is built, so one may leave the other's. An
+    option the stage's parser takes once an item (`--lr-vq KIND=RATE`) is given once for each item of its list."""
+    import argparse
+
+    from kilearn.w2 import policy
+
+    stages = next(a for a in policy.parser()._actions if isinstance(a, argparse._SubParsersAction))
+    repeated = {a.dest for a in stages.choices[values["stage"]]._actions if isinstance(a, argparse._AppendAction)}
+    out = [sys.executable, "-m", "kilearn.cli.w2_policy", values["stage"], *switches]
+    for name, value in values.items():
+        if name == "stage" or value is None or value is False:
+            continue
+        flag = f"--{name.replace('_', '-')}"
+        if name in repeated:
+            out += [part for v in value for part in (flag, str(v))]
+        else:
+            out += [flag] + ([] if value is True else [str(v) for v in value] if isinstance(value, list) else [str(value)])
+    return out
+
+
 def frozen_code_sites():
     """A site map for the tiny model (`tiny_config`): the MLP's projections on four-bit codebooks of pairs along the
     output, the down projection's input rotated in blocks of 64, and the full attention's projections on 3-bit affine

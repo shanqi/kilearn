@@ -24,7 +24,7 @@ from kilearn import w2
 from kilearn.w2 import distill
 from kilearn.w2 import policy, vq
 
-from kilearn.testing import frozen_code_sites, frozen_code_start, patched, tiny_config, two_bit_start
+from kilearn.testing import frozen_code_sites, frozen_code_start, patched, policy_command, tiny_config, two_bit_start
 
 # The study shapes (conftest.py), and those whose support records its admissions read.
 pytestmark = [pytest.mark.t0, pytest.mark.usefixtures("two_bit_shapes"),
@@ -1827,8 +1827,9 @@ def test_the_teachers_targets_are_taken_from_a_teacher_kept_in_bf16(kept_bf16, t
 def test_a_trainer_kept_in_bf16_publishes_versions_its_writer_loads_as_trained(files, kept_bf16, tmp_path):
     """opd with a writer (--rollouts) on a student and a teacher kept in bf16: each version the trainer publishes
     records each held parameter's dtype, the writer loads every one (a version without the record would be refused
-    in its stored dtypes) and writes every step, and the last version reads back held as the start was."""
-    import threading
+    in its stored dtypes) and writes every step, and the last version reads back held as the start was. The writer
+    runs in a process of its own (`policy_command`), as a stage runs it."""
+    import subprocess
 
     teacher_dir, student_dir, _ = kept_bf16
     folder = tmp_path / "rollouts"
@@ -1836,19 +1837,16 @@ def test_a_trainer_kept_in_bf16_publishes_versions_its_writer_loads_as_trained(f
                   refresh=1, writer=0, writers=1, wait_minutes=1.0, lag=0, prune=False, recompute=0, eval_every=2,
                   prompts_per_step=4, samples=4, eval_prompts=2, eval_samples=2,
                   lr_vq=["%s=%g" % kv for kv in RATES.items()])
-    failed = []
-
-    def write():
-        try:
-            policy.write(_args(files, tmp_path / "writer.jsonl", "opd", **shared))
-        except BaseException as exc:  # noqa: BLE001 - reported below
-            failed.append(exc)
-
-    writer = threading.Thread(target=write, daemon=True)
-    writer.start()
-    policy.train(_args(files, tmp_path / "trainer.jsonl", "opd", **shared))
-    writer.join(timeout=180)
-    assert not writer.is_alive() and not failed, failed
+    written_args = vars(_args(files, tmp_path / "writer.jsonl", "opd", write=True, **shared))
+    writer = subprocess.Popen(policy_command(written_args), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        policy.train(_args(files, tmp_path / "trainer.jsonl", "opd", **shared))
+        code = writer.wait(timeout=180)
+    finally:
+        writer.kill()
+        _, err = writer.communicate()
+    assert code == 0, err[-4000:]
+    assert torch.get_default_dtype() == torch.float32
     written = [json.loads(line) for line in (tmp_path / "writer.jsonl").read_text(encoding="utf-8").splitlines()]
     assert [r["step"] for r in written if r["event"] == "written"] == [0, 1]
     start, _ = ck.load_as_saved(student_dir)
