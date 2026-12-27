@@ -553,7 +553,7 @@ module kilearn.w2.distill
   refuse_existing: def kilearn.w2.distill.refuse_existing(path: 'str | Path | None') -> 'None'
   rotation_moved: def kilearn.w2.distill.rotation_moved(model: 'nn.Module', mesh=None) -> 'tuple[float | None, float | None]'
   rotation_trains: def kilearn.w2.distill.rotation_trains(args, tokens: 'int') -> 'bool'
-  run_precision: def kilearn.w2.distill.run_precision(saved: 'str', compute: 'str') -> 'str'
+  run_precision: def kilearn.w2.distill.run_precision(saved: 'str', compute: 'str', base: 'torch.dtype | None' = None) -> 'str'
   schedule: def kilearn.w2.distill.schedule(step: 'int', steps: 'int', warmup: 'int', floor: 'float' = 0.0) -> 'float'
   shards_file: def kilearn.w2.distill.shards_file(rank: 'int') -> 'str'
   sign_count: def kilearn.w2.distill.sign_count(model: 'nn.Module') -> 'int'

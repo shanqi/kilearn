@@ -7,6 +7,9 @@ import argparse
 import contextlib
 import json
 import math
+import shutil
+import subprocess
+import sys
 
 import pytest
 import torch
@@ -14,17 +17,19 @@ from safetensors.torch import load_file, save_file
 
 from kilearn import checkpoint as ck
 from kilearn import loop
+from kilearn import manifest as mf
 from kilearn import mesh as kmesh
 from kilearn import model as km
 from kilearn import params as kp
 from kilearn import rollout as kr
 from kilearn import signals as ks
 from kilearn import teacher as kt
+from kilearn import testing
 from kilearn import w2
 from kilearn.w2 import distill
-from kilearn.w2 import policy, vq
+from kilearn.w2 import policy, sft, vq
 
-from kilearn.testing import frozen_code_sites, frozen_code_start, patched, policy_command, tiny_config, two_bit_start
+from kilearn.testing import frozen_code_sites, frozen_code_start, patched, tiny_config, two_bit_start
 
 # The study shapes (conftest.py), and those whose support records its admissions read.
 pytestmark = [pytest.mark.t0, pytest.mark.usefixtures("two_bit_shapes"),
@@ -1668,6 +1673,13 @@ def _island_sites():
                        r".*\.linear_attn\.in_proj_qkv\.weight": vq.Site(vq.Affine(bits=3, group=16))})
 
 
+def _process(stage, values):
+    """The command of a stage (`policy` or `sft`) in a process of its own, a writer or a rank, from its settings. Not a
+    thread: a model being built sets its process's default dtype, so two built at once may take each other's."""
+    return [sys.executable, "-c", f"import argparse; from kilearn.w2 import {stage}\n"
+                                  f"{stage}.train(argparse.Namespace(**{values!r}))"]
+
+
 def _under(model, precision="bf16"):
     from kilearn import onboard
 
@@ -1703,7 +1715,7 @@ def test_a_student_kept_in_bf16_loads_as_saved_each_held_parameter_in_its_own_dt
     """`load_as_saved` loads a student stored in bf16 in its stored dtypes, each held parameter cast as it was held:
     the island's projection to fp32, the rest to bf16, and the logits are the saved model's to the bit. An artifact
     stored in its masters loads as the default load does. Negative controls: the default load refuses the bf16
-    student, and a held model loaded in its stored dtypes without a record of its held dtypes is refused."""
+    student, and one with a parameter held in the island loaded without a record of its held dtypes is refused."""
     _, student_dir, held = kept_bf16
     loaded, manifest = ck.load_as_saved(student_dir)
     dtypes = vq.held_dtypes(loaded)
@@ -1722,8 +1734,11 @@ def test_a_student_kept_in_bf16_loads_as_saved_each_held_parameter_in_its_own_dt
     assert all(torch.equal(a, b) for a, b in zip(km.stored_state(plain).values(), km.stored_state(default).values()))
     with pytest.raises(km.StrictLoadError):
         ck.load(student_dir)
-    with pytest.raises(ValueError, match="record of each held parameter's dtype"):
-        ck.as_stored(loaded, km.stored_state(loaded), None)
+    bare, _ = ck.load(files["root"] / "teacher-bf16", stored_dtypes=True)  # held in the build dtype, as a load installs it
+    vq.install(bare, _island_sites(), seed=0)
+    vq.hold_in(bare, dict.fromkeys(dtypes, "bfloat16"))
+    with pytest.raises(ValueError, match="linear_attn.* inside an fp32 island .* record of each held parameter's dtype"):
+        ck.as_stored(bare, km.stored_state(loaded), None)
     with pytest.raises(ValueError, match="not alone, the model's held parameters"):
         vq.hold_in(loaded, {**dtypes, "model.layers.0.mlp.gate.weight": "float32"})
     with pytest.raises(ValueError, match="not alone, the model's held parameters"):
@@ -1732,19 +1747,60 @@ def test_a_student_kept_in_bf16_loads_as_saved_each_held_parameter_in_its_own_dt
         vq.hold_in(loaded, {**dtypes, island[0]: "int8"})
 
 
+def _unrecorded(folder, out):
+    """The artifact in `folder` as it was saved before each held parameter's dtype was recorded."""
+    shutil.copytree(folder, out)
+    (out / ck.HELD_DTYPES_FILE).unlink()
+    manifest = json.loads((out / mf.MANIFEST_FILE).read_text(encoding="utf-8"))
+    del manifest["files"][ck.HELD_DTYPES_FILE]
+    manifest["digest"] = mf.digest(manifest)
+    (out / mf.MANIFEST_FILE).write_text(json.dumps(manifest), encoding="utf-8")
+    return out
+
+
+@pytest.mark.parametrize("kept", ["masters", "bf16", "bf16, one in the island"])
+def test_a_held_student_saved_before_its_dtypes_were_recorded_loads_unless_an_island_holds_one(files, kept_bf16, tmp_path,
+                                                                                              kept):
+    """`load(stored_dtypes=True)`, which kilearn-run loads every artifact with, on a held student from before the record:
+    in fp32 masters (the island's projection held too), or kept in bf16 with nothing held in an fp32 island, every held
+    parameter was held in the dtype the model is built in, so it loads and gives the recorded artifact's logits to the
+    bit. Negative control: kept in bf16 with the island's projection held, which the build dtype gets wrong, it is
+    refused."""
+    teacher_dir, island_dir, _ = kept_bf16
+    if kept == "masters":
+        folder, precision = tmp_path / "recorded", "fp32"
+        frozen_code_start(files["teacher"], folder, sites=_island_sites())
+    elif kept == "bf16":
+        folder, precision = tmp_path / "recorded", "bf16"
+        student, manifest = ck.load(teacher_dir, stored_dtypes=True)
+        vq.install(student, frozen_code_sites(), seed=0)
+        ck.save(student, folder, precision="bf16", parent=manifest["digest"], frozen_codes=frozen_code_sites().to_record())
+    else:
+        with pytest.raises(ValueError, match="linear_attn.* inside an fp32 island"):
+            ck.load(_unrecorded(island_dir, tmp_path / "old"), stored_dtypes=True)
+        return
+    recorded, _ = ck.load(folder, stored_dtypes=True)
+    old, manifest = ck.load(_unrecorded(folder, tmp_path / "old"), stored_dtypes=True)
+    assert ck.HELD_DTYPES_FILE not in manifest["files"]
+    assert vq.held_dtypes(old) == vq.held_dtypes(recorded) and len(vq.frozen(old)) > 0
+    ids = torch.randint(0, 255, (2, 9), generator=torch.Generator().manual_seed(5))
+    with torch.no_grad(), _under(old, precision):
+        got = old(ids).logits
+    with torch.no_grad(), _under(recorded, precision):
+        assert torch.equal(got, recorded(ids).logits)
+
+
 def test_a_held_dtype_record_is_read_only_with_the_bytes_its_manifest_declares(kept_bf16, tmp_path):
     """The record of each held parameter's dtype is a declared file: read against a manifest verified only in its
     header (what a stage's start reads, `quantized_start`), other bytes are refused before they are parsed."""
-    import shutil
-
     _, student_dir, held = kept_bf16
     shutil.copytree(student_dir, tmp_path / "student")
     manifest = ck.verify(tmp_path / "student", mode="header")
-    assert ck.read_held_dtypes(tmp_path / "student", manifest) == vq.held_dtypes(held)
+    assert ck.read_declared(tmp_path / "student", manifest, ck.HELD_DTYPES_FILE) == vq.held_dtypes(held)
     record = tmp_path / "student" / ck.HELD_DTYPES_FILE
     record.write_text(record.read_text(encoding="utf-8").replace("float32", "bfloat16"), encoding="utf-8")
     with pytest.raises(ValueError, match="content mismatch before parsing"):
-        ck.read_held_dtypes(tmp_path / "student", manifest)
+        ck.read_declared(tmp_path / "student", manifest, ck.HELD_DTYPES_FILE)
 
 
 def test_a_gathered_student_kept_in_bf16_reads_back_in_its_dtypes(kept_bf16, tmp_path):
@@ -1790,8 +1846,8 @@ def test_opd_runs_a_student_and_a_teacher_kept_in_bf16_and_saves_what_loads_back
 
 def test_a_writers_held_weights_keep_an_islands_layer_in_its_own_dtype(kept_bf16):
     """The sampler decodes each held parameter once in the compute dtype, except those whose layer an fp32 island runs
-    with autocast off (`vq.in_islands`): those stay in their layer's dtype, and the writer's logits are the plain
-    forward's to the bit. Negative control: cast with the rest, the island's matmul meets an fp32 input and fails."""
+    with autocast off (`vq.in_islands`): those stay in their layer's dtype, and weights held under the contract give
+    the plain forward's logits to the bit. Negative control: cast with the rest, the island's matmul meets an fp32 input and fails."""
     _, _, held = kept_bf16
     names = vq.in_islands(held, "bf16")
     assert names and names == {n for n in vq.frozen(held) if ".linear_attn." in n}
@@ -1828,9 +1884,7 @@ def test_a_trainer_kept_in_bf16_publishes_versions_its_writer_loads_as_trained(f
     """opd with a writer (--rollouts) on a student and a teacher kept in bf16: each version the trainer publishes
     records each held parameter's dtype, the writer loads every one (a version without the record would be refused
     in its stored dtypes) and writes every step, and the last version reads back held as the start was. The writer
-    runs in a process of its own (`policy_command`), as a stage runs it."""
-    import subprocess
-
+    runs in a process of its own, as a stage runs it."""
     teacher_dir, student_dir, _ = kept_bf16
     folder = tmp_path / "rollouts"
     shared = dict(student=str(student_dir), teacher=str(teacher_dir), compute="bf16", rollouts=str(folder), steps=2,
@@ -1838,7 +1892,7 @@ def test_a_trainer_kept_in_bf16_publishes_versions_its_writer_loads_as_trained(f
                   prompts_per_step=4, samples=4, eval_prompts=2, eval_samples=2,
                   lr_vq=["%s=%g" % kv for kv in RATES.items()])
     written_args = vars(_args(files, tmp_path / "writer.jsonl", "opd", write=True, **shared))
-    writer = subprocess.Popen(policy_command(written_args), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    writer = subprocess.Popen(_process("policy", written_args), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
         policy.train(_args(files, tmp_path / "trainer.jsonl", "opd", **shared))
         code = writer.wait(timeout=180)
@@ -1852,3 +1906,126 @@ def test_a_trainer_kept_in_bf16_publishes_versions_its_writer_loads_as_trained(f
     start, _ = ck.load_as_saved(student_dir)
     last, meta = distill.read_gathered(policy.version_folder(folder, 2))
     assert meta["held_dtypes"] == vq.held_dtypes(start) == vq.held_dtypes(last)
+
+
+def _chat_rows(root, teacher_dir):
+    """Rows for the SFT stage, with the teacher's targets."""
+    rows = torch.randint(0, 255, (16, 17), generator=torch.Generator().manual_seed(6))
+    trained = torch.ones(16, 17, dtype=torch.bool)
+    trained[:, 0] = False
+    save_file({"input_ids": rows.int()}, str(root / "rows"))
+    sft.write_mask(root / "mask", rows, trained, torch.full((16,), 17), torch.zeros(16, dtype=torch.long), ("chat",))
+    distill.take_targets(teacher_dir, root / "rows", root / "targets", k=8)
+    return {name: str(root / name) for name in ("rows", "mask", "targets")}
+
+
+def _sft_args(log, **changes):
+    values = dict(held_out=[], plain_held_out=None, plain_rows=0, steps=4, eval_every=2, batch_rows=4, micro_batches=1,
+                  fused=False, compute="bf16", lr_floor=0.0, lr_rotation=None, rotation="basis", lam=0.5, temperature=1.0,
+                  lr_latent=1e-3, lr_scale=1e-2, lr_vq=["%s=%g" % kv for kv in RATES.items()], warmup=0.1,
+                  max_grad_norm=None, seed=0, device="cpu", mesh=False, save=None, log=str(log))
+    return {**values, **changes}
+
+
+def _went_on_as_the_whole_run(student_dir, whole, resumed, step):
+    """A resumed run ended with the unbroken run's tensors, trained, and both read back with the start's held dtypes. The
+    checkpoint is of a step in between: its trained tensors are neither the start's nor the end's."""
+    start, _ = ck.load_as_saved(student_dir)
+    a, b, before = (km.stored_state(m) for m in (distill.read_gathered(whole)[0], distill.read_gathered(resumed)[0], start))
+    middle = km.stored_state(distill.read_gathered(step)[0])
+    assert a.keys() == b.keys() == before.keys() and {n: t.dtype for n, t in a.items()} == {n: t.dtype for n, t in b.items()}
+    assert max(float((a[n].double() - b[n].double()).abs().max()) for n in a) < 1e-6
+    trained = {n for names in vq.trained_names(start).values() for n in names}
+    assert {n for n in a if not torch.equal(a[n], before[n])} == trained and trained
+    assert any(float((a[n].double() - middle[n].double()).abs().max()) > 1e-4 for n in trained)
+    for folder in (whole, resumed, step):
+        assert distill.read_gathered(folder)[1]["held_dtypes"] == vq.held_dtypes(start)
+
+
+def test_sharded_sft_on_a_student_kept_in_bf16_goes_on_from_its_checkpoint(kept_bf16, tmp_path):
+    """The SFT stage on a student kept in bf16, on two ranks: the checkpoint and the gathered student carry each held
+    parameter's dtype (without them the resume, and `w2_pilot assemble`, would be refused after the training), and
+    the run started again from the checkpoint ends with the unbroken run's student."""
+    teacher_dir, student_dir, _ = kept_bf16
+    chat = _chat_rows(tmp_path, teacher_dir)
+    shared = dict(chat, mesh=True, checkpoint_every=2, batch_rows=4)
+    whole = _sft_args(tmp_path / "whole.jsonl", student=str(student_dir), checkpoint=str(tmp_path / "ck"),
+                      save=str(tmp_path / "whole"), **shared)
+    again = _sft_args(tmp_path / "again.jsonl", student=None, resume=str(tmp_path / "ck" / "step-2"),
+                      checkpoint=str(tmp_path / "again-ck"), save=str(tmp_path / "again"), **shared)
+    for values in (whole, again):
+        results = testing.ranks(_process("sft", values), 2)
+        assert [code for code, _, _ in results] == [0, 0], results
+    _went_on_as_the_whole_run(student_dir, tmp_path / "whole", tmp_path / "again", tmp_path / "ck" / "step-2")
+
+
+def test_sharded_trainers_kept_in_bf16_go_on_from_their_checkpoint(files, kept_bf16, tmp_path):
+    """opd on a student and a teacher kept in bf16, two trainer ranks and a writer: started again from their checkpoint
+    on the steps already written, the trainers end with the unbroken run's student."""
+    teacher_dir, student_dir, _ = kept_bf16
+    shared = dict(compute="bf16", steps=4, refresh=2, eval_every=2, writer=0, writers=1, wait_minutes=1.0, lag=0, prune=False,
+                  recompute=0, prompts_per_step=4, samples=4, pass_rows=4, eval_prompts=2, eval_samples=2,
+                  lr_vq=["%s=%g" % kv for kv in RATES.items()])
+    trainer = dict(shared, teacher=None, mesh=True, checkpoint_every=2)
+    whole = vars(_args(files, tmp_path / "whole.jsonl", "opd", student=str(student_dir), rollouts=str(tmp_path / "steps"),
+                       checkpoint=str(tmp_path / "ck"), save=str(tmp_path / "whole"), **trainer))
+    writer = subprocess.Popen(_process("policy", vars(_args(files, tmp_path / "writer.jsonl", "opd", write=True, student=str(student_dir),
+                                                            teacher=str(teacher_dir), rollouts=str(tmp_path / "steps"), **shared))),
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        results = testing.ranks(_process("policy", whole), 2)
+        assert [code for code, _, _ in results] == [0, 0], results
+        code = writer.wait(timeout=180)
+    finally:
+        writer.kill()
+        _, err = writer.communicate()
+    assert code == 0, err[-4000:]
+    shutil.copytree(tmp_path / "steps", tmp_path / "again-steps")
+    shutil.rmtree(policy.version_folder(tmp_path / "again-steps", 4))  # published after the checkpoint
+    again = vars(_args(files, tmp_path / "again.jsonl", "opd", student=None, rollouts=str(tmp_path / "again-steps"),
+                       resume=str(tmp_path / "ck" / "step-2"), checkpoint=str(tmp_path / "again-ck"),
+                       save=str(tmp_path / "again"), **trainer))
+    results = testing.ranks(_process("policy", again), 2)
+    assert [code for code, _, _ in results] == [0, 0], results
+    _went_on_as_the_whole_run(student_dir, tmp_path / "whole", tmp_path / "again", tmp_path / "ck" / "step-2")
+
+
+def test_a_student_kept_in_bf16_is_refused_under_an_fp32_compute_before_the_run_claims_its_folder(files, kept_bf16, tmp_path):
+    """--compute defaults to fp32, where a bf16 weight meets fp32 activations and the first forward fails: with
+    --rollouts that was the writer's, after the trainer had claimed the folder and begun to wait for it. Both stages
+    refuse at load and name the option. A student in masters runs under either compute (the tests above)."""
+    teacher_dir, student_dir, _ = kept_bf16
+    chat, folder = _chat_rows(tmp_path, teacher_dir), tmp_path / "steps"
+    shared = dict(student=str(student_dir), rollouts=str(folder), refresh=1, writer=0, writers=1, wait_minutes=0.01, lag=0,
+                  prune=False, recompute=0)
+    with pytest.raises(ValueError, match="kept in bfloat16.*--compute bf16"):
+        policy.train(_args(files, tmp_path / "opd.jsonl", "opd", teacher=None, **shared))
+    assert not folder.exists()
+    with pytest.raises(ValueError, match="kept in bfloat16.*--compute bf16"):
+        sft.train(argparse.Namespace(**_sft_args(tmp_path / "sft.jsonl", student=str(student_dir), **{**chat, "compute": "fp32"})))
+    assert distill.run_precision("bf16", "fp32") == "fp32" and distill.run_precision("bf16", "bf16", torch.bfloat16) == "bf16"
+
+
+def test_the_offsets_probe_reads_a_two_bit_student_whose_base_is_kept_in_bf16(files, tmp_path, capsys):
+    """`w2_pilot probe-offsets` loads its student as saved: a two-bit student in masters, everything else outside the
+    fp32 islands kept in bf16, is measured under its own contract. Before, the default load refused it."""
+    from kilearn.cli import w2_pilot
+
+    rows = torch.randint(0, 255, (32, 17), generator=torch.Generator().manual_seed(7))
+    save_file({"input_ids": rows.int()}, str(tmp_path / "rows"))
+    distill.take_targets(files["teacher"], tmp_path / "rows", tmp_path / "targets", k=8)
+    two_bit_start(files["teacher"], tmp_path / "start", tables=True, offset_bits=4, offset_start="fit")
+    model, manifest = ck.load(tmp_path / "start")
+    islands = kp._island_parameters(model, "bf16")
+    masters = {*w2.latent_names(model), *(n for n, _ in model.named_parameters() if ".w2_" in n)}
+    for name, p in model.named_parameters():
+        if name not in masters and id(p) not in islands:
+            p.data = p.data.to(torch.bfloat16)
+    model.requires_grad_(False)
+    kp.hold_base(model, torch.bfloat16)
+    ck.save(model, tmp_path / "student", precision="w2m4-h32-v4-bf16", parent=manifest["lineage"]["parent"])
+    with pytest.raises(km.StrictLoadError):
+        ck.load(tmp_path / "student")
+    w2_pilot.main(["probe-offsets", "--student", str(tmp_path / "student"), "--teacher", str(files["teacher"]),
+                   "--rows", str(tmp_path / "rows"), "--targets", str(tmp_path / "targets"), "--k", "2", "--batch-rows", "4"])
+    assert json.loads(capsys.readouterr().out)["by_kind"]["down_proj"]["groups"] > 0

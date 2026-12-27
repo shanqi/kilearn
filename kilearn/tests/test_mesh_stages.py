@@ -24,7 +24,7 @@ from kilearn import w2
 from kilearn.w2 import distill
 from kilearn.w2 import policy
 from kilearn.w2 import sft
-from kilearn.testing import policy_command, tiny_config, two_bit_start
+from kilearn.testing import tiny_config, two_bit_start
 
 pytestmark = pytest.mark.t0
 
@@ -286,6 +286,15 @@ def _policy(files, stage, log, **changes):
     return {**values, **changes}
 
 
+def _command(values, *switches):
+    out = [sys.executable, "-m", "kilearn.cli.w2_policy", values["stage"], *switches]
+    for name, value in values.items():
+        if name == "stage" or value is None or value is False:
+            continue
+        out += [f"--{name.replace('_', '-')}"] + ([] if value is True else [str(v) for v in value] if isinstance(value, list) else [str(value)])
+    return out
+
+
 def test_a_steps_written_rows_come_back_from_their_file_as_they_were(written, tmp_path):
     """What a writer stores is what a trainer reads: every group's rows, mask, record and advantages, and the
     teacher's targets with an anchor, to the bit; and the file's record of the step and of what was seen."""
@@ -333,7 +342,7 @@ def test_writers_and_sharded_trainers_are_the_one_process_stage(written, tmp_pat
     def with_writer(name, trainers):
         folder = tmp_path / name
         shared = dict(rollouts=str(folder), **extra)
-        writer = subprocess.Popen(policy_command(_policy(written, stage, tmp_path / f"{name}-writer.jsonl", write=True, **shared)),
+        writer = subprocess.Popen(_command(_policy(written, stage, tmp_path / f"{name}-writer.jsonl", write=True, **shared)),
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
             values = _policy(written, stage, tmp_path / f"{name}.jsonl", save=str(tmp_path / f"{name}-student"), **shared)
@@ -344,7 +353,7 @@ def test_writers_and_sharded_trainers_are_the_one_process_stage(written, tmp_pat
                 # The sharded trainers of the plain case also recompute their layers in the backward pass: the
                 # same gradients, so they are held to the same one-process stage, which does not.
                 more = {"recompute": 1} if stage == "opd" and not extra else {}
-                results = testing.ranks(policy_command({**values, "mesh": True, **more}), trainers)
+                results = testing.ranks(_command({**values, "mesh": True, **more}), trainers)
                 assert [code for code, _, _ in results] == [0] * trainers, results
                 began = json.loads((tmp_path / f"{name}.jsonl").read_text(encoding="utf-8").splitlines()[0])
                 assert (began["layers_recomputed"] > 0) == bool(more)  # the option did what its name says
@@ -428,7 +437,7 @@ def test_a_slower_refresh_trains_on_rows_an_older_version_wrote_and_says_which(w
     no longer the one-process run, and is not held to it. Two writers share the steps (even, odd)."""
     folder = tmp_path / "shared"
     shared = dict(rollouts=str(folder), refresh=2, writers=2)
-    writers = [subprocess.Popen(policy_command(_policy(written, "opd", tmp_path / f"writer-{w}.jsonl", write=True, writer=w, **shared)),
+    writers = [subprocess.Popen(_command(_policy(written, "opd", tmp_path / f"writer-{w}.jsonl", write=True, writer=w, **shared)),
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for w in range(2)]
     try:
         records = policy.train(argparse.Namespace(**{**_policy(written, "opd", tmp_path / "t.jsonl", **shared), "teacher": None}))
@@ -457,12 +466,12 @@ def test_a_slower_refresh_trains_on_rows_an_older_version_wrote_and_says_which(w
     # The same run with two sharded trainer ranks: which version writes a step is fixed by the step's number, so the
     # files are the same files and the students agree as sharded and one-process runs do.
     other = dict(shared, rollouts=str(tmp_path / "shared-mesh"))
-    writers = [subprocess.Popen(policy_command(_policy(written, "opd", tmp_path / f"mesh-writer-{w}.jsonl", write=True, writer=w, **other)),
+    writers = [subprocess.Popen(_command(_policy(written, "opd", tmp_path / f"mesh-writer-{w}.jsonl", write=True, writer=w, **other)),
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for w in range(2)]
     try:
         values = _policy(written, "opd", tmp_path / "mesh.jsonl", mesh=True, **other)
         del values["teacher"]
-        results = testing.ranks(policy_command(values), RANKS)
+        results = testing.ranks(_command(values), RANKS)
         assert [code for code, _, _ in results] == [0] * RANKS, results
         assert all(w.wait(timeout=180) == 0 for w in writers), [w.stderr.read() for w in writers]
     finally:
@@ -490,7 +499,7 @@ def test_writers_a_round_ahead_do_not_wait_for_the_trainers(written, tmp_path):
     one trainer does."""
     folder = tmp_path / "ahead"
     shared = dict(rollouts=str(folder), refresh=2, writers=2, lag=1)
-    start = lambda name, **where: [subprocess.Popen(policy_command(_policy(written, "opd", tmp_path / f"{name}-{w}.jsonl", write=True, writer=w,
+    start = lambda name, **where: [subprocess.Popen(_command(_policy(written, "opd", tmp_path / f"{name}-{w}.jsonl", write=True, writer=w,
                                                                      **{**shared, **where})),
                                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for w in range(2)]
     # The run's record, as the trainers write it at their start (`_claim`): writers write nothing before it.
@@ -529,7 +538,7 @@ def test_writers_a_round_ahead_do_not_wait_for_the_trainers(written, tmp_path):
     try:
         values = _policy(written, "opd", tmp_path / "mesh.jsonl", mesh=True, **other)
         del values["teacher"]
-        results = testing.ranks(policy_command(values), RANKS)
+        results = testing.ranks(_command(values), RANKS)
         assert [code for code, _, _ in results] == [0] * RANKS, results
         assert all(w.wait(timeout=180) == 0 for w in writers), [w.stderr.read() for w in writers]
     finally:
@@ -571,7 +580,7 @@ def test_published_students_no_round_needs_are_pruned(written, tmp_path):
     writer has read each of them by then, and the last two stay."""
     folder = tmp_path / "pruned"
     shared = dict(rollouts=str(folder), refresh=2)
-    writer = subprocess.Popen(policy_command(_policy(written, "opd", tmp_path / "writer.jsonl", write=True, **shared)),
+    writer = subprocess.Popen(_command(_policy(written, "opd", tmp_path / "writer.jsonl", write=True, **shared)),
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
         policy.train(argparse.Namespace(**{**_policy(written, "opd", tmp_path / "t.jsonl", prune=True, **shared), "teacher": None}))
@@ -601,14 +610,14 @@ def test_a_sharded_on_policy_trainer_goes_on_from_its_checkpoint(written, tmp_pa
     folder = tmp_path / "whole"
     shared = dict(rollouts=str(folder), refresh=2, writers=1, lag=1, steps=8, eval_every=2, **extra)
     again_writer = lambda name, where, **more: subprocess.Popen(
-        policy_command(_policy(written, stage, tmp_path / f"{name}.jsonl", write=True, writer=0, **{**shared, "rollouts": str(where), **more})),
+        _command(_policy(written, stage, tmp_path / f"{name}.jsonl", write=True, writer=0, **{**shared, "rollouts": str(where), **more})),
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     values = _policy(written, stage, tmp_path / "whole.jsonl", mesh=True, checkpoint=str(tmp_path / "ck"), checkpoint_every=4,
                      checkpoints_kept=3, save=str(tmp_path / "whole-save"), **shared)
     del values["teacher"]
     writer = again_writer("writer", folder)
     try:
-        results = testing.ranks(policy_command(values), RANKS)
+        results = testing.ranks(_command(values), RANKS)
         assert [code for code, _, _ in results] == [0] * RANKS, results
         assert writer.wait(timeout=240) == 0, writer.stderr.read()
     finally:
@@ -626,7 +635,7 @@ def test_a_sharded_on_policy_trainer_goes_on_from_its_checkpoint(written, tmp_pa
     resumed = {**values, "rollouts": str(again), "log": str(tmp_path / "again.jsonl"), "checkpoint": str(tmp_path / "again-ck"),
                "resume": str(tmp_path / "again-ck" / "step-4"), "save": str(tmp_path / "again-save")}
     del resumed["student"]
-    results = testing.ranks(policy_command(resumed), RANKS)
+    results = testing.ranks(_command(resumed), RANKS)
     assert [code for code, _, _ in results] == [0] * RANKS, results
     went_on = [json.loads(line) for line in (tmp_path / "again.jsonl").read_text(encoding="utf-8").splitlines()]
     assert [r["step"] for r in went_on if r["event"] == "resume"] == [4]
@@ -645,7 +654,7 @@ def test_a_sharded_on_policy_trainer_goes_on_from_its_checkpoint(written, tmp_pa
     shutil.copytree(folder, kept)
     shutil.rmtree(policy.version_folder(kept, 8))
     shutil.copytree(tmp_path / "ck" / "step-4", tmp_path / "kept-ck" / "step-4")
-    results = testing.ranks(policy_command({**resumed, "rollouts": str(kept), "log": str(tmp_path / "kept.jsonl"), "checkpoint": str(tmp_path / "kept-ck"),
+    results = testing.ranks(_command({**resumed, "rollouts": str(kept), "log": str(tmp_path / "kept.jsonl"), "checkpoint": str(tmp_path / "kept-ck"),
                                       "resume": str(tmp_path / "kept-ck" / "step-4"), "save": str(tmp_path / "kept-save")}), RANKS)
     assert [code for code, _, _ in results] == [0] * RANKS, results
     said = [json.loads(line) for line in (tmp_path / "kept.jsonl").read_text(encoding="utf-8").splitlines()]
@@ -661,7 +670,7 @@ def test_a_sharded_on_policy_trainer_goes_on_from_its_checkpoint(written, tmp_pa
         writer.kill()
     assert before == {step: policy.step_file(again, step).stat().st_mtime_ns for step in range(8)}
     assert not [r for r in map(json.loads, (tmp_path / "writer-again.jsonl").read_text(encoding="utf-8").splitlines()) if r["event"] == "written"]
-    results = testing.ranks(policy_command({**resumed, "seed": 1, "log": str(tmp_path / "x.jsonl"), "save": str(tmp_path / "x-save")}), RANKS)
+    results = testing.ranks(_command({**resumed, "seed": 1, "log": str(tmp_path / "x.jsonl"), "save": str(tmp_path / "x-save")}), RANKS)
     assert all(code != 0 and "written by a run with other settings" in err for code, _, err in results), results
 
 
@@ -673,12 +682,12 @@ def test_passes_the_ranks_cannot_share_are_refused_before_a_step_is_written(writ
     shared = tmp_path / "shared"
     odd = _policy(written, "opd", tmp_path / "odd.jsonl", rollouts=str(shared), prompts_per_step=3, pass_rows=4, mesh=True,
                   teacher=None, wait_minutes=0.02)
-    results = testing.ranks(policy_command(odd), RANKS)
+    results = testing.ranks(_command(odd), RANKS)
     assert all(code != 0 for code, _, _ in results)
     assert all("3 passes of at most 4 rows, which 2 ranks cannot share equally" in err for _, _, err in results), results
     assert not list(shared.glob("step-*"))
     even = {**odd, "pass_rows": 8, "log": str(tmp_path / "even.jsonl")}
-    results = testing.ranks(policy_command(even), RANKS)
+    results = testing.ranks(_command(even), RANKS)
     assert all(code != 0 and "no written step" in err for code, _, err in results), results
 
 
@@ -766,7 +775,7 @@ def test_the_writer_reads_the_last_version_when_the_steps_are_not_whole_rounds(w
     last too, so the trained student's own held-out reading is taken."""
     folder = tmp_path / "shared"
     shared = dict(rollouts=str(folder), refresh=2, steps=5)
-    writer = subprocess.Popen(policy_command(_policy(written, "opd", tmp_path / "writer.jsonl", write=True, **shared)),
+    writer = subprocess.Popen(_command(_policy(written, "opd", tmp_path / "writer.jsonl", write=True, **shared)),
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
         records = policy.train(argparse.Namespace(**{**_policy(written, "opd", tmp_path / "t.jsonl", **shared), "teacher": None}))

@@ -1325,7 +1325,7 @@ def write(args, reward: Reward | None = None) -> list[dict]:
                 raise ValueError(f"version {version} is not a quantized student: no two-bit linears, no frozen codes")
         if parent != teacher_manifest["digest"]:
             raise ValueError(f"version {version} is not a student of the teacher {teacher_manifest['digest'][:12]}")
-        precision, loaded = distill.run_precision(saved, args.compute), version
+        precision, loaded = distill.run_precision(saved, args.compute, kp.base_dtype(model)), version
         model.to(args.device)
         # A writer never trains: see there.
         freed = hold_for_good(model, kp.contract(precision).compute, rotation=getattr(args, "hold_rotation", False),
@@ -1477,7 +1477,8 @@ def _train(args, reward: Reward | None, opened: contextlib.ExitStack) -> list[di
             raise ValueError("a run starts from --student, or goes on from --resume")
         model, manifest = ck.load_as_saved(args.student)
         saved, (parent, held_on) = manifest["precision"], distill.quantized_start(args.student, manifest)
-        precision = distill.run_precision(saved, args.compute)  # the same weights on the same grids; the run's compute dtype
+        # The same weights on the same grids; the run's compute dtype.
+        precision = distill.run_precision(saved, args.compute, kp.base_dtype(model))
     # As the pilot's: each decoder layer keeps only its input and makes its activations again in the backward pass,
     # so a trainer's pass holds many more written rows. The same gradients; one more forward of those layers a step.
     recomputed = km.recompute_layers(model, args.recompute) if getattr(args, "recompute", 0) else 0
@@ -1631,6 +1632,13 @@ def _train(args, reward: Reward | None, opened: contextlib.ExitStack) -> list[di
         written = resume["written"]
         emit({"event": "resume", "precision": precision, "step": first, "from": str(args.resume)})
 
+    def recorded(step: int) -> dict:
+        """What the gathered model is read back by (`distill.read_gathered`), in a checkpoint and in a version."""
+        return {"precision": precision, "step": step, "trainable": list(params.names), "parent": parent,
+                "sites": sorted(sites), "config": model.config.to_dict(), "sign_latents": False,
+                "rotation": args.rotation if w2.angle_names(model) else None, "frozen_codes": held_on,
+                "held_dtypes": vq.held_dtypes(model) if held_on else None}
+
     def checkpoint(step: int) -> None:
         """The run as it stands before step `step`, a round's first, to go on from (`--resume`): the gathered model,
         each rank's part of the optimizer beside it, and what a resumed run must match. Written beside its place
@@ -1646,12 +1654,8 @@ def _train(args, reward: Reward | None, opened: contextlib.ExitStack) -> list[di
         part.mkdir(parents=True, exist_ok=True)
         path = part / distill.shards_file(kmesh.rank(mesh))
         torch.save(kmesh.optimizer_shards(optimizer), path)
-        record = {"precision": precision, "step": step, "trainable": list(params.names), "parent": parent,
-                  "sites": sorted(sites), "config": model.config.to_dict(), "sign_latents": False,
-                  "rotation": args.rotation if w2.angle_names(model) else None, "frozen_codes": held_on,
-                  "held_dtypes": vq.held_dtypes(model) if held_on else None,
-                  "stage": args.stage, "settings": json.loads(json.dumps(settings)), "start": {"student": manifest["digest"]},
-                  "ranks": ranks, "written": written, "optimizers": kmesh.gather(mf.file_entry(path), mesh)}
+        record = {**recorded(step), "stage": args.stage, "settings": json.loads(json.dumps(settings)),
+                  "start": {"student": manifest["digest"]}, "ranks": ranks, "written": written, "optimizers": kmesh.gather(mf.file_entry(path), mesh)}
         if lead:
             distill.write_gathered(part, state, record)
             part.rename(target)
@@ -1674,18 +1678,14 @@ def _train(args, reward: Reward | None, opened: contextlib.ExitStack) -> list[di
     def publish(step: int, folder: Path) -> None:
         """The student as it is before step `step`, gathered, for the writers (and, at the end, as the run's result
         for `w2_pilot assemble`). Nothing is written over."""
-        recorded = {"precision": precision, "step": step, "trainable": list(params.names), "parent": parent,
-                    "sites": sorted(sites), "config": model.config.to_dict(), "sign_latents": False,
-                    "rotation": args.rotation if w2.angle_names(model) else None, "frozen_codes": held_on,
-                    "held_dtypes": vq.held_dtypes(model) if held_on else None}
         if mesh is not None:
             let_cache_go()
-            distill.gather_student(model, stored, mesh, folder, recorded)
+            distill.gather_student(model, stored, mesh, folder, recorded(step))
             return
         if folder.exists():
             raise FileExistsError(f"{folder} exists: a run does not write over a gathered model")
         state, part = model.state_dict(), distill.part_folder(folder)
-        distill.write_gathered(part, {name: state[name].detach().cpu().clone() for name in stored}, recorded)
+        distill.write_gathered(part, {name: state[name].detach().cpu().clone() for name in stored}, recorded(step))
         part.rename(folder)
 
     # The offsets' window, in steps: their rate is 0 until --offset-from, then rises over --offset-warmup to

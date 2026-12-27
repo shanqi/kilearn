@@ -176,11 +176,16 @@ def quantized_start(artifact: str | Path, manifest: Mapping) -> tuple[str, dict 
     return parent, None if sites is None else sites.to_record()
 
 
-def run_precision(saved: str, compute: str) -> str:
+def run_precision(saved: str, compute: str, base: torch.dtype | None = None) -> str:
     """The contract a stage runs a student under, from the one it was saved under and the run's compute dtype ("fp32"
     or "bf16"). A two-bit student: its sibling (`params.sibling`), the same grids computing in that dtype. A student
     held on frozen-code grids alone, saved under a plain contract: `fp32`, or for bf16 the saved contract where it
-    computes in bf16 already (`bf16`, `bf16-narrow`), else `bf16`; its grids decode the same under each."""
+    computes in bf16 already (`bf16`, `bf16-narrow`), else `bf16`; its grids decode the same under each. `base`: the
+    dtype the student's base is kept in (`params.base_dtype`). One below fp32 is refused under an fp32 compute, where
+    its first forward would multiply it by fp32 activations: here a run has claimed nothing yet."""
+    if compute == "fp32" and base not in (None, torch.float32):
+        raise ValueError(f"the student's base is kept in {str(base).removeprefix('torch.')}, which a run computing in fp32 "
+                         "cannot multiply by: give --compute bf16")
     spec = kp.contract(saved)
     if spec.w2 is not None:
         return kp.sibling(saved, compute)

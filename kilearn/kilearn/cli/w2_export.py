@@ -80,7 +80,7 @@ def _student(student: str | Path):
         digest = mf.sha256_bytes((Path(student) / distill.GATHERED_FILE).read_bytes())
         return model, {"precision": meta["precision"], "digest": digest,
                        "lineage": {"parent": meta["parent"], "step": meta.get("step") or 0}}
-    return ck.load_as_saved(student)
+    return ck.load(student)
 
 
 def write_served(model, out: str | Path, dtype: str, tokenizer: str | Path | None) -> dict:

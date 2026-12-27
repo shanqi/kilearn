@@ -266,7 +266,8 @@ def train(args) -> list[dict]:
             raise ValueError("a run starts from --student, or goes on from --resume")
         model, manifest = ck.load_as_saved(args.student)
         saved, (parent, held_on) = manifest["precision"], distill.quantized_start(args.student, manifest)
-        precision = distill.run_precision(saved, args.compute)  # the same weights on the same grids; the run's compute dtype
+        # The same weights on the same grids; the run's compute dtype.
+        precision = distill.run_precision(saved, args.compute, kp.base_dtype(model))
         start = {"teacher_digest": parent, "student": manifest["digest"]}
         if getattr(args, "recompute", 0):
             # As the pilot's: each decoder layer keeps only its input and makes its activations again in the backward

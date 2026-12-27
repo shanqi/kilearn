@@ -254,32 +254,32 @@ def _frozen_code_sites(model: nn.Module, record: Mapping[str, Any] | None) -> vq
     return sites
 
 
-def read_held_dtypes(artifact_dir: str | Path, manifest: Mapping) -> dict | None:
-    """Each held parameter's dtype as the artifact records it, or None for one that records none (saved before the
-    record existed, or holding nothing), for a manifest the caller has verified; the bytes are checked first."""
-    if HELD_DTYPES_FILE not in manifest["files"]:
+def read_declared(artifact_dir: str | Path, manifest: Mapping, name: str) -> Any:
+    """A JSON file the artifact declares, or None when it declares none of that name, for a manifest the caller has
+    verified: the bytes are checked against the manifest before they are parsed."""
+    if name not in manifest["files"]:
         return None
-    payload = (Path(artifact_dir) / HELD_DTYPES_FILE).read_bytes()
-    if {"sha256": mf.sha256_bytes(payload), "bytes": len(payload)} != manifest["files"][HELD_DTYPES_FILE]:
-        raise ValueError(f"artifact file content mismatch before parsing: {HELD_DTYPES_FILE}")
+    payload = (Path(artifact_dir) / name).read_bytes()
+    if {"sha256": mf.sha256_bytes(payload), "bytes": len(payload)} != manifest["files"][name]:
+        raise ValueError(f"artifact file content mismatch before parsing: {name}")
     return json.loads(payload.decode("utf-8"))
 
 
 def as_stored(model: nn.Module, tensors: Mapping[str, torch.Tensor], held: Mapping[str, str] | None) -> None:
     """Before a strict load in the stored dtypes: each of the model's tensors that `tensors` holds takes that tensor's
     dtype (an empty tensor the load fills, so nothing is converted), and each held parameter the dtype `held` records
-    (`vq.hold_in`). A model holding parameters on frozen-code grids with no record of their dtypes is refused: built
-    in one dtype, a held parameter inside an fp32 island would decode to the wrong one."""
+    (`vq.hold_in`). Without a record (an artifact saved before there was one) each stays in the dtype the model was
+    built in, as it was held; but an fp32 island's in a model built below fp32 was not, and is refused."""
     owners = {**dict(model.named_buffers()), **dict(model.named_parameters())}
     for name, t in tensors.items():
         owner = owners.get(name)
         if owner is not None and t.is_floating_point() and owner.dtype != t.dtype:
             owner.data = torch.empty(owner.shape, dtype=t.dtype)  # the strict load fills it: nothing is converted
-    if vq.frozen(model):
-        if held is None:
-            raise ValueError("a model held on frozen-code grids loads in its stored dtypes only with a record of each "
-                             "held parameter's dtype (vq.held_dtypes); this one carries none")
+    if held is not None:
         vq.hold_in(model, held)
+    elif set(vq.held_dtypes(model).values()) - {"float32"} and (inside := vq.in_islands(model, "bf16")):
+        raise ValueError(f"{sorted(inside)[0]} is held inside an fp32 island of a model kept below fp32: it loads only "
+                         "with a record of each held parameter's dtype (vq.held_dtypes), and this one carries none")
 
 
 def stored_as_masters(precision: str, tensors: Mapping[str, Mapping]) -> bool:
@@ -301,14 +301,10 @@ def load_as_saved(artifact_dir: str | Path, *, device: str | torch.device | None
 
 def read_frozen_codes(artifact_dir: str | Path, manifest: Mapping) -> vq.SiteMap | None:
     """The site map an artifact carries, or None when it carries none, for a manifest the caller has verified. The
-    bytes are checked against the manifest before they are parsed, and the record against this code's site classes
-    (vq.SiteMap.from_record): one written by code whose formats were described otherwise is refused."""
-    if FROZEN_CODES_FILE not in manifest["files"]:
-        return None
-    payload = (Path(artifact_dir) / FROZEN_CODES_FILE).read_bytes()
-    if {"sha256": mf.sha256_bytes(payload), "bytes": len(payload)} != manifest["files"][FROZEN_CODES_FILE]:
-        raise ValueError(f"artifact file content mismatch before parsing: {FROZEN_CODES_FILE}")
-    return vq.SiteMap.from_record(json.loads(payload.decode("utf-8")))
+    record is checked against this code's site classes (vq.SiteMap.from_record): one written by code whose formats
+    were described otherwise is refused."""
+    record = read_declared(artifact_dir, manifest, FROZEN_CODES_FILE)
+    return None if record is None else vq.SiteMap.from_record(record)
 
 
 def _codec_identity(codec: Mapping[str, str] | None) -> dict[str, str | None]:
@@ -366,7 +362,7 @@ def verify(artifact_dir: str | Path, *, mode: str = "full") -> dict:
 
 
 # The dtypes a config.json names as the one its model was built in.
-_BUILD_DTYPES = {"float32": torch.float32, "bfloat16": torch.bfloat16, "float16": torch.float16}
+_BUILD_DTYPES = vq._DTYPES
 
 
 def _build_dtype(config: Mapping) -> torch.dtype:
@@ -454,7 +450,7 @@ def load(artifact_dir: str | Path, *, stored_dtypes: bool = False,
     if held is not None:
         vq.install(model, held, fit=False)
     if stored_dtypes:
-        as_stored(model, tensors, read_held_dtypes(artifact_dir, manifest))
+        as_stored(model, tensors, read_declared(artifact_dir, manifest, HELD_DTYPES_FILE))
     if device is None:
         km.load_state_strict(model, tensors)
     else:
