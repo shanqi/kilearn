@@ -51,7 +51,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from types import MethodType
-from typing import Callable, Sequence
+from typing import Callable, Collection, Sequence
 
 import torch
 from safetensors import safe_open
@@ -213,7 +213,7 @@ def of_kind(batch: ks.Batch, written: bool) -> ks.Batch:
 
 
 @contextlib.contextmanager
-def held_weights(model: nn.Module, dtype: torch.dtype | None = None):
+def held_weights(model: nn.Module, dtype: torch.dtype | None = None, *, islands: Collection[str] = ()):
     """While a continuation is written the weights do not change: each two-bit linear's hard weight is made once
     and held, where its forward would make it again from the master at every token — on a model of billions of
     weights, the whole model's rounding once a token. The output head on a grid is held too (a grid embedding is
@@ -221,7 +221,8 @@ def held_weights(model: nn.Module, dtype: torch.dtype | None = None):
     the contract computes below the master's (the forward's own cast, made once), so the tokens and their
     log-probabilities are the ones the plain forward gives. Let go when the block ends. A linear whose weight
     is held already, for longer than this block (`hold_for_good`, a writer's), is left as it is. A parameter on a
-    frozen-code grid is decoded once and held alike (`vq.hold_decoded`)."""
+    frozen-code grid is decoded once and held alike (`vq.hold_decoded`), those `islands` names (`vq.in_islands`) in
+    their layer's own dtype."""
     mine = []
     try:
         for module in _sites(model):
@@ -234,7 +235,7 @@ def held_weights(model: nn.Module, dtype: torch.dtype | None = None):
             module.fast_weight = lambda *_, held=held, **__: held
             mine.append(module)
         # Parameters on frozen-code grids (`vq`): each decoded once, where every forward would decode it again.
-        with vq.hold_decoded(model, dtype):
+        with vq.hold_decoded(model, dtype, islands=islands):
             yield
     finally:
         for module in mine:
@@ -247,7 +248,7 @@ def _sites(model: nn.Module) -> list:
 
 @torch.no_grad()
 def hold_for_good(model: nn.Module, dtype: torch.dtype | None = None, *, rotation: bool = False,
-                  product: str = "fp32") -> int:
+                  product: str = "fp32", islands: Collection[str] = ()) -> int:
     """For a model that will never train again in this process (a writer's copy of the student): every two-bit
     linear's weight is made once, as `held_weights` makes it, and held for the model's life, and its master is
     let go. The forward multiplies by the same values as before; what is gone is what they were made from: on a
@@ -259,8 +260,9 @@ def hold_for_good(model: nn.Module, dtype: torch.dtype | None = None, *, rotatio
     position is hundreds of operations in place of tens of thousands. `product`: how that one product is taken
     (`w2.hold_rotation`; anything but "fp32" is a reader's choice that rounds what it turns).
 
-    A parameter on a frozen-code grid (`vq`) is decoded once and held for good too (`vq.keep_decoded`); nothing of
-    it is let go, as its codes and trained parts are small beside the decoded weight."""
+    A parameter on a frozen-code grid (`vq`) is decoded once and held for good too (`vq.keep_decoded`, those
+    `islands` names in their layer's own dtype); nothing of it is let go, as its codes and trained parts are small
+    beside the decoded weight."""
     if product != "fp32" and not rotation:
         raise ValueError("a rotation product is a held rotation's: hold the rotation (rotation=True)")
     if rotation:
@@ -273,7 +275,7 @@ def hold_for_good(model: nn.Module, dtype: torch.dtype | None = None, *, rotatio
         module.fast_weight = lambda *_, held=held, **__: held
         freed += module.weight.numel() * module.weight.element_size()
         module.weight.data = torch.empty(0, dtype=module.weight.dtype, device=module.weight.device)
-    vq.keep_decoded(model, dtype)  # frozen-code grids: decoded once and held; their small codes and parts stay
+    vq.keep_decoded(model, dtype, islands=islands)  # frozen-code grids: decoded once and held; their small codes and parts stay
     return freed
 
 
@@ -412,7 +414,7 @@ def sample_groups(model: nn.Module, prompts: Sequence[torch.Tensor], rows: int, 
         drawn, record = [], []
         ended = torch.zeros(len(start), dtype=torch.bool, device=device)
         halted = torch.full((len(start),), max_new_tokens, dtype=torch.long, device=device)  # tokens a row keeps
-        with held_weights(model, kp.contract(precision).compute), kp.compute(
+        with held_weights(model, kp.contract(precision).compute, islands=vq.in_islands(model, precision)), kp.compute(
                 precision, model, onboard.fp32_modules(model, precision), onboard.lowered(model, precision)):
             # The prompt's forward needs the next token's logits only: the output layer is handed the last position.
             # Over every position they are rows x positions x vocabulary, which for a prompt of thousands of
@@ -1251,7 +1253,7 @@ def write(args, reward: Reward | None = None) -> list[dict]:
         raise ValueError("a writer needs the teacher and the folder the steps are written into (--teacher, --rollouts)")
     if not 0 <= args.writer < args.writers:
         raise ValueError(f"writer {args.writer} of {args.writers}")
-    teacher, teacher_manifest = ck.load(args.teacher)
+    teacher, teacher_manifest = ck.load_as_saved(args.teacher)
     teacher_precision = teacher_manifest["precision"]
     teacher.to(args.teacher_device or args.device)
     for p in teacher.parameters():
@@ -1313,7 +1315,7 @@ def write(args, reward: Reward | None = None) -> list[dict]:
         nonlocal model, precision, loaded
         model = None
         if version == 0:
-            model, manifest = ck.load(args.student)
+            model, manifest = ck.load_as_saved(args.student)
             saved, (parent, _) = manifest["precision"], distill.quantized_start(args.student, manifest)
         else:
             _wait_for(version_folder(folder, version) / distill.GATHERED_FILE, args.wait_minutes, "student version")
@@ -1323,11 +1325,11 @@ def write(args, reward: Reward | None = None) -> list[dict]:
                 raise ValueError(f"version {version} is not a quantized student: no two-bit linears, no frozen codes")
         if parent != teacher_manifest["digest"]:
             raise ValueError(f"version {version} is not a student of the teacher {teacher_manifest['digest'][:12]}")
-        precision, loaded = distill.run_precision(saved, args.compute), version
+        precision, loaded = distill.run_precision(saved, args.compute, kp.base_dtype(model)), version
         model.to(args.device)
         # A writer never trains: see there.
         freed = hold_for_good(model, kp.contract(precision).compute, rotation=getattr(args, "hold_rotation", False),
-                              product=getattr(args, "rotation_product", "fp32"))
+                              product=getattr(args, "rotation_product", "fp32"), islands=vq.in_islands(model, precision))
         decode_in_graphs(model, bool(getattr(args, "decode_graphs", False)))
         if torch.device(args.device).type == "cuda":
             torch.cuda.empty_cache()
@@ -1473,15 +1475,16 @@ def _train(args, reward: Reward | None, opened: contextlib.ExitStack) -> list[di
     else:
         if args.student is None:
             raise ValueError("a run starts from --student, or goes on from --resume")
-        model, manifest = ck.load(args.student)
+        model, manifest = ck.load_as_saved(args.student)
         saved, (parent, held_on) = manifest["precision"], distill.quantized_start(args.student, manifest)
-        precision = distill.run_precision(saved, args.compute)  # the same weights on the same grids; the run's compute dtype
+        # The same weights on the same grids; the run's compute dtype.
+        precision = distill.run_precision(saved, args.compute, kp.base_dtype(model))
     # As the pilot's: each decoder layer keeps only its input and makes its activations again in the backward pass,
     # so a trainer's pass holds many more written rows. The same gradients; one more forward of those layers a step.
     recomputed = km.recompute_layers(model, args.recompute) if getattr(args, "recompute", 0) else 0
     teacher = teacher_precision = None
     if rollouts_dir is None:
-        teacher, teacher_manifest = ck.load(args.teacher)
+        teacher, teacher_manifest = ck.load_as_saved(args.teacher)
         teacher_precision = teacher_manifest["precision"]
         if teacher_manifest["digest"] != parent:
             raise ValueError(f"the student's teacher is {parent[:12]}; {args.teacher} is {teacher_manifest['digest'][:12]}")
@@ -1629,6 +1632,13 @@ def _train(args, reward: Reward | None, opened: contextlib.ExitStack) -> list[di
         written = resume["written"]
         emit({"event": "resume", "precision": precision, "step": first, "from": str(args.resume)})
 
+    def recorded(step: int) -> dict:
+        """What the gathered model is read back by (`distill.read_gathered`), in a checkpoint and in a version."""
+        return {"precision": precision, "step": step, "trainable": list(params.names), "parent": parent,
+                "sites": sorted(sites), "config": model.config.to_dict(), "sign_latents": False,
+                "rotation": args.rotation if w2.angle_names(model) else None, "frozen_codes": held_on,
+                "held_dtypes": vq.held_dtypes(model) if held_on else None}
+
     def checkpoint(step: int) -> None:
         """The run as it stands before step `step`, a round's first, to go on from (`--resume`): the gathered model,
         each rank's part of the optimizer beside it, and what a resumed run must match. Written beside its place
@@ -1644,11 +1654,8 @@ def _train(args, reward: Reward | None, opened: contextlib.ExitStack) -> list[di
         part.mkdir(parents=True, exist_ok=True)
         path = part / distill.shards_file(kmesh.rank(mesh))
         torch.save(kmesh.optimizer_shards(optimizer), path)
-        record = {"precision": precision, "step": step, "trainable": list(params.names), "parent": parent,
-                  "sites": sorted(sites), "config": model.config.to_dict(), "sign_latents": False,
-                  "rotation": args.rotation if w2.angle_names(model) else None, "frozen_codes": held_on,
-                  "stage": args.stage, "settings": json.loads(json.dumps(settings)), "start": {"student": manifest["digest"]},
-                  "ranks": ranks, "written": written, "optimizers": kmesh.gather(mf.file_entry(path), mesh)}
+        record = {**recorded(step), "stage": args.stage, "settings": json.loads(json.dumps(settings)),
+                  "start": {"student": manifest["digest"]}, "ranks": ranks, "written": written, "optimizers": kmesh.gather(mf.file_entry(path), mesh)}
         if lead:
             distill.write_gathered(part, state, record)
             part.rename(target)
@@ -1671,17 +1678,14 @@ def _train(args, reward: Reward | None, opened: contextlib.ExitStack) -> list[di
     def publish(step: int, folder: Path) -> None:
         """The student as it is before step `step`, gathered, for the writers (and, at the end, as the run's result
         for `w2_pilot assemble`). Nothing is written over."""
-        recorded = {"precision": precision, "step": step, "trainable": list(params.names), "parent": parent,
-                    "sites": sorted(sites), "config": model.config.to_dict(), "sign_latents": False,
-                    "rotation": args.rotation if w2.angle_names(model) else None, "frozen_codes": held_on}
         if mesh is not None:
             let_cache_go()
-            distill.gather_student(model, stored, mesh, folder, recorded)
+            distill.gather_student(model, stored, mesh, folder, recorded(step))
             return
         if folder.exists():
             raise FileExistsError(f"{folder} exists: a run does not write over a gathered model")
         state, part = model.state_dict(), distill.part_folder(folder)
-        distill.write_gathered(part, {name: state[name].detach().cpu().clone() for name in stored}, recorded)
+        distill.write_gathered(part, {name: state[name].detach().cpu().clone() for name in stored}, recorded(step))
         part.rename(folder)
 
     # The offsets' window, in steps: their rate is 0 until --offset-from, then rises over --offset-warmup to

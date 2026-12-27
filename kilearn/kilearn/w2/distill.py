@@ -102,7 +102,8 @@ def gather_student(model: nn.Module, stored: tuple[str, ...], mesh, folder: str 
 
 
 def read_gathered(gathered: str | Path, *, unrecorded: bool = False) -> tuple[nn.Module, dict]:
-    """The model a sharded run gathered, whole in its master dtype, and the run's record of it: the two-bit graph
+    """The model a sharded run gathered, whole in its master dtype (or in the dtypes it was gathered in, for a run
+    whose student was loaded in its stored dtypes), and the run's record of it: the two-bit graph
     and the frozen-code grids (`frozen_codes`, a site map) rebuilt from the record, the tensors checked against their recorded entries, a strict load. A record without the
     entries (the first sharded runs', written before records carried them) is refused unless `unrecorded` is asked
     for by name (`assemble --unrecorded`): its tensors cannot be checked, and an unchecked load is never a default."""
@@ -117,7 +118,11 @@ def read_gathered(gathered: str | Path, *, unrecorded: bool = False) -> tuple[nn
         if mismatches:
             raise km.StrictLoadError(mismatches)
     contract = kp.contract(meta["precision"])
-    model = km.build(meta["config"], dtype=contract.master, init=False)
+    # A run whose student was loaded in its stored dtypes (a base kept in bf16, `checkpoint.load_as_saved`) gathers
+    # those dtypes: the model is built in its config's and each tensor takes its own, as that load does.
+    stored = "tensors" in meta and not ck.stored_as_masters(meta["precision"], meta["tensors"])
+    build = ck._build_dtype(meta["config"]) if stored else contract.master
+    model = km.build(meta["config"], dtype=build, init=False)
     if contract.tables is not None:  # as checkpoint.load: the vocabulary tables first
         w2.rebuild_tables(model, *onboard.tables(model, meta["precision"]), contract.tables)
     if meta["sites"]:
@@ -129,7 +134,12 @@ def read_gathered(gathered: str | Path, *, unrecorded: bool = False) -> tuple[nn
     # Its rotations: the angles an earlier stage stored on its linears, and those this run was training, in the
     # reading their names say. Both are among the tensors, as in a checkpoint (`checkpoint.load`).
     w2.rebuild_rotation(model, tensors)
+    if stored:
+        ck.as_stored(model, tensors, meta.get("held_dtypes"))
     km.load_state_strict(model, tensors)
+    if stored and build != contract.master:
+        kp.hold_base(model, build)
+        model.requires_grad_(False)
     return model, meta
 
 
@@ -166,11 +176,16 @@ def quantized_start(artifact: str | Path, manifest: Mapping) -> tuple[str, dict 
     return parent, None if sites is None else sites.to_record()
 
 
-def run_precision(saved: str, compute: str) -> str:
+def run_precision(saved: str, compute: str, base: torch.dtype | None = None) -> str:
     """The contract a stage runs a student under, from the one it was saved under and the run's compute dtype ("fp32"
     or "bf16"). A two-bit student: its sibling (`params.sibling`), the same grids computing in that dtype. A student
     held on frozen-code grids alone, saved under a plain contract: `fp32`, or for bf16 the saved contract where it
-    computes in bf16 already (`bf16`, `bf16-narrow`), else `bf16`; its grids decode the same under each."""
+    computes in bf16 already (`bf16`, `bf16-narrow`), else `bf16`; its grids decode the same under each. `base`: the
+    dtype the student's base is kept in (`params.base_dtype`). One below fp32 is refused under an fp32 compute, where
+    its first forward would multiply it by fp32 activations: here a run has claimed nothing yet."""
+    if compute == "fp32" and base not in (None, torch.float32):
+        raise ValueError(f"the student's base is kept in {str(base).removeprefix('torch.')}, which a run computing in fp32 "
+                         "cannot multiply by: give --compute bf16")
     spec = kp.contract(saved)
     if spec.w2 is not None:
         return kp.sibling(saved, compute)
@@ -239,7 +254,7 @@ def teacher_slice(teacher: ks.Teacher | kt.Stored, index: torch.Tensor, device) 
 def take_targets(teacher_dir: str | Path, rows_path: str | Path, out: str | Path, *, k: int = 128,
                  temperature: float = 1.0, batch_rows: int = 8, device: str = "cpu") -> dict:
     """The teacher's targets for every row, under the teacher artifact's own precision contract."""
-    model, manifest = ck.load(teacher_dir)
+    model, manifest = ck.load_as_saved(teacher_dir)  # a teacher kept in bf16 too
     model.to(device)
     rows = read_rows(rows_path)
     parts = []
