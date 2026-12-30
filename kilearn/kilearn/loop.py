@@ -466,8 +466,26 @@ def start(model: nn.Module, params: kp.Whole, precision: str, optimizer: torch.o
         raise ValueError(f"{len(orphans)} trainable parameters are not in the optimizer, e.g. {orphans[:3]} — "
                          "build the optimizer after params.apply(model)")
     model.train()
+    _no_cudnn_attention()
     return Run(params, precision, certified if packing is None else packing, start_step, quarantined,
                admission=record, contributions=contributions.load(), head_chunk=head_chunk)
+
+
+def _no_cudnn_attention() -> None:
+    """A run never trains through SDPA's cuDNN attention: start() turns it off for the process.
+
+    On a Blackwell GPU (sm100; torch 2.14 with its CUDA 13 cuDNN), cuDNN's backward of a masked attention call gave dq
+    non-finite at a few (position, head) spots of one call, 15 of 7,808 in a Qwen 4 sparse-attention layer, its output
+    and dk and dv finite and its finite dq within 1e-8 of the math backend's; remade on the same inputs and incoming
+    gradient, it gave the same spots again, and the memory-efficient and math backends gave none. SDPA prefers cuDNN for
+    a masked call wherever it can run one, and a step cannot tell a wrong gradient from a right one until one is
+    non-finite and stops the run (clip_and_quarantine), so training leaves the choice to the others: memory-efficient
+    attention, flash where there is no mask, math.
+
+    Process-wide, as SDPA's backend choice is: a context around the step would not reach activation recompute, which
+    runs the forward again in the backward pass after the step's contexts have closed, and on autograd's threads. It
+    changes nothing off CUDA, and forward-only scoring outside a run keeps whatever the process chose."""
+    torch.backends.cuda.enable_cudnn_sdp(False)
 
 
 def step(model: nn.Module, run: Run, micro_batches: Sequence[Batch], signals: Sequence[Signal],
