@@ -517,3 +517,202 @@ def test_a_student_on_frozen_code_grids_trains_its_grids_parts_and_saves_held(fi
     assert final["kl"] == pytest.approx(evals[-1]["held_out"]["chat"]["kl"], abs=1e-6)
     with pytest.raises(ValueError, match="nothing to train"):
         sft.train(_args(files, tmp_path / "none.jsonl", student=str(tmp_path / "start"), steps=1))
+
+
+def _schedule(path, names, steps):
+    sft.write_schedule(path, names, steps)
+    return str(path)
+
+
+def _epochs(length, steps, step_rows, seed=0, window=1):
+    """The rows a run of one set reads, step by step: its epochs' orders (`sft.epoch_order`), cut into steps."""
+    out, per_epoch, order = [], len(length) - len(length) % step_rows, None
+    for step in range(steps):
+        epoch, position = divmod(step * step_rows, per_epoch)
+        if position == 0:
+            order = sft.epoch_order(length, step_rows, seed, epoch, window)
+        out.append(order[position:position + step_rows])
+    return out
+
+
+def _wider(files, root, extra=8):
+    """The training rows again, each padded to a width `extra` tokens wider, with their mask and their own targets:
+    the same rows in a file of another width."""
+    chat = sft.read_chat(files["train"]["rows"], files["train"]["mask"])
+    n, width = chat.rows.shape
+    rows = torch.cat([chat.rows, torch.full((n, extra), PAD, dtype=chat.rows.dtype)], 1)
+    trained = torch.cat([chat.trained, torch.zeros(n, extra, dtype=torch.bool)], 1)
+    paths = {"rows": root / "wide.safetensors", "mask": root / "wide.mask.safetensors", "targets": root / "wide.teacher.safetensors"}
+    save_file({"input_ids": rows.int()}, str(paths["rows"]))
+    sft.write_mask(paths["mask"], rows, trained, chat.length, chat.part, chat.parts)
+    distill.take_targets(files["teacher"], paths["rows"], paths["targets"], k=32)
+    return paths
+
+
+def _set(name, paths, batch_rows, micro_batches):
+    return [name, str(paths["rows"]), str(paths["mask"]), str(paths["targets"]), str(batch_rows), str(micro_batches)]
+
+
+def _evals(records):
+    return [r for r in records if r["event"] == "eval"]
+
+
+def test_a_schedule_of_the_epochs_rows_is_the_run_of_one_set(files, tmp_path):
+    """A schedule that names, for every step, the rows the run of one set reads (its epochs with --length-window 4)
+    is that run: the same readings to the bit, the same counts, the same student. Its records say which set each step
+    read. Negative control: the same steps in another order end at another student."""
+    chat = sft.read_chat(files["train"]["rows"], files["train"]["mask"])
+    steps = _epochs(chat.length, 12, 8, window=4)
+    plan = _schedule(tmp_path / "plan.safetensors", [sft.MAIN], [(0, s) for s in steps])
+    alone = sft.train(_args(files, tmp_path / "alone.jsonl", length_window=4, save=str(tmp_path / "alone")))
+    planned = sft.train(_args(files, tmp_path / "planned.jsonl", schedule=plan, save=str(tmp_path / "planned")))
+    start = planned[0]
+    assert start["schedule"] == sft.read_schedule(plan).sha256 and alone[0]["schedule"] is None and alone[0]["sets"] is None
+    assert start["sets"]["main"]["steps"] == 12 and start["sets"]["main"]["batch_rows"] == 8
+    assert start["rows_left_out_per_epoch"] is None and alone[0]["rows_left_out_per_epoch"] == 0
+    for a, b in zip(_evals(planned), _evals(alone), strict=True):
+        for name in ("step", "trained_tokens", "positions", "positions_with_padding", "train_kl", "train_ce"):
+            assert a[name] == b[name], name
+        assert a["held_out"]["chat"]["kl"] == b["held_out"]["chat"]["kl"]
+        assert a["steps_main"] == a["step"] and "steps_main" not in b
+    a, b = (load_file(str(tmp_path / name / ck.WEIGHTS_FILE)) for name in ("planned", "alone"))
+    assert a.keys() == b.keys() and all(torch.equal(a[n], b[n]) for n in a)
+    turned = _schedule(tmp_path / "turned.safetensors", [sft.MAIN], [(0, s) for s in steps[::-1]])
+    other = sft.train(_args(files, tmp_path / "turned.jsonl", schedule=turned))
+    assert _evals(other)[-1]["trained_tokens"] == _evals(alone)[-1]["trained_tokens"]  # the same rows, each as often
+    assert _evals(other)[-1]["held_out"]["chat"]["kl"] != _evals(alone)[-1]["held_out"]["chat"]["kl"]
+
+
+def test_a_further_set_of_another_width_trains_with_its_own_passes_as_the_set_it_copies(files, tmp_path):
+    """The training rows again in a file 8 tokens wider, with targets taken on that file, as a further set read in
+    four passes of two rows: every other step reads it, with the rows the run of one set reads at that step. The run
+    is that run (each pass is cut to its own longest row, the loop counts the step's tokens before its first
+    forward): the same counts, readings within rounding. Each step's set is counted in the log."""
+    wide = _wider(files, tmp_path)
+    chat = sft.read_chat(files["train"]["rows"], files["train"]["mask"])
+    steps = _epochs(chat.length, 12, 8)
+    plan = _schedule(tmp_path / "plan.safetensors", [sft.MAIN, "wide"], [(i % 2, s) for i, s in enumerate(steps)])
+    alone = _evals(sft.train(_args(files, tmp_path / "alone.jsonl")))
+    records = sft.train(_args(files, tmp_path / "two.jsonl", schedule=plan, set=[_set("wide", wide, 2, 4)]))
+    start, two = records[0], _evals(records)
+    assert start["sets"]["wide"]["rows"] == [32, 25] and start["sets"]["wide"]["micro_batches"] == 4
+    assert start["sets"]["wide"]["steps"] == start["sets"]["main"]["steps"] == 6
+    assert two[-1]["steps_main"] == two[-1]["steps_wide"] == 6
+    for a, b in zip(two, alone, strict=True):
+        assert a["trained_tokens"] == b["trained_tokens"] and a["positions"] == b["positions"]
+        assert a["held_out"]["chat"]["kl"] == pytest.approx(b["held_out"]["chat"]["kl"], rel=2e-3)
+        assert b["train_kl"] is None or a["train_kl"] == pytest.approx(b["train_kl"], rel=2e-3)
+    assert two[-1]["held_out"]["chat"]["kl"] != two[0]["held_out"]["chat"]["kl"]  # it trained
+
+
+def test_plain_rows_are_replayed_as_a_set_whose_every_token_is_trained(files, tmp_path):
+    """The pilot's rows as chat rows (every token but the first trained) are a set like any other: steps of them
+    among the chat steps train on every position of their rows, and the counts say so. Negative control: without
+    the replayed steps the run ends at another student."""
+    plain = sft.read_chat(files["all"]["rows"], files["all"]["mask"])
+    assert torch.equal(plain.trained[:, 1:], torch.ones(32, 16, dtype=torch.bool))
+    chat = sft.read_chat(files["train"]["rows"], files["train"]["mask"])
+    chats, replays = _epochs(chat.length, 8, 8), _epochs(plain.length, 4, 4, seed=5)
+    steps = [(0, chats.pop(0)) if i % 3 != 2 else (1, replays.pop(0)) for i in range(12)]
+    plan = _schedule(tmp_path / "plan.safetensors", [sft.MAIN, "replay"], steps)
+    records = sft.train(_args(files, tmp_path / "replay.jsonl", schedule=plan, set=[_set("replay", files["all"], 4, 1)]))
+    end = records[-1]
+    assert end["steps_main"] == 8 and end["steps_replay"] == 4
+    trained = sum(int(sft.read_chat(*(files[n][k] for k in ("rows", "mask"))).trained[s].sum())
+                  for (which, s), n in ((step, ("train", "all")[step[0]]) for step in steps))
+    assert end["trained_tokens"] == trained
+    # A replayed row counts every position: its 16 positions are its 16 trained tokens.
+    replayed = torch.cat([s for w, s in steps if w == 1])
+    assert int(plain.trained[replayed].sum()) == int((plain.length[replayed] - 1).sum()) == 4 * 4 * 16
+    assert end["positions"] == int((chat.length[torch.cat([s for w, s in steps if w == 0])] - 1).sum()) + 4 * 4 * 16
+    without = sft.train(_args(files, tmp_path / "chat.jsonl", steps=8,
+                              schedule=_schedule(tmp_path / "chat.safetensors", [sft.MAIN], [s for s in steps if s[0] == 0])))
+    assert _evals(without)[-1]["held_out"]["chat"]["kl"] != _evals(records)[-1]["held_out"]["chat"]["kl"]
+
+
+def test_the_chunked_head_gives_the_same_run_and_needs_its_certificate(files, tmp_path, monkeypatch):
+    """--head-chunk N scores only the trained positions, the output layer N rows at a time: the same readings and
+    student within the rounding of a sum taken in another order, and the records say it ran. Refused where the
+    student's support record does not certify the output-layer split (G9), and refused when it is not a positive
+    whole number."""
+    whole = sft.train(_args(files, tmp_path / "whole.jsonl", save=str(tmp_path / "whole")))
+    asked, step_loss = [], loop.step_loss
+    monkeypatch.setattr(loop, "step_loss", lambda *a, **k: asked.append(k.get("head_chunk")) or step_loss(*a, **k))
+    chunked = sft.train(_args(files, tmp_path / "chunked.jsonl", head_chunk=5, save=str(tmp_path / "chunked")))
+    monkeypatch.undo()
+    assert asked == [5] * 12  # every step took the chunked head
+    assert chunked[0]["head_chunk"] == 5 and whole[0]["head_chunk"] is None
+    for a, b in zip(_evals(chunked), _evals(whole), strict=True):
+        assert a["trained_tokens"] == b["trained_tokens"]
+        assert a["held_out"]["chat"]["kl"] == pytest.approx(b["held_out"]["chat"]["kl"], rel=1e-5)
+        assert b["train_kl"] is None or a["train_kl"] == pytest.approx(b["train_kl"], rel=1e-5)
+    a, b = (load_file(str(tmp_path / name / ck.WEIGHTS_FILE)) for name in ("chunked", "whole"))
+    assert max(float((a[n].double() - b[n].double()).abs().max()) for n in a) <= 1e-5
+    from kilearn import onboard
+    monkeypatch.setattr(onboard, "certifies_head", lambda record: False)
+    with pytest.raises(ValueError, match="G9"):
+        sft.train(_args(files, tmp_path / "refused.jsonl", head_chunk=5))
+    sft.train(_args(files, tmp_path / "allowed.jsonl", steps=1))  # without the chunked head the record is not asked
+    for bad in (0, -3):
+        with pytest.raises(ValueError, match="head_chunk"):
+            sft.train(_args(files, tmp_path / "bad.jsonl", head_chunk=bad))
+    assert not (tmp_path / "bad.jsonl").exists()
+
+
+def test_a_schedule_is_refused_unless_it_fits_its_sets_and_the_run(files, tmp_path):
+    """A schedule names distinct sets, the first the run's --rows, and a step's rows are distinct row numbers of its
+    set; its tensors are the ones its header records. A run of several sets needs its schedule, takes no
+    --length-window, and its schedule's sets, steps, rows and rows a step must be the run's. Each refused before
+    the log is written."""
+    rows = torch.arange(8)
+    for names, steps, why in (([], [(0, rows)], "distinct sets"), (["wide"], [(0, rows)], "distinct sets"),
+                              ([sft.MAIN, sft.MAIN], [(0, rows)], "distinct sets"), ([sft.MAIN], [], "at least one step"),
+                              ([sft.MAIN], [(1, rows)], "names set 1"), ([sft.MAIN], [(0, torch.tensor([1, 1]))], "a row twice"),
+                              ([sft.MAIN], [(0, rows.float())], "row numbers"), ([sft.MAIN], [(0, rows - 1)], "row numbers"),
+                              ([sft.MAIN], [(0, torch.tensor([], dtype=torch.long))], "row numbers")):
+        with pytest.raises(ValueError, match=why):
+            sft.write_schedule(tmp_path / "x.safetensors", names, steps)
+    good = _schedule(tmp_path / "good.safetensors", [sft.MAIN, "wide"], [(i % 2, rows + i) for i in range(4)])
+    tampered = load_file(good)
+    tampered["rows"][0] = 30
+    from safetensors import safe_open
+    with safe_open(good, framework="pt") as f:
+        save_file(tampered, str(tmp_path / "tampered.safetensors"), metadata=f.metadata())
+    with pytest.raises(ValueError, match="not the ones its header records"):
+        sft.read_schedule(tmp_path / "tampered.safetensors")
+    with pytest.raises(ValueError, match="not a chat-rows schedule"):
+        sft.read_schedule(files["train"]["mask"])
+    wide = _set("wide", files["train"], 8, 1)
+    log = tmp_path / "x.jsonl"
+    for changes, why in ((dict(set=[wide]), "--set needs --schedule"),
+                         (dict(schedule=good, set=[wide], length_window=4), "--length-window orders"),
+                         (dict(schedule=good, set=[wide, wide]), "distinct names"),
+                         (dict(schedule=good, set=[_set(sft.MAIN, files["train"], 8, 1)]), "distinct names"),
+                         (dict(schedule=good, set=[_set("wide", files["train"], "x", 1)]), "whole numbers"),
+                         (dict(schedule=good, set=[_set("wide", files["train"], 8, 0)]), "1 or more"),
+                         (dict(schedule=good, set=[_set("other", files["train"], 8, 1)]), "names the sets"),
+                         (dict(schedule=good, set=[wide]), "has 4 steps; the run has --steps 12"),
+                         (dict(schedule=good, set=[wide], steps=4, batch_rows=4), "whose step on 1 ranks is 4 rows"),
+                         (dict(schedule=good, set=[_set("wide", files["held"], 8, 1)], steps=4), "which holds 8 rows"),
+                         (dict(schedule=good, set=[_set("wide", files["train"], 8, 1)], steps=4,
+                               targets=str(files["held"]["targets"])), "other token rows")):
+        with pytest.raises(ValueError, match=why):
+            sft.train(_args(files, log, **changes))
+    assert not log.exists()
+    records = sft.train(_args(files, log, schedule=good, set=[wide], steps=4))  # the schedule that fits runs
+    assert records[-1]["steps_main"] == records[-1]["steps_wide"] == 2
+
+
+def test_the_command_line_takes_sets_a_schedule_and_the_chunked_head(files, tmp_path, capsys):
+    train, held = files["train"], files["held"]
+    plan = _schedule(tmp_path / "plan.safetensors", [sft.MAIN, "replay"], [(0, torch.arange(8)), (1, torch.arange(4) + 9)])
+    assert sft.main(["train", "--student", str(files["student"]), "--rows", str(train["rows"]), "--mask", str(train["mask"]),
+                     "--targets", str(train["targets"]), "--held-out", "chat", str(held["rows"]), str(held["mask"]),
+                     str(held["targets"]), "--set", *_set("replay", files["all"], 2, 2), "--schedule", plan,
+                     "--head-chunk", "7", "--steps", "2", "--eval-every", "1", "--log", str(tmp_path / "cli.jsonl"),
+                     "--lr-latent", "1e-3", "--lr-scale", "1e-2"]) == 0
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [r["event"] for r in lines] == ["eval", "eval", "eval", "end"]
+    assert lines[-1]["steps_main"] == lines[-1]["steps_replay"] == 1
+    start = json.loads((tmp_path / "cli.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert start["head_chunk"] == 7 and set(start["sets"]) == {"main", "replay"}

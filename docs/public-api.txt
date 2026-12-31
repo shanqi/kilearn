@@ -628,15 +628,20 @@ module kilearn.w2.served
 
 module kilearn.w2.sft
   ChatRows: class kilearn.w2.sft.ChatRows(object)(rows: 'torch.Tensor', trained: 'torch.Tensor', length: 'torch.Tensor', part: 'torch.Tensor', parts: 'tuple[str, ...]') -> None
+  MAIN: str = 'main'
+  SCHEDULE_SCHEMA: str = 'kilearn.chat_schedule/1'
   SCHEMA: str = 'kiln.chat_rows/1'
+  Schedule: class kilearn.w2.sft.Schedule(object)(names: 'tuple[str, ...]', sets: 'torch.Tensor', rows: 'tuple[torch.Tensor, ...]', sha256: 'str') -> None
   chat_batch: def kilearn.w2.sft.chat_batch(chat: 'ChatRows', index: 'torch.Tensor', teacher: 'kt.Stored | ks.Teacher | None', device) -> 'ks.Batch'
   check_chat: def kilearn.w2.sft.check_chat(rows: 'torch.Tensor', trained: 'torch.Tensor', length: 'torch.Tensor', part: 'torch.Tensor', parts: 'tuple[str, ...]') -> 'None'
   epoch_order: def kilearn.w2.sft.epoch_order(length: 'torch.Tensor', step_rows: 'int', seed: 'int', epoch: 'int', window: 'int' = 1) -> 'torch.Tensor'
   evaluate: def kilearn.w2.sft.evaluate(model: 'nn.Module', precision: 'str', chat: 'ChatRows', teacher: 'kt.Stored | ks.Teacher', *, batch_rows: 'int', device: 'str', mesh=None) -> 'dict'
   main: def kilearn.w2.sft.main(argv=None) -> 'int'
   read_chat: def kilearn.w2.sft.read_chat(rows_path: 'str | Path', mask_path: 'str | Path') -> 'ChatRows'
+  read_schedule: def kilearn.w2.sft.read_schedule(path: 'str | Path') -> 'Schedule'
   train: def kilearn.w2.sft.train(args) -> 'list[dict]'
   write_mask: def kilearn.w2.sft.write_mask(path: 'str | Path', rows: 'torch.Tensor', trained: 'torch.Tensor', length: 'torch.Tensor', part: 'torch.Tensor', parts: 'tuple[str, ...]') -> 'dict'
+  write_schedule: def kilearn.w2.sft.write_schedule(path: 'str | Path', names, steps) -> 'dict'
 
 module kilearn.w2.training
 
