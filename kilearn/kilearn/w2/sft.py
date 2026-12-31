@@ -17,6 +17,19 @@ Padding follows the row and the model is causal, so nothing before it sees it; a
 The student is a saved quantized artifact whose parent is its teacher's digest (a start a study's program saved, or a
 run's --save): its weights on two-bit linears (a `w2` contract), on frozen-code grids (`kilearn.w2.vq`, the site map
 the artifact carries; `--lr-vq KIND=RATE` names the parts that train), or both. Every save carries the site map on.
+
+Several sets of chat rows. A run reads one set (`--rows`, `--mask`, `--targets`) in epochs of seeded order, or, with
+`--set` and `--schedule`, several: the first set (named `main`) and each `--set NAME ROWS MASK TARGETS BATCH_ROWS
+MICRO_BATCHES`, every set with its own width, stored targets and passes, and a schedule file (`write_schedule`) that
+names, for every step, the set it reads and its rows. Rows of very different lengths then live in files of their own
+width (a long row's targets are stored for its own positions only, not for the widest row's), and a step of long rows
+takes fewer rows a pass. A step reads one set, so every rank of a mesh runs that set's passes. A set whose mask trains
+every token but the first is the pilot's plain rows: plain-row replay inside the stage.
+
+The chunked head (`--head-chunk N`): the output layer applied to the trained positions only, N rows at a time
+(`loop.step_loss`), so a long row's step does not hold its [rows, width, vocabulary] log-softmax. The same loss and
+gradients within rounding; allowed only where the student's support record certifies its output-layer split (G9).
+Held-out readings still score the whole vocabulary, so held-out sets stay short.
 """
 
 from __future__ import annotations
@@ -47,11 +60,13 @@ from kilearn import teacher as kt
 from kilearn import w2
 from kilearn.w2 import distill, vq
 
-__all__ = ["ChatRows", "SCHEMA", "chat_batch", "check_chat", "epoch_order", "evaluate", "main", "read_chat", "train",
-           "write_mask"]
+__all__ = ["ChatRows", "MAIN", "SCHEDULE_SCHEMA", "SCHEMA", "Schedule", "chat_batch", "check_chat", "epoch_order",
+           "evaluate", "main", "read_chat", "read_schedule", "train", "write_mask", "write_schedule"]
 
 
 SCHEMA = "kiln.chat_rows/1"
+SCHEDULE_SCHEMA = "kilearn.chat_schedule/1"
+MAIN = "main"  # the name a schedule gives the set of --rows, --mask and --targets
 # What decides a run's numbers: the ranks of a sharded run must have been started with the same ones.
 SETTINGS = ("steps", "eval_every", "batch_rows", "micro_batches", "compute", "fused", "lam", "temperature", "lr_latent",
             "lr_scale", "warmup", "lr_floor", "max_grad_norm", "seed", "lr_rotation", "rotation", "plain_rows")
@@ -144,6 +159,77 @@ def epoch_order(length: torch.Tensor, step_rows: int, seed: int, epoch: int, win
         shuffle = torch.Generator().manual_seed((seed * 1_000_003 + epoch) * 1_000_003 + number + 1)
         steps += [mine[i] for i in torch.randperm(len(mine), generator=shuffle).tolist()]
     return torch.cat(steps + [order[whole:]])
+
+
+@dataclass(frozen=True)
+class Schedule:
+    """Which set of chat rows each step reads, and its rows: step i reads rows `rows[i]` of set `names[sets[i]]`."""
+    names: tuple[str, ...]
+    sets: torch.Tensor  # [S] long: an index into names a step
+    rows: tuple[torch.Tensor, ...]  # S tensors of row indices into that step's set
+    sha256: str  # of the stored tensors: what a run and its checkpoints record
+
+
+def _schedule_tensors(names, steps) -> dict[str, torch.Tensor]:
+    sets, rows = [], []
+    for at, (which, index) in enumerate(steps):
+        index = torch.as_tensor(index)
+        if type(which) is not int or not 0 <= which < len(names):
+            raise ValueError(f"step {at} names set {which!r}; the schedule's sets are {list(names)}")
+        if index.ndim != 1 or len(index) < 1 or index.is_floating_point() or bool((index < 0).any()):
+            raise ValueError(f"step {at}'s rows are one or more row numbers, got {index.dtype} {list(index.shape)}")
+        if len(set(index.tolist())) != len(index):
+            raise ValueError(f"step {at} reads a row twice: a step's rows are distinct")
+        sets.append(which)
+        rows.append(index.long())
+    if not rows:
+        raise ValueError("a schedule has at least one step")
+    return {"set": torch.tensor(sets, dtype=torch.int32), "count": torch.tensor([len(r) for r in rows], dtype=torch.int32),
+            "rows": torch.cat(rows).to(torch.int64).contiguous()}
+
+
+def write_schedule(path: str | Path, names, steps) -> dict:
+    """Write a schedule: `names` the sets it reads (the first is `MAIN`, the run's --rows), `steps` one (set index,
+    row indices) a step, in order. A step's rows are distinct; whether they suit the set's passes on a given number
+    of ranks is checked when a run reads it. Returns the header."""
+    names = tuple(names)
+    if not names or names[0] != MAIN or len(set(names)) != len(names) or not all(isinstance(n, str) and n for n in names):
+        raise ValueError(f"a schedule names distinct sets, the first {MAIN!r} (the run's --rows): got {list(names)}")
+    tensors = _schedule_tensors(names, list(steps))
+    header = {"schema": SCHEDULE_SCHEMA, "sets": list(names), "steps": len(tensors["set"]),
+              "sha256": _tensors_sha(tensors)}
+    save_file(tensors, str(path), metadata={"kilearn_chat_schedule": json.dumps(header, sort_keys=True)})
+    return header
+
+
+def _tensors_sha(tensors: dict[str, torch.Tensor]) -> str:
+    return mf.sha256_bytes(json.dumps({name: mf.tensor_sha256(tensors[name]) for name in sorted(tensors)},
+                                      sort_keys=True).encode())
+
+
+def read_schedule(path: str | Path) -> Schedule:
+    """A schedule file `write_schedule` wrote, its tensors checked against its header."""
+    with safe_open(str(path), framework="pt") as f:
+        raw = (f.metadata() or {}).get("kilearn_chat_schedule")
+        if raw is None:
+            raise ValueError(f"{path} is not a chat-rows schedule: no kilearn_chat_schedule header")
+        header = json.loads(raw)
+        if header.get("schema") != SCHEDULE_SCHEMA:
+            raise ValueError(f"unsupported schedule schema {header.get('schema')!r}; expected {SCHEDULE_SCHEMA}")
+        if set(f.keys()) != {"set", "count", "rows"}:
+            raise ValueError(f"{path} must hold set, count and rows; it holds {sorted(f.keys())}")
+        tensors = {name: f.get_tensor(name) for name in ("set", "count", "rows")}
+    if _tensors_sha(tensors) != header.get("sha256"):
+        raise ValueError(f"{path}: its tensors are not the ones its header records")
+    count = tensors["count"].long()
+    if len(count) != header["steps"] or int(count.sum()) != len(tensors["rows"]):
+        raise ValueError(f"{path}: its counts do not cut its rows into its {header['steps']} steps")
+    names = tuple(header["sets"])
+    if not names or names[0] != MAIN:
+        raise ValueError(f"{path}: a schedule's first set is {MAIN!r}")
+    steps = list(zip(tensors["set"].long().tolist(), tensors["rows"].split(count.tolist())))
+    _schedule_tensors(names, steps)  # every step's set and rows, as write_schedule checked them
+    return Schedule(names, tensors["set"].long(), tuple(r.long() for _, r in steps), header["sha256"])
 
 
 def chat_batch(chat: ChatRows, index: torch.Tensor, teacher: kt.Stored | ks.Teacher | None, device) -> ks.Batch:
@@ -245,6 +331,8 @@ def train(args) -> list[dict]:
                          "written right after a log line, so that a resumed run's next line is the same line")
     if getattr(args, "checkpoints_kept", 1) < 1:
         raise ValueError("--checkpoints-kept is at least 1")
+    loop.check_head_chunk(getattr(args, "head_chunk", None))
+    asked_sets = _asked_sets(args)  # refused here, before a model is loaded
     resume = None
     if going_on:
         # The run a checkpoint of it was written by, from that checkpoint's step: the gathered model as the run held
@@ -279,6 +367,23 @@ def train(args) -> list[dict]:
         raise ValueError(f"held-out sets need distinct names, and 'plain' is the plain rows': got {names}")
     with contextlib.ExitStack() as opened:
         targets = opened.enter_context(kt.Stored(args.targets, rows=chat.rows, teacher_digest=parent))
+        sets, schedule = None, None
+        if asked_sets is not None:
+            sets = [(MAIN, chat, targets, args.batch_rows, args.micro_batches)]
+            for name, rows_path, mask_path, targets_path, batch_rows, micro_batches in asked_sets:
+                rows = read_chat(rows_path, mask_path)
+                sets.append((name, rows, opened.enter_context(kt.Stored(targets_path, rows=rows.rows, teacher_digest=parent)),
+                             batch_rows, micro_batches))
+            schedule = read_schedule(args.schedule)
+            if schedule.names != tuple(s[0] for s in sets):
+                raise ValueError(f"{args.schedule} names the sets {list(schedule.names)}; this run has "
+                                 f"{[s[0] for s in sets]} (the first the run's --rows, then each --set in order)")
+            if len(schedule.sets) != args.steps:
+                raise ValueError(f"{args.schedule} has {len(schedule.sets)} steps; the run has --steps {args.steps}")
+            for at, (which, index) in enumerate(zip(schedule.sets.tolist(), schedule.rows)):
+                if int(index.max()) >= len(sets[which][1].rows):
+                    raise ValueError(f"step {at} reads row {int(index.max())} of set {sets[which][0]!r}, which holds "
+                                     f"{len(sets[which][1].rows)} rows")
         held = {}
         for name, rows_path, mask_path, targets_path in args.held_out:
             rows = read_chat(rows_path, mask_path)
@@ -288,16 +393,49 @@ def train(args) -> list[dict]:
             rows = distill.read_rows(args.plain_held_out[0])
             stored = opened.enter_context(kt.Stored(args.plain_held_out[1], rows=rows, teacher_digest=parent))
             plain = (rows[:args.plain_rows] if args.plain_rows else rows, stored)
-        return _run(args, model, precision, start, chat, targets, held, plain, resume=resume, held_on=held_on)
+        return _run(args, model, precision, start, chat, targets, held, plain, resume=resume, held_on=held_on,
+                    sets=sets, schedule=schedule)
+
+
+def _asked_sets(args) -> list | None:
+    """The run's further sets of chat rows (`--set NAME ROWS MASK TARGETS BATCH_ROWS MICRO_BATCHES`), checked, or None
+    for a run of one set. Further sets come with a schedule (`--schedule`), and a schedule fixes the order of every
+    step's rows, so it takes no --length-window."""
+    given, schedule = getattr(args, "set", None) or [], getattr(args, "schedule", None)
+    if not given and schedule is None:
+        return None
+    if schedule is None:
+        raise ValueError("--set needs --schedule: the file that names, for every step, the set it reads and its rows")
+    if getattr(args, "length_window", 1) != 1:
+        raise ValueError("--length-window orders the rows of a run of one set; a schedule fixes every step's rows")
+    out = []
+    for entry in given:
+        if len(entry) != 6:
+            raise ValueError(f"--set is NAME ROWS MASK TARGETS BATCH_ROWS MICRO_BATCHES, got {list(entry)}")
+        name, rows, mask, targets, batch_rows, micro_batches = entry
+        try:
+            batch_rows, micro_batches = int(batch_rows), int(micro_batches)
+        except ValueError:
+            raise ValueError(f"--set {name}: BATCH_ROWS and MICRO_BATCHES are whole numbers, got {entry[4:]}") from None
+        if batch_rows < 1 or micro_batches < 1:
+            raise ValueError(f"--set {name}: BATCH_ROWS and MICRO_BATCHES are 1 or more")
+        out.append((name, rows, mask, targets, batch_rows, micro_batches))
+    names = [MAIN] + [entry[0] for entry in out]
+    if len(set(names)) != len(names) or not all(names):
+        raise ValueError(f"the sets need distinct names, and {MAIN!r} is the run's --rows: got {names}")
+    return out
 
 
 def _run(args, model: nn.Module, precision: str, start: dict, chat: ChatRows, targets: kt.Stored, held: dict,
-         plain: tuple | None, *, resume: dict | None = None, held_on: dict | None = None) -> list[dict]:
+         plain: tuple | None, *, resume: dict | None = None, held_on: dict | None = None, sets: list | None = None,
+         schedule: Schedule | None = None) -> list[dict]:
     """The run itself, with its stored targets open. `resume` is the record of the checkpoint `model` was read from;
-    `held_on` the site map of the student's frozen-code grids (None without), which every save carries on."""
+    `held_on` the site map of the student's frozen-code grids (None without), which every save carries on. `sets`
+    (MAIN's first) and `schedule`: a run of several sets, each step the set and rows the schedule names."""
     rates = distill.vq_rates(getattr(args, "lr_vq", None))  # the frozen-code kinds that train, if the student has any
     save_at = sorted(set(getattr(args, "save_at", None) or []))  # checked by `train`, before anything was loaded
-    for stored in [targets, *(t for _, t in held.values()), *([plain[1]] if plain else [])]:
+    sets = sets or [(MAIN, chat, targets, args.batch_rows, args.micro_batches)]
+    for stored in [*(s[2] for s in sets), *(t for _, t in held.values()), *([plain[1]] if plain else [])]:
         if stored.temperature != args.temperature:
             raise ValueError(f"stored targets are at temperature {stored.temperature}; the run distils at {args.temperature}")
     sites = w2.linears(model)
@@ -315,7 +453,13 @@ def _run(args, model: nn.Module, precision: str, start: dict, chat: ChatRows, ta
                     "save_at": save_at,  # a kept student is gathered by every rank at once
                     "recompute": getattr(args, "recompute", 0), "lr_offset": getattr(args, "lr_offset", None),
                     "lr_vq": rates, "offset_from": getattr(args, "offset_from", 0), "offset_warmup": getattr(args, "offset_warmup", 0),
-                    "length_window": getattr(args, "length_window", 1), "k": targets.k, "rows": chat_sha(chat)}
+                    "length_window": getattr(args, "length_window", 1), "k": targets.k, "rows": chat_sha(chat),
+                    # A run of several sets: each further set's rows and passes, and the schedule; None for one set
+                    # (and so in the record of a checkpoint written before there were sets).
+                    "sets": [[name, chat_sha(rows), batch_rows, micro_batches, stored_.k]
+                             for name, rows, stored_, batch_rows, micro_batches in sets[1:]] if schedule else None,
+                    "schedule": schedule.sha256 if schedule else None,
+                    "head_chunk": getattr(args, "head_chunk", None)}
         if resume is not None:
             differ = {name: (resume["settings"].get(name), value) for name, value in json.loads(json.dumps(settings)).items()
                       if resume["settings"].get(name) != value}
@@ -340,9 +484,17 @@ def _run(args, model: nn.Module, precision: str, start: dict, chat: ChatRows, ta
         raise ValueError(f"the checkpoint was written by {resume['ranks']} ranks, each with its part of the optimizer; "
                          f"this run has {ranks}")
     step_rows = args.batch_rows * args.micro_batches * ranks
-    if len(chat.rows) < step_rows:
-        raise ValueError(f"{len(chat.rows)} training rows cannot fill a step of {step_rows}")
-    per_epoch = len(chat.rows) - len(chat.rows) % step_rows  # an epoch's last partial step is left out, and counted
+    if schedule is None:
+        if len(chat.rows) < step_rows:
+            raise ValueError(f"{len(chat.rows)} training rows cannot fill a step of {step_rows}")
+        per_epoch = len(chat.rows) - len(chat.rows) % step_rows  # an epoch's last partial step is left out, and counted
+    else:
+        per_epoch = None
+        for at, (which, index) in enumerate(zip(schedule.sets.tolist(), schedule.rows)):
+            name, _, _, batch_rows, micro_batches = sets[which]
+            if len(index) != batch_rows * micro_batches * ranks:
+                raise ValueError(f"step {at} of the schedule reads {len(index)} rows of set {name!r}, whose step on "
+                                 f"{ranks} ranks is {batch_rows} rows x {micro_batches} passes x {ranks} ranks")
     signals = list(ks.distillation(args.lam, args.temperature))
     coefficient = {s.name: s.coefficient for s in signals}
     records: list[dict] = []
@@ -364,8 +516,16 @@ def _run(args, model: nn.Module, precision: str, start: dict, chat: ChatRows, ta
           "rows": list(chat.rows.shape), "parts": {name: int((chat.part == i).sum()) for i, name in enumerate(chat.parts)},
           "trained_tokens_in_rows": int(chat.trained.sum()), "tokens_in_rows": int(chat.length.sum()),
           "held_out": {name: list(rows.rows.shape) for name, (rows, _) in held.items()},
-          "rows_left_out_per_epoch": len(chat.rows) - per_epoch, "rows_per_step": step_rows, "steps": args.steps,
+          "rows_left_out_per_epoch": len(chat.rows) - per_epoch if per_epoch is not None else None,
+          "rows_per_step": step_rows, "steps": args.steps,
           "length_window": getattr(args, "length_window", 1),
+          # A run of several sets: what each holds and how many of the schedule's steps read it.
+          "sets": {name: {"rows": list(rows.rows.shape), "parts": list(rows.parts), "batch_rows": batch_rows,
+                          "micro_batches": micro_batches, "k": stored_.k, "tokens_in_rows": int(rows.length.sum()),
+                          "trained_tokens_in_rows": int(rows.trained.sum()),
+                          "steps": int((schedule.sets == i).sum())}
+                   for i, (name, rows, stored_, batch_rows, micro_batches) in enumerate(sets)} if schedule else None,
+          "schedule": schedule.sha256 if schedule else None, "head_chunk": getattr(args, "head_chunk", None),
           "lam": args.lam, "temperature": args.temperature, "lr_latent": args.lr_latent, "lr_scale": args.lr_scale,
           "lr_floor": args.lr_floor, "lr_rotation": args.lr_rotation,
           "rotation": args.rotation if args.lr_rotation is not None else None,
@@ -387,10 +547,14 @@ def _run(args, model: nn.Module, precision: str, start: dict, chat: ChatRows, ta
         kmesh.load_optimizer_shards(optimizer, torch.load(io.BytesIO(payload), map_location="cpu", weights_only=True), mesh)
         del payload
         emit({"event": "resume", "precision": precision, "step": first, "from": str(args.resume)})
-    run = loop.start(model, params, precision, optimizer)
+    # The chunked head is allowed only where the student's support record certifies it (G9): loop.start refuses it
+    # otherwise, before anything changes.
+    run = loop.start(model, params, precision, optimizer, head_chunk=getattr(args, "head_chunk", None))
     began, order, codes = time.monotonic(), None, distill.CodeLog(model, mesh)
     sums, weight, since, training = {"ce": 0.0, "kl": 0.0}, 0.0, 0, 0.0
-    seen = {"positions": 0, "trained_tokens": 0, **{f"trained_tokens_{name}": 0 for name in chat.parts}}
+    part_names = list(dict.fromkeys(name for s in sets for name in s[1].parts))  # every set's parts, in order
+    seen = {"positions": 0, "trained_tokens": 0, **{f"trained_tokens_{name}": 0 for name in part_names},
+            **({f"steps_{s[0]}": 0 for s in sets} if schedule else {})}
     interval_positions, padded = 0, 0
     if resume is not None:  # the run's counts so far, as its last line before the checkpoint gave them
         seen, padded = dict(resume["seen"]), resume["padded"]
@@ -476,16 +640,22 @@ def _run(args, model: nn.Module, precision: str, start: dict, chat: ChatRows, ta
         factor = distill.schedule(step, args.steps, max(1, round(args.warmup * args.steps)), args.lr_floor)
         for group in optimizer.param_groups:
             group["lr"] = group["base"] * factor * (distill.offset_ramp(window, step) if group.get("kind") == "offset" else 1.0)
-        epoch, position = divmod(step * step_rows, per_epoch)
-        if order is None or position == 0:
-            order = epoch_order(chat.length, step_rows, args.seed, epoch, getattr(args, "length_window", 1))
-        mine = order[position:position + step_rows]
-        mine = mine[chat.length[mine].argsort(stable=True)]  # a pass holds rows of nearby lengths: less padding forwarded
+        if schedule is None:
+            name_, rows_, stored_, batch_rows, micro_batches = sets[0]
+            epoch, position = divmod(step * step_rows, per_epoch)
+            if order is None or position == 0:
+                order = epoch_order(chat.length, step_rows, args.seed, epoch, getattr(args, "length_window", 1))
+            mine = order[position:position + step_rows]
+        else:  # the set and rows the schedule names for this step
+            name_, rows_, stored_, batch_rows, micro_batches = sets[int(schedule.sets[step])]
+            mine = schedule.rows[step]
+            seen[f"steps_{name_}"] += 1
+        mine = mine[rows_.length[mine].argsort(stable=True)]  # a pass holds rows of nearby lengths: less padding forwarded
         # On a mesh a rank takes its consecutive part of the step's rows in that order. The rows' losses are on
         # different numbers of tokens, so the ranks' totals differ, and the mesh's step gives each the step's.
         own = mine if mesh is None else kmesh.share(mine, mesh)
-        batches = [chat_batch(chat, own[m * args.batch_rows:(m + 1) * args.batch_rows], targets, args.device)
-                   for m in range(args.micro_batches)]
+        batches = [chat_batch(rows_, own[m * batch_rows:(m + 1) * batch_rows], stored_, args.device)
+                   for m in range(micro_batches)]
         step_began = time.monotonic()
         if mesh is None:
             metrics = loop.step(model, run, batches, signals, optimizer, max_grad_norm=args.max_grad_norm)
@@ -496,16 +666,16 @@ def _run(args, model: nn.Module, precision: str, start: dict, chat: ChatRows, ta
             sums[name] += metrics.loss[name] * metrics.weight[name] / coefficient[name] if coefficient[name] else 0.0
         weight += metrics.weight["ce"]
         since += 1
-        positions = int(sum((chat.length[mine] - 1).tolist()))
+        positions = int(sum((rows_.length[mine] - 1).tolist()))
         seen["positions"] += positions
         interval_positions += positions
         # What the step's time follows: each pass is as wide as its longest row, and on a mesh every rank waits for
         # the one whose passes are widest (the last: the step's rows are shared out in order of length).
-        widest = (chat.length[mine] - 1).view(ranks, args.micro_batches, args.batch_rows).max(-1).values.sum(-1).max()
-        padded += int(widest) * args.batch_rows * ranks
-        seen["trained_tokens"] += int(chat.trained[mine].sum())
-        for i, name in enumerate(chat.parts):
-            seen[f"trained_tokens_{name}"] += int(chat.trained[mine[chat.part[mine] == i]].sum())
+        widest = (rows_.length[mine] - 1).view(ranks, micro_batches, batch_rows).max(-1).values.sum(-1).max()
+        padded += int(widest) * batch_rows * ranks
+        seen["trained_tokens"] += int(rows_.trained[mine].sum())
+        for i, name in enumerate(rows_.parts):
+            seen[f"trained_tokens_{name}"] += int(rows_.trained[mine[rows_.part[mine] == i]].sum())
         if step + 1 in save_at:
             # The student on the way, for a reading at this length: the gathered model whatever the run (a
             # checkpoint would fix a trained rotation into the weights, and the run trains on). The run goes on
@@ -551,6 +721,17 @@ def main(argv=None) -> int:
     r.add_argument("--plain-held-out", nargs=2, default=None, metavar=("ROWS", "TARGETS"),
                    help="the pilot's held-out rows and targets, scored at every position")
     r.add_argument("--plain-rows", type=int, default=0, help="use only the first N plain held-out rows (0: all)")
+    r.add_argument("--set", nargs=6, action="append", default=[],
+                   metavar=("NAME", "ROWS", "MASK", "TARGETS", "BATCH_ROWS", "MICRO_BATCHES"),
+                   help="a further set of chat rows, with its own width, stored targets and passes (rows a pass, passes "
+                        "a step); may be given several times, and needs --schedule. --rows is the set named main")
+    r.add_argument("--schedule", default=None,
+                   help="a schedule file (sft.write_schedule): for every step the set it reads and its rows, in place "
+                        "of the epochs of --rows")
+    r.add_argument("--head-chunk", type=int, default=None, metavar="N",
+                   help="score only the trained positions, the output layer N rows at a time (the chunked head): the "
+                        "same loss and gradients, without a step's whole-vocabulary log-softmax; allowed where the "
+                        "student's support record certifies its output-layer split (G9)")
     r.add_argument("--steps", type=int, required=True, help="optimizer steps")
     r.add_argument("--eval-every", type=int, default=50, help="steps between held-out evaluations")
     r.add_argument("--batch-rows", type=int, default=8, help="rows in one forward and backward pass")

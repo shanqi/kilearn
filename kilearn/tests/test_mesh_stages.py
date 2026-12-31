@@ -246,6 +246,73 @@ def test_sft_ranks_started_differently_refuse_together(files, tmp_path):
     assert not (tmp_path / "log.jsonl").exists()
 
 
+
+def test_a_sharded_run_of_two_sets_is_the_one_process_run_and_goes_on_from_its_checkpoint(files, tmp_path):
+    """A schedule of two sets on two ranks: the training rows, and the same rows in a file 8 tokens wider with its
+    own targets, every other step, each set in its own passes (rows 4 x 1 pass and 2 x 2 passes a rank). Against one
+    process reading the same steps in 4 x 2 and 2 x 4: the same counts, the readings within 1e-4. A checkpoint of it
+    goes on to the unbroken run's lines and model, and is refused to a run with another schedule."""
+    train, held = files["train"], files["held"]
+    chat = sft.read_chat(train["rows"], train["mask"])
+    n, width = chat.rows.shape
+    rows = torch.cat([chat.rows, torch.full((n, 8), PAD, dtype=chat.rows.dtype)], 1)
+    wide = {"rows": tmp_path / "wide.safetensors", "mask": tmp_path / "wide.mask.safetensors",
+            "targets": tmp_path / "wide.teacher.safetensors"}
+    save_file({"input_ids": rows.int()}, str(wide["rows"]))
+    sft.write_mask(wide["mask"], rows, torch.cat([chat.trained, torch.zeros(n, 8, dtype=torch.bool)], 1), chat.length,
+                   chat.part, chat.parts)
+    distill.take_targets(files["teacher"], wide["rows"], wide["targets"], k=32)
+    steps = [sft.epoch_order(chat.length, 8, 0, epoch)[at:at + 8] for epoch in range(3) for at in range(0, 32, 8)]
+    plan = tmp_path / "plan.safetensors"
+    sft.write_schedule(plan, [sft.MAIN, "wide"], [(i % 2, s) for i, s in enumerate(steps)])
+    common = dict(student=str(files["student"]), rows=str(train["rows"]), mask=str(train["mask"]), targets=str(train["targets"]),
+                  steps=12, eval_every=4, batch_rows=4, lam=0.5, temperature=1.0, lr_latent=1e-3, lr_scale=1e-2, warmup=0.1,
+                  seed=0, device="cpu", schedule=str(plan))
+    alone = sft.train(argparse.Namespace(
+        **common, plain_rows=0, fused=False, compute="fp32", lr_floor=0.0, lr_rotation=None, rotation="basis", max_grad_norm=None,
+        mesh=False, held_out=[["chat", str(held["rows"]), str(held["mask"]), str(held["targets"])]], plain_held_out=None,
+        micro_batches=2, set=[["wide", str(wide["rows"]), str(wide["mask"]), str(wide["targets"]), "2", "4"]],
+        log=str(tmp_path / "alone.jsonl"), save=str(tmp_path / "alone")))
+
+    def command(log, save, ck_dir, *more):
+        out = [sys.executable, "-m", "kilearn.cli.w2_sft", "train", "--mesh", "--micro-batches", "1",
+               "--set", "wide", wide["rows"], wide["mask"], wide["targets"], "2", "2",
+               "--held-out", "chat", held["rows"], held["mask"], held["targets"], "--checkpoint", ck_dir,
+               "--checkpoint-every", "4", "--checkpoints-kept", "3", "--log", log, "--save", save, *more]
+        for name, value in common.items():
+            if name != "student" and not (name == "schedule" and "--schedule" in map(str, more)):
+                out += [f"--{name.replace('_', '-')}", value]
+        return out
+
+    results = testing.ranks(command(tmp_path / "mesh.jsonl", tmp_path / "mesh", tmp_path / "ck", "--student", files["student"]), RANKS)
+    assert [code for code, _, _ in results] == [0] * RANKS, results
+    lines = [json.loads(line) for line in (tmp_path / "mesh.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert lines[0]["sets"]["wide"]["micro_batches"] == 2 and lines[0]["schedule"] == alone[0]["schedule"]
+    sharded, reference = _evals(tmp_path / "mesh.jsonl"), [r for r in alone if r["event"] == "eval"]
+    assert [r["step"] for r in sharded] == [r["step"] for r in reference] == [0, 4, 8, 12]
+    for a, b in zip(sharded, reference):
+        assert a["trained_tokens"] == b["trained_tokens"] and a["positions"] == b["positions"]
+        assert a["steps_main"] == b["steps_main"] and a["steps_wide"] == b["steps_wide"]
+        assert a["held_out"]["chat"]["kl"] == pytest.approx(b["held_out"]["chat"]["kl"], rel=1e-4)
+        assert b["train_kl"] is None or a["train_kl"] == pytest.approx(b["train_kl"], rel=1e-5)
+    assert reference[-1]["held_out"]["chat"]["kl"] != reference[0]["held_out"]["chat"]["kl"]  # it trained
+    import shutil
+    shutil.copytree(tmp_path / "ck" / "step-4", tmp_path / "on-ck" / "step-4")
+    results = testing.ranks(command(tmp_path / "on.jsonl", tmp_path / "on", tmp_path / "on-ck", "--resume", tmp_path / "on-ck" / "step-4"), RANKS)
+    assert [code for code, _, _ in results] == [0] * RANKS, results
+    went_on = _evals(tmp_path / "on.jsonl")
+    assert [r["step"] for r in went_on] == [8, 12]
+    for a, b in zip(went_on, sharded[2:]):
+        assert a["trained_tokens"] == b["trained_tokens"] and a["steps_wide"] == b["steps_wide"]
+        assert a["held_out"]["chat"]["kl"] == pytest.approx(b["held_out"]["chat"]["kl"], rel=1e-6)
+    ended, unbroken = (load_file(str(tmp_path / name / distill.GATHERED_WEIGHTS)) for name in ("on", "mesh"))
+    assert max(float((ended[name].double() - unbroken[name].double()).abs().max()) for name in ended) < 1e-6
+    other = tmp_path / "other.safetensors"
+    sft.write_schedule(other, [sft.MAIN, "wide"], [(i % 2, s) for i, s in enumerate(steps[::-1])])
+    results = testing.ranks(command(tmp_path / "x.jsonl", tmp_path / "x", tmp_path / "x-ck", "--resume",
+                                    tmp_path / "on-ck" / "step-4", "--schedule", other), RANKS)
+    assert all(code != 0 and "written by a run with other settings" in err and "schedule" in err for code, _, err in results), results
+
 # --- the stages that train on the student's own text: writers and trainers -------------------------------------------
 
 EOS = 7
