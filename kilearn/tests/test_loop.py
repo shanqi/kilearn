@@ -359,3 +359,18 @@ def test_a_signal_that_does_not_say_what_it_excludes_is_refused(model):
     trained, as the ratio band once did."""
     with pytest.raises(TypeError, match="must declare excluded"):
         loop.step_loss(model, [_halves_batch()], [_SilentMask()])
+
+
+def test_a_run_turns_off_cudnn_attention_for_the_process(model):
+    """start() leaves SDPA's cuDNN backend off, whatever the process had (loop._no_cudnn_attention), and a step still
+    runs: the other backends take the attention calls."""
+    before = torch.backends.cuda.cudnn_sdp_enabled()
+    try:
+        torch.backends.cuda.enable_cudnn_sdp(True)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+        run = loop.start(model, kp.Full(), "fp32", optimizer)
+        assert not torch.backends.cuda.cudnn_sdp_enabled()
+        metrics = loop.step(model, run, [_one_batch_of_uneven_lengths()], [ks.CrossEntropy()], optimizer)
+        assert metrics.step == 0 and metrics.grad_norm > 0
+    finally:
+        torch.backends.cuda.enable_cudnn_sdp(before)
