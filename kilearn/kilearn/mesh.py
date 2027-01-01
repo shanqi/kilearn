@@ -35,10 +35,11 @@ import torch.distributed as dist
 from torch import nn
 from torch.distributed.constants import default_pg_nccl_timeout, default_pg_timeout
 from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
-from torch.distributed.fsdp import FSDPModule, fully_shard
+from torch.distributed.fsdp import FSDPModule, fully_shard, register_fsdp_forward_method
 from torch.distributed.tensor import DTensor
 
-from kilearn import loop
+from kilearn import loop, onboard, scoring
+from kilearn import model as km
 from kilearn.signals import Batch, Signal
 
 __all__ = ["full_state", "gather", "join", "leave", "load_optimizer_shards", "local", "optimizer_shards", "rank",
@@ -137,7 +138,8 @@ def world(mesh: DeviceMesh) -> int:
 def shard(model: nn.Module, blocks: Iterable[nn.Module], mesh: DeviceMesh) -> None:
     """Shard every parameter of `model` across the mesh, in place: each of `blocks` (the decoder's layers) is its own
     group, gathered for its own forward and freed after it, and whatever is left (embedding, head, final norm) is
-    one group at the root. Call it after the model is whole on this rank's device, with its two-bit graph installed,
+    one group at the root, which the chunked head reaches through the root's own hooks (`_hidden_through_root`).
+    Call it after the model is whole on this rank's device, with its two-bit graph installed,
     and before the optimizer is built: the parameters the optimizer must hold are the shards.
 
     Parameters held on frozen-code grids (kilearn/w2/vq.py) are installed first as well. The trained parts of a held
@@ -153,6 +155,26 @@ def shard(model: nn.Module, blocks: Iterable[nn.Module], mesh: DeviceMesh) -> No
     for block in blocks:
         fully_shard(block, mesh=mesh)
     fully_shard(model, mesh=mesh)
+    _hidden_through_root(model)
+
+
+def _hidden_through_root(model: nn.Module) -> None:
+    """Give the root the backbone as a forward method of its own (scoring.HIDDEN), where the architecture declares an
+    output-layer split (onboard.HEADS). The chunked head runs the backbone and the output layer apart from the model's
+    forward, and only the root's forward hooks gather the root's parameters: called alone, the backbone reads this
+    rank's shard of the embedding. Through this method the hooks run (torch's register_fsdp_forward_method), and the
+    root, as torch's root, keeps its parameters whole until its backward, so the output layer's chunks, made outside
+    any forward and again in the backward pass, read it whole as well; their gradients are reduced and scattered with
+    the root's after the backward, as after the model's own forward."""
+    if km.architecture(model) not in onboard.HEADS:
+        return
+    backbone, _, _ = onboard.head_split(model)
+
+    def hidden(input_ids, **kwargs):
+        return backbone(input_ids=input_ids, **kwargs).last_hidden_state
+
+    setattr(model, scoring.HIDDEN, hidden)
+    register_fsdp_forward_method(model, scoring.HIDDEN)
 
 
 def share(index: torch.Tensor, mesh: DeviceMesh) -> torch.Tensor:

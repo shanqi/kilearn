@@ -201,6 +201,12 @@ def _scores_with_reference(model: nn.Module, batch: Batch, *, teacher_at: Sequen
 # position no signal weighs is not scored: it holds 0, and its per-token loss is 0 whatever a signal makes of that.
 # The split is certified per architecture and contract by the gate (G9): the step's loss and every gradient as the
 # model's own forward gives them.
+#
+# On a mesh (kilearn/mesh.py) the model is the root of torch's fully_shard, and its own forward hooks gather the
+# parameters no block holds (embedding, final norm, output layer). The backbone called apart from that forward would
+# read this rank's shard of them, so the mesh gives the root the backbone as a forward method under this name, run
+# inside the root's hooks; the chunked head reaches the backbone through it where the model has it.
+HIDDEN = "kilearn_hidden"
 
 
 def check_head_chunk(head_chunk) -> None:
@@ -235,9 +241,14 @@ def _capped(logits: torch.Tensor, softcap: float | None) -> torch.Tensor:
 
 
 def _hidden(model: nn.Module, backbone: nn.Module, batch: Batch) -> torch.Tensor:
-    """The last hidden states [B, T, H], from the same inputs the model's own forward is given."""
+    """The last hidden states [B, T, H], from the same inputs the model's own forward is given: through the root's
+    forward method (HIDDEN) on a mesh, from the backbone itself otherwise."""
     kwargs = _forward_inputs(model, batch)
-    hidden = backbone(input_ids=batch.input_ids, **kwargs).last_hidden_state
+    through_root = getattr(model, HIDDEN, None)
+    if through_root is not None:
+        hidden = through_root(input_ids=batch.input_ids, **kwargs)
+    else:
+        hidden = backbone(input_ids=batch.input_ids, **kwargs).last_hidden_state
     if hidden.ndim != 3 or hidden.shape[:2] != batch.labels.shape:
         raise ValueError("the hidden states must match the labels shape [B, T] with a feature axis")
     return hidden
