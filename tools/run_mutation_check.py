@@ -1463,12 +1463,12 @@ MUTATIONS = [
 # The device tier's registry (`--t1`): caught by kilearn_run/selfcheck/t1 on MPS or a CUDA card (checked on MPS).
 VQ, ROLLOUT_K, LOOP_K, ADAPTERS_K = "kilearn/w2/vq.py", "kilearn/rollout.py", "kilearn/loop.py", "kilearn/adapters.py"
 T1 = [
-    ("t1 vq: a bf16 decode with a table per block of rows adds offsets made on the CPU", VQ,
-     "idx = idx + torch.arange(idx.shape[-1], device=idx.device) // inp * grid.dim // grid.rows_per_table * grid.entries",
-     "idx = idx + torch.arange(idx.shape[-1]) // inp * grid.dim // grid.rows_per_table * grid.entries"),
-    ("t1 vq: the bf16 decode's backward adds table offsets made on the CPU", VQ,
-     "                    idx = idx + torch.arange(idx.shape[-1], device=idx.device) // inp * grid.dim \\\n",
-     "                    idx = idx + torch.arange(idx.shape[-1]) // inp * grid.dim \\\n"),
+    ("t1 vq: a decode's table offsets (a table per block of rows) are made on the CPU", VQ,
+     "        _OFFSETS[key] = torch.arange(n, device=device) // inp * grid.dim // grid.rows_per_table * grid.entries",
+     "        _OFFSETS[key] = torch.arange(n) // inp * grid.dim // grid.rows_per_table * grid.entries"),
+    ("t1 vq: a chunk of matrices takes its per-matrix offsets made on the CPU", VQ,
+     "    return idx + torch.arange(idx.shape[0], device=idx.device).unsqueeze(-1) * per_matrix",
+     "    return idx + torch.arange(idx.shape[0]).unsqueeze(-1) * per_matrix"),
     ("t1 rollout: the reference sampler draws from a generator on the CPU", ROLLOUT_K,
      "        g = torch.Generator(device=prompts.device).manual_seed(seed)\n",
      "        g = torch.Generator().manual_seed(seed)\n"),
