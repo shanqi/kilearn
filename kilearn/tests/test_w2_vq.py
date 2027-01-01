@@ -437,6 +437,65 @@ def test_stage_optimizer_trains_the_frozen_code_kinds_it_is_given_at_their_rates
         distill.stage_optimizer(model, False, 1e-2, 1e-3, lr_vq={"latents": 1e-3})
 
 
+def test_a_stage_says_which_of_the_rates_it_is_given_train_and_refuses_to_train_nothing():
+    """`what_trains`, a stage's start line: of the `--lr-vq` rates, those of the kinds the model has parts of, the kinds
+    it has none of by name, and how many angles train, a frozen-code rotation's beside the two-bit ones'. They are what
+    `stage_optimizer` trains. Without two-bit linears and without such a kind nothing would train, which is refused."""
+    from kilearn.w2 import distill
+
+    model = _Tiny()
+    vq.install(model, SITES, signs={"b.weight": w2.seeded_signs(64, 2)})
+    angles = model.b.weight_q.angles.numel()
+    asked = {"codebook": 1e-4, "rotation": 1e-3, "affine_mins": 1e-2}
+    assert distill.what_trains(model, lr_vq=asked) == {"lr_vq": asked, "lr_vq_absent": [], "angles_trained": angles}
+    assert distill.what_trains(model, lr_vq={"codebook": 1e-4})["angles_trained"] == 0  # the rotation is held
+    affine = _Tiny()
+    vq.install(affine, vq.SiteMap({r"a\.weight": vq.Site(AFF), r"b\.weight": vq.Site(AFF, vq.Rotation(64, trainable=False))}))
+    assert distill.what_trains(affine, lr_vq=asked) == {"lr_vq": {"affine_mins": 1e-2}, "lr_vq_absent": ["codebook", "rotation"],
+                                                        "angles_trained": 0}
+    _, optimizer = distill.stage_optimizer(affine, False, 1e-2, 1e-3, lr_vq=asked)
+    assert [g["kind"] for g in optimizer.param_groups] == ["vq_affine_mins"]
+    for rates in (None, {"codebook": 1e-4}):
+        with pytest.raises(ValueError, match="nothing to train"):
+            distill.what_trains(affine, lr_vq=rates)
+
+    from kilearn.testing import tiny_config
+    two_bit = km.build(tiny_config(), seed=0)
+    onboard.install(two_bit, "w2-h32-fp32", seed=0)
+    assert distill.what_trains(two_bit) == {"lr_vq": None, "lr_vq_absent": [], "angles_trained": 0}
+    assert distill.what_trains(two_bit, lr_rotation=1e-3, lr_vq={"codebook": 1e-4}) == {
+        "lr_vq": None, "lr_vq_absent": ["codebook"], "angles_trained": distill.angle_count(two_bit)}
+
+
+def test_the_stages_rotation_reading_is_over_the_frozen_code_rotations_that_train_too():
+    """`distill.rotation_moved`, the log's "how far the trained rotations are": a frozen-code rotation that trains is
+    read with the two-bit ones, its largest angle and the root mean square; one that is held, by the run or by its
+    site, is not, and with none training the reading is None. On a mesh the ranks' parts make the whole."""
+    from kilearn import mesh as kmesh
+    from kilearn.testing import patched
+    from kilearn.w2 import distill
+
+    model = _Tiny()
+    vq.install(model, vq.SiteMap({r"a\.weight": vq.Site(AFF, vq.Rotation(32, trainable=False)),
+                                  r"b\.weight": vq.Site(VEC, vq.Rotation(64))}))
+    with torch.no_grad():
+        model.a.weight_q.angles.fill_(0.9)  # its site holds it: never part of the reading
+        model.b.weight_q.angles.uniform_(-0.01, 0.01, generator=torch.Generator().manual_seed(0))
+        model.b.weight_q.angles[-1, 0] = -0.7
+    distill.stage_optimizer(model, False, 1e-2, 1e-3, lr_vq={"codebook": 1e-4})
+    assert distill.rotation_moved(model) == (None, None)
+    distill.stage_optimizer(model, False, 1e-2, 1e-3, lr_vq={"codebook": 1e-4, "rotation": 1e-3})
+    trained = model.b.weight_q.angles
+    rms = float(trained.detach().double().square().mean().sqrt())
+    assert distill.rotation_moved(model) == pytest.approx((0.7, rms)) and rms < 0.1
+    cut = trained.shape[0] // 2
+    rest = trained.detach()[cut:].double()
+    other = (float(rest.square().sum()), rest.numel(), float(rest.abs().max()))
+    with patched(kmesh, sharded=lambda t: t.shape == trained.shape, local=lambda t: t[:cut],
+                 gather=lambda mine, mesh: [mine, other]):
+        assert distill.rotation_moved(model, mesh=object()) == pytest.approx((0.7, rms))
+
+
 def test_a_resumed_stage_reads_its_optimizer_back_by_kind_whatever_order_the_rates_are_named_in():
     """A checkpoint's optimizer is read back by position, and the rates may be named in another order when the run is
     started again: each kind keeps its own rate and moments, and the next step is the unbroken run's to the bit.
@@ -2025,6 +2084,44 @@ def test_a_moe_model_trains_on_bf16_decoded_experts_with_and_without_recompute(t
     vq.to_plain(models["fp32"])
     plain, reference = km.stored_state(bf16), km.stored_state(models["fp32"])
     assert plain.keys() == reference.keys() and all(torch.equal(plain[n], reference[n]) for n in plain)
+
+
+@pytest.mark.parametrize("hold", ["a block", "for good"])
+def test_a_hold_that_fails_part_way_lets_go_of_what_it_had_decoded(tmp_path, monkeypatch, hold):
+    """A decode that fails in the middle of `hold_decoded` or `keep_decoded` (a card out of memory) leaves the model as it
+    was: every weight the call had decoded is let go, and the next forward reads the trained parts as they are then.
+    What was kept before the call stays kept. Before, the decoded weights stayed for good and later forwards read
+    them, whatever the parts had become."""
+    model, ids = _held_qwen4(tmp_path)
+    held, first = vq.frozen(model), model.model.layers[0]
+    early = vq.keep_decoded(first)
+    assert 0 < early < len(held) - 3
+    calls, real = [], vq.FrozenCodes.forward
+
+    def failing(self, dtype=None):
+        calls.append(self)
+        if len(calls) == 4:
+            raise MemoryError("the fourth decode")
+        return real(self, dtype)
+
+    with monkeypatch.context() as patch, pytest.raises(MemoryError, match="the fourth decode"):
+        patch.setattr(vq.FrozenCodes, "forward", failing)
+        if hold == "a block":
+            with vq.hold_decoded(model):
+                raise AssertionError("the hold failed, so its block does not run")
+        vq.keep_decoded(model)
+    assert len(calls) == 4
+    kept = {f"{path}.{attr}" for path, owner in model.named_modules() for attr in owner.__dict__.get(vq._KEPT, {})}
+    assert kept == {f"model.layers.0.{name}" for name in vq.frozen(first)} and len(kept) == early
+    assert all(owner.__dict__.get(vq._KEPT) != {} for owner in model.modules())  # and no empty record either
+    for name in held:
+        owner, attr = vq._owner(model, name)
+        assert (getattr(owner, attr).device.type == "meta") == (name not in kept)
+    with torch.no_grad():
+        before = model(ids).logits
+        for q in calls[:3]:  # decoded by the call that failed
+            (q.codebook if hasattr(q, "codebook") else q.affine_scales).mul_(1.5)
+        assert not torch.equal(model(ids).logits, before)
 
 
 def test_held_weights_are_decoded_once_and_read_by_every_forward_until_let_go(tmp_path, monkeypatch):

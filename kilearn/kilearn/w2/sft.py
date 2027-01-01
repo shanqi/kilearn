@@ -433,6 +433,7 @@ def _run(args, model: nn.Module, precision: str, start: dict, chat: ChatRows, ta
     `held_on` the site map of the student's frozen-code grids (None without), which every save carries on. `sets`
     (MAIN's first) and `schedule`: a run of several sets, each step the set and rows the schedule names."""
     rates = distill.vq_rates(getattr(args, "lr_vq", None))  # the frozen-code kinds that train, if the student has any
+    trains = distill.what_trains(model, lr_rotation=args.lr_rotation, lr_vq=rates)  # a run of nothing stops before its log
     save_at = sorted(set(getattr(args, "save_at", None) or []))  # checked by `train`, before anything was loaded
     sets = sets or [(MAIN, chat, targets, args.batch_rows, args.micro_batches)]
     for stored in [*(s[2] for s in sets), *(t for _, t in held.values()), *([plain[1]] if plain else [])]:
@@ -511,7 +512,7 @@ def _run(args, model: nn.Module, precision: str, start: dict, chat: ChatRows, ta
     # The widest block whose trained rotation is one matrix product (`w2.DENSE_BLOCK`); wider ones go stage by stage.
     # A wheel fixes it, and a run's notes say which arithmetic each stage ran.
     emit({"event": "start", "stage": "sft", "precision": precision, **start, "two_bit_linears": len(sites), "ranks": ranks,
-          "frozen_code_parameters": len(vq.frozen(model)), "lr_vq": rates,
+          "frozen_code_parameters": len(vq.frozen(model)), **trains,
           "rotation_products_to": w2.DENSE_BLOCK,
           "rows": list(chat.rows.shape), "parts": {name: int((chat.part == i).sum()) for i, name in enumerate(chat.parts)},
           "trained_tokens_in_rows": int(chat.trained.sum()), "tokens_in_rows": int(chat.length.sum()),
@@ -529,7 +530,6 @@ def _run(args, model: nn.Module, precision: str, start: dict, chat: ChatRows, ta
           "lam": args.lam, "temperature": args.temperature, "lr_latent": args.lr_latent, "lr_scale": args.lr_scale,
           "lr_floor": args.lr_floor, "lr_rotation": args.lr_rotation,
           "rotation": args.rotation if args.lr_rotation is not None else None,
-          "angles_trained": distill.angle_count(model) if args.lr_rotation is not None else 0,
           "seed": args.seed, "k": targets.k, "batch_rows": args.batch_rows, "micro_batches": args.micro_batches})
     params, optimizer = distill.stage_optimizer(model, False, args.lr_scale, args.lr_latent, args.fused,
                                      lr_rotation=args.lr_rotation, rotation=args.rotation,

@@ -812,23 +812,37 @@ def _keep(model: nn.Module, dtype: torch.dtype | None = None,
           islands: Collection[str] = ()) -> list[tuple[nn.Module, str]]:
     """Every held parameter not kept already, decoded once as its forward decodes it (in its `decode_dtype`, then
     the layer's dtype), then in `dtype` if given unless `islands` names it, and kept where the layer reads it.
-    Returns what it kept."""
+    Returns what it kept. When a decode fails (a card out of memory) what this call kept is let go."""
     parts = _sharded(model)
     if parts:
         raise ValueError(f"the model is sharded: this rank holds its part of {len(parts)} held parameters, e.g. "
                          f"{parts[:3]}, which decode to nothing. A model whose weights are held whole decodes them")
     mine = []
-    for path, owner in model.named_modules():
-        for attr, q in _held(owner).items():
-            kept = owner.__dict__.setdefault(_KEPT, {})
-            if attr in kept:
-                continue
-            weight = q().to(owner._frozen_codes_dtype[attr])
-            own = (f"{path}.{attr}" if path else attr) in islands
-            kept[attr] = weight if dtype is None or own else weight.to(dtype)
-            object.__setattr__(owner, attr, kept[attr])
-            mine.append((owner, attr))
+    try:
+        for path, owner in model.named_modules():
+            for attr, q in _held(owner).items():
+                if attr in owner.__dict__.get(_KEPT, {}):
+                    continue
+                weight = q().to(owner._frozen_codes_dtype[attr])
+                own = (f"{path}.{attr}" if path else attr) in islands
+                weight = weight if dtype is None or own else weight.to(dtype)
+                owner.__dict__.setdefault(_KEPT, {})[attr] = weight
+                object.__setattr__(owner, attr, weight)
+                mine.append((owner, attr))
+    except BaseException:
+        _let_go(mine)
+        raise
     return mine
+
+
+def _let_go(mine: Sequence[tuple[nn.Module, str]]) -> None:
+    """What `_keep` kept, by its return: every later forward decodes those parameters again."""
+    for owner, attr in mine:
+        kept = owner.__dict__[_KEPT]
+        del kept[attr]
+        if not kept:
+            del owner.__dict__[_KEPT]
+        _placeholder(owner, attr, _held(owner)[attr])
 
 
 @contextlib.contextmanager
@@ -846,12 +860,7 @@ def hold_decoded(model: nn.Module, dtype: torch.dtype | None = None, *, islands:
     try:
         yield
     finally:
-        for owner, attr in mine:
-            kept = owner.__dict__[_KEPT]
-            del kept[attr]
-            if not kept:
-                del owner.__dict__[_KEPT]
-            _placeholder(owner, attr, _held(owner)[attr])
+        _let_go(mine)
 
 
 def keep_decoded(model: nn.Module, dtype: torch.dtype | None = None, *, islands: Collection[str] = ()) -> int:

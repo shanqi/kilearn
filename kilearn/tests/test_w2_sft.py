@@ -497,7 +497,8 @@ def test_the_stage_runs_on_an_accelerator_and_scores_what_the_cpu_scores(files, 
 def test_a_student_on_frozen_code_grids_trains_its_grids_parts_and_saves_held(files, tmp_path):
     """SFT on a student held on frozen-code grids (`frozen_code_start`): with a rate for each kind the grids' parts
     move and nothing else does, and the saved student carries the site map, loads held, and scores what the run last
-    scored. Negative control: without --lr-vq there is nothing to train."""
+    scored. The log counts the rotation's angles among those that train and says how far they have moved. Without
+    --lr-vq there is nothing to train: refused before the run has a log."""
     frozen_code_start(files["teacher"], tmp_path / "start")
     rates = {"codebook": 1e-2, "row_scales": 1e-2, "affine_scales": 1e-2, "affine_mins": 1e-2, "rotation": 1e-3}
     records = sft.train(_args(files, tmp_path / "held.jsonl", student=str(tmp_path / "start"), save=str(tmp_path / "out"),
@@ -515,8 +516,34 @@ def test_a_student_on_frozen_code_grids_trains_its_grids_parts_and_saves_held(fi
     targets = kt.load(files["held"]["targets"], rows=held.rows, teacher_digest=start["teacher_digest"])
     final = sft.evaluate(after, manifest["precision"], held, targets, batch_rows=8, device="cpu")
     assert final["kl"] == pytest.approx(evals[-1]["held_out"]["chat"]["kl"], abs=1e-6)
+    angles = [after.get_parameter(n).detach() for n in vq.trained_names(after)["rotation"]]
+    assert start["angles_trained"] == sum(a.numel() for a in angles) > 0 and start["lr_vq_absent"] == []
+    assert evals[0]["rotation_largest_angle"] == 0.0
+    assert evals[-1]["rotation_largest_angle"] == pytest.approx(max(float(a.abs().max()) for a in angles))
+    assert evals[-1]["rotation_largest_angle"] >= evals[-1]["rotation_rms_angle"] > 0
     with pytest.raises(ValueError, match="nothing to train"):
         sft.train(_args(files, tmp_path / "none.jsonl", student=str(tmp_path / "start"), steps=1))
+    assert not (tmp_path / "none.jsonl").exists()
+
+
+def test_a_rate_for_a_part_the_student_does_not_have_is_logged_as_absent_not_as_training(files, tmp_path):
+    """`--lr-vq` with a kind the student has no part of: the run goes on with the kinds it has, and its start line gives
+    their rates alone and names the others. A rotation without a rate is held, and is logged so."""
+    only = vq.SiteMap({r".*\.self_attn\.[qkvo]_proj\.weight": vq.Site(vq.Affine(bits=3, group=16))})
+    frozen_code_start(files["teacher"], tmp_path / "affine", sites=only)
+    frozen_code_start(files["teacher"], tmp_path / "start")
+    asked = ["codebook=1e-2", "affine_scales=1e-2"]
+    run = lambda name, student, rates: sft.train(_args(files, tmp_path / f"{name}.jsonl", student=str(student), steps=1,
+                                                      eval_every=1, lr_vq=rates))
+    affine = run("affine", tmp_path / "affine", asked)
+    assert affine[0]["lr_vq"] == {"affine_scales": 1e-2} and affine[0]["lr_vq_absent"] == ["codebook"]
+    two_bit = run("two-bit", files["student"], asked)
+    assert two_bit[0]["lr_vq"] is None and two_bit[0]["lr_vq_absent"] == ["affine_scales", "codebook"]
+    both = run("both", tmp_path / "start", asked)
+    assert both[0]["lr_vq"] == {"codebook": 1e-2, "affine_scales": 1e-2} and both[0]["lr_vq_absent"] == []
+    for records in (affine, two_bit, both):
+        assert records[0]["angles_trained"] == 0
+        assert all(e["rotation_largest_angle"] is None for e in records if e["event"] == "eval")
 
 
 def _schedule(path, names, steps):

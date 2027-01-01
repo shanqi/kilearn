@@ -1577,8 +1577,9 @@ def test_a_student_on_frozen_code_grids_trains_its_grids_parts_and_saves_held(fi
     """opd on a student held on frozen-code grids: with a rate for each kind the grids' parts move (codebooks, row
     scales, affine scales and minimums, the rotation's angles) and nothing else does: the codes, and every weight
     that is on no grid. The saved student carries the site map, loads held as the start was, with the teacher as
-    its parent, and scores what the run last scored. Negative controls: without --lr-vq there is nothing to train,
-    and a plain 16-bit artifact is not a student."""
+    its parent, and scores what the run last scored. The log counts the rotation's angles among those that train and
+    says how far they have moved. Negative controls: without --lr-vq there is nothing to train, and a plain 16-bit
+    artifact is not a student."""
     records = policy.train(_args(files, tmp_path / "held.jsonl", "opd", student=str(held_start), steps=3, eval_every=3,
                                  lr_vq=["%s=%g" % kv for kv in RATES.items()], save=str(tmp_path / "out")))
     start, evals = records[0], _evals(records)
@@ -1600,10 +1601,38 @@ def test_a_student_on_frozen_code_grids_trains_its_grids_parts_and_saves_held(fi
     again = policy.evaluate(after, manifest["precision"], teacher, "fp32", prompts, count=8, samples=8,
                             max_new_tokens=8, eos_token_id=None, reward=None)
     assert again["reverse_kl"] == pytest.approx(evals[-1]["held_out"]["reverse_kl"], abs=1e-6)
+    angles = [after.get_parameter(n).detach() for n in vq.trained_names(after)["rotation"]]
+    assert start["angles_trained"] == sum(a.numel() for a in angles) > 0 and start["lr_vq_absent"] == []
+    assert evals[0]["rotation_largest_angle"] == 0.0
+    assert evals[-1]["rotation_largest_angle"] == pytest.approx(max(float(a.abs().max()) for a in angles))
+    assert evals[-1]["rotation_largest_angle"] >= evals[-1]["rotation_rms_angle"] > 0
     with pytest.raises(ValueError, match="nothing to train"):
         policy.train(_args(files, tmp_path / "none.jsonl", "opd", student=str(held_start), steps=1, eval_every=1))
     with pytest.raises(ValueError, match="not a quantized student"):
         policy.train(_args(files, tmp_path / "plain.jsonl", "opd", student=str(files["teacher"]), steps=1, eval_every=1))
+
+
+def test_a_trainer_with_nothing_to_train_is_refused_before_it_claims_its_folder(files, held_start, tmp_path):
+    """A student on frozen-code grids alone and no rate for any part it has: the trainer stops before it reads a prompt,
+    writes a log or claims its --rollouts folder, so no writer spends a round on a run that will not train. Before,
+    it wrote the run's record and its start line first. Positive control: with a rate the folder is claimed."""
+    folder, log = tmp_path / "rollouts", tmp_path / "none.jsonl"
+    trainer = dict(student=str(held_start), rollouts=str(folder), steps=1, eval_every=1, refresh=1, lag=0, wait_minutes=0.001)
+    absent = dict(trainer, prompts=str(tmp_path / "no-such-prompts"))
+    for rates in (None, []):
+        with pytest.raises(ValueError, match="nothing to train"):
+            policy.train(_args(files, log, "opd", lr_vq=rates, **absent))
+    assert not folder.exists() and not log.exists()
+    with pytest.raises(TimeoutError):  # no writer here
+        policy.train(_args(files, log, "opd", lr_vq=["codebook=1e-2"], **trainer))
+    start = json.loads(log.read_text(encoding="utf-8").splitlines()[0])
+    assert policy.run_file(folder).exists() and start["lr_vq"] == {"codebook": 1e-2}
+
+
+def test_a_two_bit_student_given_a_frozen_code_rate_logs_that_it_has_no_such_part(files, tmp_path):
+    start = policy.train(_args(files, tmp_path / "absent.jsonl", "opd", steps=1, eval_every=1, eval_samples=2, samples=4,
+                               lr_vq=["codebook=1e-2"]))[0]
+    assert start["lr_vq"] is None and start["lr_vq_absent"] == ["codebook"] and start["angles_trained"] == 0
 
 
 def test_a_gathered_student_on_frozen_code_grids_reads_back_and_assembles_held(files, held_start, tmp_path):
@@ -1958,6 +1987,12 @@ def test_sharded_sft_on_a_student_kept_in_bf16_goes_on_from_its_checkpoint(kept_
         results = testing.ranks(_process("sft", values), 2)
         assert [code for code, _, _ in results] == [0, 0], results
     _went_on_as_the_whole_run(student_dir, tmp_path / "whole", tmp_path / "again", tmp_path / "ck" / "step-2")
+    # How far the log says the frozen-code rotations have moved, each rank holding its part, is how far they are.
+    last = _evals([json.loads(line) for line in (tmp_path / "whole.jsonl").read_text(encoding="utf-8").splitlines()])[-1]
+    student, _ = distill.read_gathered(tmp_path / "whole")
+    angles = torch.cat([student.get_parameter(n).detach().double().flatten() for n in vq.trained_names(student)["rotation"]])
+    assert last["rotation_largest_angle"] == pytest.approx(float(angles.abs().max()), rel=1e-6) and float(angles.abs().max()) > 0
+    assert last["rotation_rms_angle"] == pytest.approx(float(angles.square().mean().sqrt()), rel=1e-6)
 
 
 def test_sharded_trainers_kept_in_bf16_go_on_from_their_checkpoint(files, kept_bf16, tmp_path):

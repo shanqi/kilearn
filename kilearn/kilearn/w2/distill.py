@@ -45,7 +45,7 @@ __all__ = ["CODES_FILE", "CodeLog", "GATHERED_FILE", "GATHERED_WEIGHTS", "Weight
            "offset_numbers", "offset_ramp", "offset_steps", "offsets_changed", "offsets_in_use", "packed_codes",
            "part_folder", "probe_offsets", "protected_names", "quantized_start", "read_gathered", "read_rows", "refuse_existing", "run_precision",
            "rotation_moved", "rotation_trains", "schedule", "shards_file", "sign_count", "signs_flipped",
-           "stage_optimizer", "take_targets", "teacher_slice", "vq_rates", "write_gathered"]
+           "stage_optimizer", "take_targets", "teacher_slice", "vq_rates", "what_trains", "write_gathered"]
 
 
 def read_rows(path: str | Path) -> torch.Tensor:
@@ -162,6 +162,27 @@ def vq_rates(pairs: Sequence[str] | Mapping[str, float] | None) -> dict[str, flo
     if unknown:
         raise ValueError(f"unknown frozen-code kinds {unknown}; known: {list(vq.KINDS)}")
     return {kind: float(rate) for kind, rate in rates.items()}
+
+
+def what_trains(model: nn.Module, *, lr_rotation: float | None = None, lr_vq: Mapping[str, float] | None = None) -> dict:
+    """What a stage's start line says of the rates it was given, as `stage_optimizer` will take them: `lr_vq`, the rates
+    of the frozen-code kinds `model` has parts of (None when none of them trains); `lr_vq_absent`, the kinds given a
+    rate that it has no part of; `angles_trained`, over the two-bit rotations (`lr_rotation`) and the frozen-code ones
+    (the kind "rotation"). A model in which nothing would train is refused: a stage asks before it writes its log or
+    claims a folder."""
+    parts = vq.trained_names(model)
+    trains = {kind: rate for kind, rate in (lr_vq or {}).items() if parts[kind]}
+    if not trains and not w2.scale_names(model) + w2.table_scale_names(model):
+        raise _nothing_to_train(model)
+    angles = angle_count(model) if lr_rotation is not None else 0
+    if "rotation" in trains:
+        angles += sum(model.get_parameter(name).numel() for name in parts["rotation"])
+    return {"lr_vq": trains or None, "lr_vq_absent": sorted(set(lr_vq or {}) - set(trains)), "angles_trained": angles}
+
+
+def _nothing_to_train(model: nn.Module) -> ValueError:
+    return ValueError("nothing to train: the model has no two-bit linears, and no rate is given (lr_vq, --lr-vq KIND=RATE) "
+                      f"to a frozen-code kind it has parts of: {[k for k, names in vq.trained_names(model).items() if names]}")
 
 
 def quantized_start(artifact: str | Path, manifest: Mapping) -> tuple[str, dict | None]:
@@ -619,8 +640,7 @@ def stage_optimizer(model: nn.Module, frozen: bool, lr_scale: float, lr_latent: 
     groups = [{"params": [model.get_parameter(n) for n in names], "lr": lr, "base": lr, "kind": kind}
               for kind, names, lr in chosen if names]
     if not groups:
-        raise ValueError("nothing to train: the model has no two-bit linears, and no frozen-code kind is given a rate "
-                         f"(lr_vq, --lr-vq KIND=RATE, of {list(vq.KINDS)})")
+        raise _nothing_to_train(model)
     optimizer = torch.optim.AdamW(groups, weight_decay=0.0, **({"fused": True} if fused else {"foreach": False}))
     # The offset latents as the optimizer holds them, by name, for `offset_adam_parts`: on a mesh the module's own
     # attribute is not always the parameter the optimizer's state is keyed by.
@@ -936,15 +956,20 @@ def rotation_trains(args, tokens: int) -> bool:
 
 def rotation_moved(model: nn.Module, mesh=None) -> tuple[float | None, float | None]:
     """How far the trained rotations are from the Hadamard matrix, in radians: the largest angle in magnitude and
-    the root mean square over every angle; (None, None) while the rotation is fixed. On a mesh each rank reduces
-    its part of every sharded set of angles (largest magnitude, sum of squares, count) and the parts are combined;
-    a set that is whole on every rank at this moment is counted once, as for the signs."""
-    names = w2.angle_names(model)
+    the root mean square over every angle, the two-bit linears' and those of the frozen-code grids whose rotation the
+    run trains; (None, None) while every rotation is fixed. On a mesh each rank reduces its part of every sharded
+    set of angles (largest magnitude, sum of squares, count) and the parts are combined; a set that is whole on
+    every rank at this moment is counted once, as for the signs."""
+    held = [name for name in vq.trained_names(model)["rotation"] if model.get_parameter(name).requires_grad]
+    names = [*w2.angle_names(model), *held]
     if not names:
         return None, None
-    if mesh is None:
+    if mesh is None and not held:
         return w2.rotation_moved(model)
     angles = [model.get_parameter(name).detach() for name in names]
+    if mesh is None:
+        every = torch.cat([a.flatten().cpu().double() for a in angles])  # MPS holds no float64
+        return float(every.abs().max()), float(every.square().mean().sqrt())
     parts = [kmesh.local(t).double() for t in angles if kmesh.sharded(t)]
     whole = [t.double() for t in angles if not kmesh.sharded(t)]
     mine = (sum(float(p.square().sum()) for p in parts), sum(p.numel() for p in parts),
