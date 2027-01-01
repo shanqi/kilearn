@@ -519,6 +519,7 @@ def test_a_student_on_frozen_code_grids_trains_its_grids_parts_and_saves_held(fi
     angles = [after.get_parameter(n).detach() for n in vq.trained_names(after)["rotation"]]
     assert start["angles_trained"] == sum(a.numel() for a in angles) > 0 and start["lr_vq_absent"] == []
     assert evals[0]["rotation_largest_angle"] == 0.0
+    assert all(e["codes_changed"] is None for e in evals)  # no two-bit codes to change: not "none of them changed"
     assert evals[-1]["rotation_largest_angle"] == pytest.approx(max(float(a.abs().max()) for a in angles))
     assert evals[-1]["rotation_largest_angle"] >= evals[-1]["rotation_rms_angle"] > 0
     with pytest.raises(ValueError, match="nothing to train"):

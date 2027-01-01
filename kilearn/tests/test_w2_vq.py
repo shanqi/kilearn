@@ -1000,7 +1000,8 @@ if mesh is not None:
     whole = [n for n, p in model.named_parameters() if not kmesh.sharded(p)]
     facts.update(whole_in_blocks=sum(n.startswith("model.layers.") for n in whole), whole_at_root=len(whole))
     kmesh.reshard(model)
-    for what, call in (("moved_alone", lambda: vq.rotation_moved(model)), ("plain", lambda: vq.to_plain(model))):
+    for what, call in (("moved_alone", lambda: vq.rotation_moved(model)), ("plain", lambda: vq.to_plain(model)),
+                       ("kept", lambda: vq.keep_decoded(model))):
         try:
             call()
             facts[what] = "ran"
@@ -1058,7 +1059,7 @@ def test_held_parameters_sharded_over_two_ranks_take_the_step_one_rank_takes(tmp
             assert facts["buffers"] == [[False, [8, 1024]], [False, [32]]]  # codes and signs: whole on every rank
             assert facts["whole_in_blocks"] == 0 and facts["whole_at_root"] > 0
             assert "give rotation_moved the run's mesh" in facts["moved_alone"]
-            assert "the model is sharded" in facts["plain"]
+            assert "the model is sharded" in facts["plain"] and "the model is sharded" in facts["kept"]
     # Two ranks: the tables of the 8 experts are cut by expert, 4 and 4; the five rows of angles 3 and 2.
     first, second = sorted(said["two"], key=lambda facts: facts["rank"])
     assert first["codebook"] == [[8, 64, 2], [4, 64, 2], [0, 4]]
@@ -1126,6 +1127,9 @@ def test_the_largest_angle_of_a_sharded_model_is_reduced_over_every_rank():
             vq.rotation_moved(model)
         with pytest.raises(ValueError, match="the model is sharded"):
             vq.to_plain(model)
+        with pytest.raises(ValueError, match="the model is sharded"), vq.hold_decoded(model):
+            raise AssertionError("refused, so its block does not run")
+        assert all(vq._KEPT not in owner.__dict__ for owner in model.modules())
         with torch.no_grad():  # a fixed rotation's angles are whole on the rank: counted as they are
             model.a.weight_q.angles[0, 0] = 0.9
         assert vq.rotation_moved(model, mesh=object()) == pytest.approx(0.9)
@@ -2084,6 +2088,23 @@ def test_a_moe_model_trains_on_bf16_decoded_experts_with_and_without_recompute(t
     vq.to_plain(models["fp32"])
     plain, reference = km.stored_state(bf16), km.stored_state(models["fp32"])
     assert plain.keys() == reference.keys() and all(torch.equal(plain[n], reference[n]) for n in plain)
+
+
+def test_held_weights_are_decoded_in_the_dtype_the_forward_decodes_in(tmp_path):
+    """A model set to decode in bf16 (`decode_in`) whose layers run in fp32: the weight a hold keeps is the bf16 decode, as
+    the forward makes it, so the logits are the plain forward's to the bit. Negative control: an fp32 decode, which is
+    what a hold that ignored the setting would keep, gives others."""
+    model, ids = _held_qwen4(tmp_path)
+    with torch.no_grad():
+        in_fp32 = model(ids).logits
+        narrow = vq.decode_in(model, torch.bfloat16)
+        plain = model(ids).logits
+        assert narrow and not torch.equal(plain, in_fp32)
+        with vq.hold_decoded(model):
+            for name in narrow:
+                weight = getattr(*vq._owner(model, name))
+                assert weight.dtype == torch.float32 and torch.equal(weight, weight.to(torch.bfloat16).float())
+            assert torch.equal(model(ids).logits, plain)
 
 
 @pytest.mark.parametrize("hold", ["a block", "for good"])
