@@ -693,6 +693,11 @@ module kilearn.w2.vq
   to_plain: def kilearn.w2.vq.to_plain(model: 'nn.Module') -> 'tuple[str, ...]'
   trained_names: def kilearn.w2.vq.trained_names(model: 'nn.Module') -> 'dict[str, tuple[str, ...]]'
 
+module kilearn.w2.vq_kernels
+  available: def kilearn.w2.vq_kernels.available() -> 'bool'
+  backward: def kilearn.w2.vq_kernels.backward(books: 'torch.Tensor', rows: 'torch.Tensor', codes: 'torch.Tensor', grad: 'torch.Tensor', grid, out: 'int', inp: 'int', *, want_rows: 'bool', want_book: 'bool')
+  decode: def kilearn.w2.vq_kernels.decode(books: 'torch.Tensor', rows: 'torch.Tensor', codes: 'torch.Tensor', grid, out: 'int', inp: 'int', dtype: 'torch.dtype') -> 'torch.Tensor'
+
 module kilearn_cloud
   ArtifactRef: class kilearn_cloud.ArtifactRef(kilearn_cloud.Document)(value: 'dict')
     .content_digest: property
