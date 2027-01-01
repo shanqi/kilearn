@@ -1627,7 +1627,7 @@ def _train(args, reward: Reward | None, opened: contextlib.ExitStack) -> list[di
         if not all(found):
             raise ValueError(f"{args.resume}: the optimizer state of rank {[r for r, ok in enumerate(found) if not ok]} "
                              "is not the bytes the checkpoint records")
-        kmesh.load_optimizer_shards(optimizer, torch.load(io.BytesIO(payload), map_location="cpu", weights_only=True), mesh)
+        distill.load_stage_optimizer(optimizer, torch.load(io.BytesIO(payload), map_location="cpu", weights_only=True), mesh)
         del payload
         written = resume["written"]
         emit({"event": "resume", "precision": precision, "step": first, "from": str(args.resume)})

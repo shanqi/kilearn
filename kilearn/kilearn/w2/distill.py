@@ -41,7 +41,7 @@ from kilearn.w2 import vq
 from kilearn.w2.codec import _float64
 
 __all__ = ["CODES_FILE", "CodeLog", "GATHERED_FILE", "GATHERED_WEIGHTS", "WeightAverage", "angle_count", "assemble",
-           "codes_changed", "confidence", "evaluate", "gather_student", "memory", "mesh_memory", "offset_line",
+           "codes_changed", "confidence", "evaluate", "gather_student", "load_stage_optimizer", "memory", "mesh_memory", "offset_line",
            "offset_numbers", "offset_ramp", "offset_steps", "offsets_changed", "offsets_in_use", "packed_codes",
            "part_folder", "probe_offsets", "protected_names", "quantized_start", "read_gathered", "read_rows", "refuse_existing", "run_precision",
            "rotation_moved", "rotation_trains", "schedule", "shards_file", "sign_count", "signs_flipped",
@@ -626,6 +626,21 @@ def stage_optimizer(model: nn.Module, frozen: bool, lr_scale: float, lr_latent: 
     # attribute is not always the parameter the optimizer's state is keyed by.
     optimizer.w2_offsets = {} if lr_offset is None else {n: model.get_parameter(n) for n in w2.offset_names(model)}
     return params, optimizer
+
+
+def load_stage_optimizer(optimizer: torch.optim.Optimizer, state: dict, mesh) -> None:
+    """This rank's part of a checkpoint's optimizer (`mesh.optimizer_shards`) into a resumed stage's
+    (`stage_optimizer`), each group into the group of its `kind`. The mesh reads the state back by position, and the
+    frozen-code groups stand in the order `lr_vq` names them, which is the order the --lr-vq flags were typed in. Given
+    the other way round, two groups took each other's rates and moments, and where the shapes agree (an affine grid's
+    scales and minimums) nothing refused it. So this optimizer's groups are put in the checkpoint's order first. A
+    checkpoint of other kinds than the run trains is refused."""
+    saved = [group.get("kind") for group in state["param_groups"]]
+    mine = {group["kind"]: group for group in optimizer.param_groups}
+    if len(saved) != len(mine) or set(saved) != set(mine):
+        raise ValueError(f"the checkpoint's optimizer holds the groups {saved}, and this run trains {list(mine)}")
+    optimizer.param_groups[:] = [mine[kind] for kind in saved]
+    kmesh.load_optimizer_shards(optimizer, state, mesh)
 
 
 class WeightAverage:

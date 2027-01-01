@@ -544,7 +544,7 @@ def _run(args, model: nn.Module, precision: str, start: dict, chat: ChatRows, ta
         if not all(found):
             raise ValueError(f"{args.resume}: the optimizer state of rank {[r for r, ok in enumerate(found) if not ok]} "
                              "is not the bytes the checkpoint records")
-        kmesh.load_optimizer_shards(optimizer, torch.load(io.BytesIO(payload), map_location="cpu", weights_only=True), mesh)
+        distill.load_stage_optimizer(optimizer, torch.load(io.BytesIO(payload), map_location="cpu", weights_only=True), mesh)
         del payload
         emit({"event": "resume", "precision": precision, "step": first, "from": str(args.resume)})
     # The chunked head is allowed only where the student's support record certifies it (G9): loop.start refuses it

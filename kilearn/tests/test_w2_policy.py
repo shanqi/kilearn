@@ -1525,6 +1525,7 @@ def test_the_stages_run_on_an_accelerator(files, tmp_path, device):
 # --- a student on frozen-code grids ---------------------------------------------------------------------------------
 
 RATES = {"codebook": 1e-2, "row_scales": 1e-2, "affine_scales": 1e-2, "affine_mins": 1e-2, "rotation": 1e-3}
+BACKWARDS = ["%s=%g" % kv for kv in reversed(RATES.items())]  # the same rates as another command line may give them
 
 
 @pytest.fixture(scope="module")
@@ -1945,14 +1946,14 @@ def _went_on_as_the_whole_run(student_dir, whole, resumed, step):
 def test_sharded_sft_on_a_student_kept_in_bf16_goes_on_from_its_checkpoint(kept_bf16, tmp_path):
     """The SFT stage on a student kept in bf16, on two ranks: the checkpoint and the gathered student carry each held
     parameter's dtype (without them the resume, and `w2_pilot assemble`, would be refused after the training), and
-    the run started again from the checkpoint ends with the unbroken run's student."""
+    the run started again from the checkpoint, its rates named in another order, ends with the unbroken run's student."""
     teacher_dir, student_dir, _ = kept_bf16
     chat = _chat_rows(tmp_path, teacher_dir)
     shared = dict(chat, mesh=True, checkpoint_every=2, batch_rows=4)
     whole = _sft_args(tmp_path / "whole.jsonl", student=str(student_dir), checkpoint=str(tmp_path / "ck"),
                       save=str(tmp_path / "whole"), **shared)
     again = _sft_args(tmp_path / "again.jsonl", student=None, resume=str(tmp_path / "ck" / "step-2"),
-                      checkpoint=str(tmp_path / "again-ck"), save=str(tmp_path / "again"), **shared)
+                      checkpoint=str(tmp_path / "again-ck"), save=str(tmp_path / "again"), lr_vq=BACKWARDS, **shared)
     for values in (whole, again):
         results = testing.ranks(_process("sft", values), 2)
         assert [code for code, _, _ in results] == [0, 0], results
@@ -1961,7 +1962,7 @@ def test_sharded_sft_on_a_student_kept_in_bf16_goes_on_from_its_checkpoint(kept_
 
 def test_sharded_trainers_kept_in_bf16_go_on_from_their_checkpoint(files, kept_bf16, tmp_path):
     """opd on a student and a teacher kept in bf16, two trainer ranks and a writer: started again from their checkpoint
-    on the steps already written, the trainers end with the unbroken run's student."""
+    on the steps already written, their rates named in another order, the trainers end with the unbroken run's student."""
     teacher_dir, student_dir, _ = kept_bf16
     shared = dict(compute="bf16", steps=4, refresh=2, eval_every=2, writer=0, writers=1, wait_minutes=1.0, lag=0, prune=False,
                   recompute=0, prompts_per_step=4, samples=4, pass_rows=4, eval_prompts=2, eval_samples=2,
@@ -1984,7 +1985,7 @@ def test_sharded_trainers_kept_in_bf16_go_on_from_their_checkpoint(files, kept_b
     shutil.rmtree(policy.version_folder(tmp_path / "again-steps", 4))  # published after the checkpoint
     again = vars(_args(files, tmp_path / "again.jsonl", "opd", student=None, rollouts=str(tmp_path / "again-steps"),
                        resume=str(tmp_path / "ck" / "step-2"), checkpoint=str(tmp_path / "again-ck"),
-                       save=str(tmp_path / "again"), **trainer))
+                       save=str(tmp_path / "again"), **{**trainer, "lr_vq": BACKWARDS}))
     results = testing.ranks(_process("policy", again), 2)
     assert [code for code, _, _ in results] == [0, 0], results
     _went_on_as_the_whole_run(student_dir, tmp_path / "whole", tmp_path / "again", tmp_path / "ck" / "step-2")
