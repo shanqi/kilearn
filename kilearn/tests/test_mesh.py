@@ -592,6 +592,50 @@ def test_a_rank_holds_its_own_rows_and_a_reshard_gives_back_the_whole_copies():
     assert all(s["whole"] > 0 and s["after"] == 0 for s in seen)
 
 
+_CHUNKED = (
+    "import json, os, torch\n"
+    "from kilearn import checkpoint as ck, loop, mesh as kmesh, onboard, params as kp, signals as ks, w2\n"
+    "mesh = kmesh.join('cpu')\n"
+    "precision = 'w2-h32-v4-fp32'\n"
+    "rows = torch.randint(0, 256, (4, 17), generator=torch.Generator().manual_seed(6))\n"
+    "mask = torch.ones(4, 16, dtype=torch.bool)\n"
+    "mask[:, :5] = False\n"
+    "mine = kmesh.share(torch.arange(4), mesh)\n"
+    "batch = ks.Batch(rows[mine, :-1], rows[mine, 1:], mask[mine], {}, None)\n"
+    "seen = {}\n"
+    "for head_chunk in (None, 3):\n"
+    "    model, _ = ck.load(os.environ['TEACHER'])\n"
+    "    w2.install_tables(model, *onboard.tables(model, precision), kp.contract(precision).tables)\n"
+    "    w2.install(model, onboard.w2_linears(model, precision), kp.contract(precision).w2, seed=0)\n"
+    "    kmesh.shard(model, model.model.layers, mesh)\n"
+    "    out = loop.step_loss(model, [batch], [ks.CrossEntropy()], kp.Full(), precision, False, head_chunk=head_chunk)\n"
+    "    grads = {n: p.grad.full_tensor() for n, p in model.named_parameters() if p.grad is not None}\n"
+    "    seen[str(head_chunk)] = out['loss']['ce']\n"
+    "    if kmesh.rank(mesh) == 0:\n"
+    "        torch.save(grads, os.environ['OUT'] + f'.{head_chunk}.pt')\n"
+    "print(json.dumps({'rank': kmesh.rank(mesh), 'loss': seen}))\n"
+    "kmesh.leave()\n")
+
+
+def test_the_chunked_head_on_a_mesh_is_the_model_s_own_step(files, tmp_path, monkeypatch):
+    """Two ranks on gloo, a two-bit model whose vocabulary tables are on the grid too, sharded over them. The chunked
+    head runs the backbone apart from the model's forward; through the root's forward method the root's parameters
+    (embedding, final norm, output layer) are gathered for it, and kept whole for the output layer's chunks and their
+    backward. Each rank's loss and every gathered gradient are the model's own forward's. Called alone, the backbone
+    read this rank's shard of the embedding table and the step failed."""
+    monkeypatch.setenv("TEACHER", str(files["teacher"]))
+    monkeypatch.setenv("OUT", str(tmp_path / "grads"))
+    results = testing.ranks([sys.executable, "-c", _CHUNKED], RANKS)
+    assert [code for code, _, _ in results] == [0] * RANKS, results
+    for seen in (json.loads(out.strip().splitlines()[-1]) for _, out, _ in results):
+        assert seen["loss"]["3"] == pytest.approx(seen["loss"]["None"], rel=1e-6), seen
+    whole, chunked = torch.load(tmp_path / "grads.None.pt"), torch.load(tmp_path / "grads.3.pt")
+    assert whole.keys() == chunked.keys()
+    assert any(n.startswith("model.embed_tokens.") for n in whole) and any(n.startswith("lm_head.") for n in whole)
+    for name, g in whole.items():
+        torch.testing.assert_close(chunked[name], g, rtol=0, atol=1e-4 * float(g.abs().max()) + 1e-12, msg=name)
+
+
 _ACROSS = (
     "import json, os, torch\n"
     "from kilearn import mesh as kmesh, model as km\n"
