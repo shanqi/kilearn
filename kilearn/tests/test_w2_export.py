@@ -13,6 +13,7 @@ from kilearn import data as kd
 from kilearn import loop, onboard, w2
 from kilearn import manifest as mf
 from kilearn.w2 import packed as kpk
+from kilearn.w2 import vq
 from kilearn import model as km
 from kilearn import params as kp
 from kilearn import signals as ks
@@ -411,6 +412,44 @@ def test_the_packed_command_reloads_and_scores_before_it_reports(saved, monkeypa
         patch.setattr(kpk, "load", other)
         with pytest.raises(ValueError, match="does not score the probe rows as the student does"):
             export.packed(root / "student", root / "third")
+
+
+def test_a_student_with_its_head_on_a_frozen_code_grid_is_exported_with_the_head_s_decoded_weight(pretrained, tmp_path):
+    """Two-bit linears, and the output head on a frozen-code grid beside them: the plain export holds the head's decoded
+    weight under its own name, as a kilearn checkpoint and as the folder an engine loads, which transformers reads
+    whole and scores as the student to the rounding the report gives. Before, the engine's folder held the grid's
+    parts and no head, the report said it was the student, and transformers filled the head in at random. The
+    packed format has no place for such a grid: the student is refused and nothing is written."""
+    from transformers import AutoModelForCausalLM
+
+    sites = vq.SiteMap({r"lm_head\.weight": vq.Site(vq.Affine(bits=3, group=16), vq.Rotation(32))})
+    student = _student(pretrained, "w2-h32-fp32")
+    dense = student.lm_head.weight.detach().clone()
+    assert vq.install(student, sites, signs={"lm_head.weight": w2.seeded_signs(dense.shape[1], 2)}) == ("lm_head.weight",)
+    ck.save(student, tmp_path / "student", precision="w2-h32-fp32", step=4, frozen_codes=sites.to_record())
+    probe = export.probes(student.config.vocab_size, "cpu")
+    with torch.no_grad():
+        head = vq.frozen(student)["lm_head.weight"]()
+        exact = loop.token_logprobs(student, probe, precision="w2-h32-fp32")
+    assert float((head - dense).abs().max()) > 1e-3  # the grid's weight, not the one it was fitted from
+
+    report = export.plain(tmp_path / "student", tmp_path / "plain")
+    assert report["linears"] == 25 and report["frozen_code_parameters"] == 1 and report["plain_gap"] < 1e-5
+    tensors = load_file(str(tmp_path / "plain" / "model.safetensors"))
+    assert set(tensors) == set(km.stored_state(km.build(tiny_config(), seed=1))) and torch.equal(tensors["lm_head.weight"], head)
+
+    report = export.plain(tmp_path / "student", tmp_path / "engine", round_to="bf16", serve="bf16")
+    engine, read = AutoModelForCausalLM.from_pretrained(tmp_path / "engine", torch_dtype=torch.float32, output_loading_info=True)
+    assert not read["missing_keys"] and not read["unexpected_keys"]
+    assert torch.equal(engine.lm_head.weight, head.to(torch.bfloat16).float())
+    with torch.no_grad():
+        gap = float((loop.token_logprobs(engine.eval(), probe, precision="fp32") - exact).abs().max())
+    assert gap == pytest.approx(report["rounded_gap"], rel=1e-3, abs=1e-5) and gap < 0.1
+
+    for reload in (True, False):
+        with pytest.raises(ValueError, match="no place for a frozen-code grid, and 1 parameters are on one .first: lm_head.weight"):
+            export.packed(tmp_path / "student", tmp_path / "packed", reload=reload)
+    assert not (tmp_path / "packed").exists()
 
 
 @pytest.mark.parametrize("device", ["mps", "cuda"])

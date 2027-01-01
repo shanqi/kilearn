@@ -535,6 +535,7 @@ module kilearn.w2.distill
   confidence: def kilearn.w2.distill.confidence(teacher_dir: 'str | Path', rows_path: 'str | Path', targets_path: 'str | Path', *, batch_rows: 'int' = 64) -> 'dict'
   evaluate: def kilearn.w2.distill.evaluate(model: 'nn.Module', precision: 'str', rows: 'torch.Tensor', teacher: 'ks.Teacher | kt.Stored', *, batch_rows: 'int', device: 'str', mesh=None) -> 'dict'
   gather_student: def kilearn.w2.distill.gather_student(model: 'nn.Module', stored: 'tuple[str, ...]', mesh, folder: 'str | Path', recorded: 'dict') -> 'None'
+  load_stage_optimizer: def kilearn.w2.distill.load_stage_optimizer(optimizer: 'torch.optim.Optimizer', state: 'dict', mesh) -> 'None'
   memory: def kilearn.w2.distill.memory(device: 'str') -> 'dict'
   mesh_memory: def kilearn.w2.distill.mesh_memory(device: 'str', mesh=None) -> 'dict'
   offset_line: def kilearn.w2.distill.offset_line(model: 'nn.Module', optimizer: 'torch.optim.Optimizer', last: 'dict | None', rate: 'float | None', mesh=None) -> 'tuple[dict, dict | None]'

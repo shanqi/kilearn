@@ -41,6 +41,7 @@ from kilearn import model as km
 from kilearn import onboard
 from kilearn import params as kp
 from kilearn import w2
+from kilearn.w2 import vq
 
 __all__ = ["load", "save"]
 
@@ -135,6 +136,10 @@ def save(model: nn.Module, out_dir: str | Path, *, precision: str, student: Mapp
     if turned:
         raise ValueError(f"a packed export's rotation is the Hadamard matrix, and {len(turned)} linears rotate by "
                          f"trained or stored angles (first: {turned[0]}): the format has no place for them")
+    held = sorted(vq.frozen(model))
+    if held:
+        raise ValueError(f"a packed export has no place for a frozen-code grid, and {len(held)} parameters are on one "
+                         f"(first: {held[0]}): the format is not decided")
     sites = _on_grid(model)
     tensors, linears, exceptions = {}, {}, {}
     for site, module in sites.items():

@@ -4,7 +4,8 @@
     python -m kilearn.cli.w2_export packed --student <two-bit checkpoint> --out <directory>
 
 `plain` writes the plain model that computes what the student computes: every two-bit linear replaced by one
-nn.Linear whose weight is the hard weight taken back to the original input basis (kilearn/w2/convert.py, `to_plain`). The
+nn.Linear whose weight is the hard weight taken back to the original input basis (kilearn/w2/convert.py, `to_plain`), and
+every parameter the student holds on a frozen-code grid beside them by its decoded weight (`w2.vq.to_plain`). The
 result is an ordinary kilearn checkpoint under `fp32` — config.json and model.safetensors with Hugging Face's
 parameter names, like the 16-bit teacher's — so whatever converts or scores the teacher converts or scores it.
 
@@ -25,7 +26,8 @@ rounding in the inverse rotation, refused above `--tolerance` — and `rounded_g
 
 `packed` writes the two-bit weights themselves (kilearn/w2/packed.py): codes, FP16 scales, signs, every other tensor,
 and a manifest. Nothing is decided at export and nothing is lost: the file is read back before it is published
-and every linear must decode to the student's hard weight to the bit. Unless `--no-reload` is given, the export
+and every linear must decode to the student's hard weight to the bit. The format has no place for a frozen-code grid: a
+student with one is refused. Unless `--no-reload` is given, the export
 is then loaded as a model and must score the probe rows exactly as the student did.
 """
 
@@ -46,6 +48,7 @@ from kilearn import signals as ks
 from kilearn import w2
 from kilearn.w2 import distill
 from kilearn.w2 import packed as kpk
+from kilearn.w2 import vq
 
 __all__ = ["main"]
 
@@ -123,14 +126,14 @@ def plain(student: str | Path, out: str | Path, *, round_to: str | None = None, 
     model.to(device).eval()
     batch = probes(model.config.vocab_size, device)
     before = loop.token_logprobs(model, batch, precision=reading)
-    sites = w2.to_plain(model, on)
+    sites, held = w2.to_plain(model, on), vq.to_plain(model)
     apart = (loop.token_logprobs(model, batch, precision="fp32") - before).abs()
     plain_gap = float(apart.max())
     if not plain_gap <= tolerance:
         raise ValueError(f"the plain model is {plain_gap:.3g} nats from the student on a probe token (tolerance "
                          f"{tolerance:g}): the inverse rotation did not give back the student's function")
     report = {"student": str(student), "student_digest": manifest["digest"], "student_precision": manifest["precision"],
-              "read_under": reading, "linears": len(sites), "plain_gap": plain_gap,
+              "read_under": reading, "linears": len(sites), "frozen_code_parameters": len(held), "plain_gap": plain_gap,
               "plain_mean_gap": float(apart.mean()), "rounded_to": None, "rounded_gap": None,
               "rounded_mean_gap": None, "tensors_changed_by_rounding": None}
     if round_to is not None:

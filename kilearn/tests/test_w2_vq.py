@@ -437,6 +437,64 @@ def test_stage_optimizer_trains_the_frozen_code_kinds_it_is_given_at_their_rates
         distill.stage_optimizer(model, False, 1e-2, 1e-3, lr_vq={"latents": 1e-3})
 
 
+def test_a_resumed_stage_reads_its_optimizer_back_by_kind_whatever_order_the_rates_are_named_in():
+    """A checkpoint's optimizer is read back by position, and the rates may be named in another order when the run is
+    started again: each kind keeps its own rate and moments, and the next step is the unbroken run's to the bit.
+    Negative control: read back by position alone, an affine grid's scales and minimums (one shape) take each
+    other's rate and nothing is refused. A checkpoint of other kinds than the run trains is refused."""
+    from kilearn import mesh as kmesh
+    from kilearn.w2 import distill
+
+    rates = {"affine_scales": 1e-2, "affine_mins": 1e-4, "codebook": 1e-3, "rotation": 1e-3}
+    backwards = dict(reversed(rates.items()))
+    x = torch.randn(8, 32, generator=torch.Generator().manual_seed(1))
+
+    def started(lr_vq, state=None):
+        torch.manual_seed(0)
+        model = _Tiny()
+        vq.install(model, SITES, signs={"b.weight": w2.seeded_signs(64, 2)})
+        if state is not None:
+            model.load_state_dict(state)
+        return model, distill.stage_optimizer(model, False, 1e-2, 1e-3, lr_vq=lr_vq)[1]
+
+    def step(model, optimizer):
+        optimizer.zero_grad()
+        model(x).square().mean().backward()
+        optimizer.step()
+
+    def held(model, optimizer):
+        names = {id(p): n for n, p in model.named_parameters()}
+        return {names[id(p)]: (group["kind"], group["lr"], optimizer.state[p]["exp_avg"], optimizer.state[p]["exp_avg_sq"])
+                for group in optimizer.param_groups for p in group["params"]}
+
+    whole, optimizer = started(rates)
+    for _ in range(2):
+        step(whole, optimizer)
+    taken, state = kmesh.optimizer_shards(optimizer), {n: t.clone() for n, t in whole.state_dict().items()}
+    before = held(whole, optimizer)
+    resumed, again = started(backwards, state)
+    assert [g["kind"] for g in again.param_groups] == list(reversed([g["kind"] for g in optimizer.param_groups]))
+    distill.load_stage_optimizer(again, taken, None)
+    after = held(resumed, again)
+    assert after.keys() == before.keys() and len(before) == 4
+    for name, (kind, lr, *moments) in before.items():
+        assert after[name][:2] == (kind, lr) and lr == rates[kind.removeprefix("vq_")]
+        assert all(torch.equal(a, b) and float(a.abs().max()) > 0 for a, b in zip(moments, after[name][2:]))
+    step(whole, optimizer)
+    step(resumed, again)
+    assert all(torch.equal(t, resumed.state_dict()[n]) for n, t in whole.state_dict().items())
+
+    affine = {kind: rates[kind] for kind in ("affine_scales", "affine_mins")}
+    for lr_vq, scales in ((affine, 1e-2), (dict(reversed(affine.items())), 1e-4)):  # by position: as named, swapped
+        model, optimizer = started(affine)
+        step(model, optimizer)
+        other, by_position = started(lr_vq)
+        kmesh.load_optimizer_shards(by_position, kmesh.optimizer_shards(optimizer), None)
+        assert held(other, by_position)["a.weight_q.affine_scales"][1] == scales
+    for lr_vq in ({**rates, "row_scales": 1e-3}, affine):
+        with pytest.raises(ValueError, match="the checkpoint's optimizer holds the groups .*vq_codebook.* this run trains"):
+            distill.load_stage_optimizer(started(lr_vq)[1], taken, None)
+
 
 def test_the_parts_of_a_frozen_code_grid_are_not_protected_tensors():
     """A held parameter's trained parts are on a grid: the protected tensors (norms and the like, trained at
