@@ -563,6 +563,7 @@ module kilearn.w2.distill
   take_targets: def kilearn.w2.distill.take_targets(teacher_dir: 'str | Path', rows_path: 'str | Path', out: 'str | Path', *, k: 'int' = 128, temperature: 'float' = 1.0, batch_rows: 'int' = 8, device: 'str' = 'cpu') -> 'dict'
   teacher_slice: def kilearn.w2.distill.teacher_slice(teacher: 'ks.Teacher | kt.Stored', index: 'torch.Tensor', device) -> 'ks.Teacher'
   vq_rates: def kilearn.w2.distill.vq_rates(pairs: 'Sequence[str] | Mapping[str, float] | None') -> 'dict[str, float] | None'
+  what_trains: def kilearn.w2.distill.what_trains(model: 'nn.Module', *, lr_rotation: 'float | None' = None, lr_vq: 'Mapping[str, float] | None' = None) -> 'dict'
   write_gathered: def kilearn.w2.distill.write_gathered(folder: 'str | Path', state: 'dict[str, torch.Tensor]', recorded: 'dict') -> 'None'
 
 module kilearn.w2.grid

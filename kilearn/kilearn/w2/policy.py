@@ -1479,6 +1479,7 @@ def _train(args, reward: Reward | None, opened: contextlib.ExitStack) -> list[di
         saved, (parent, held_on) = manifest["precision"], distill.quantized_start(args.student, manifest)
         # The same weights on the same grids; the run's compute dtype.
         precision = distill.run_precision(saved, args.compute, kp.base_dtype(model))
+    trains = distill.what_trains(model, lr_rotation=args.lr_rotation, lr_vq=rates)  # a run of nothing claims no folder
     # As the pilot's: each decoder layer keeps only its input and makes its activations again in the backward pass,
     # so a trainer's pass holds many more written rows. The same gradients; one more forward of those layers a step.
     recomputed = km.recompute_layers(model, args.recompute) if getattr(args, "recompute", 0) else 0
@@ -1583,7 +1584,7 @@ def _train(args, reward: Reward | None, opened: contextlib.ExitStack) -> list[di
 
     emit({"event": "start", "stage": args.stage, "precision": precision, "teacher_precision": teacher_precision,
           "teacher_digest": parent, "student": manifest["digest"], "two_bit_linears": len(w2.linears(model)),
-          "frozen_code_parameters": len(vq.frozen(model)), "lr_vq": rates,
+          "frozen_code_parameters": len(vq.frozen(model)), **trains,
           "rotation_products_to": w2.DENSE_BLOCK,  # the widest block whose trained rotation is one matrix product
           "prompts": list(prompts.ids.shape), "held_out_prompts": list(held.ids.shape), "steps": args.steps,
           "prompts_per_step": args.prompts_per_step, "samples": args.samples, "pass_rows": args.pass_rows,
@@ -1595,7 +1596,6 @@ def _train(args, reward: Reward | None, opened: contextlib.ExitStack) -> list[di
           "lag": getattr(args, "lag", 0) if rollouts_dir is not None else None, "layers_recomputed": recomputed,
           "lr_latent": args.lr_latent, "lr_scale": args.lr_scale, "lr_floor": args.lr_floor, "seed": args.seed,
           "lr_rotation": args.lr_rotation, "rotation": args.rotation if args.lr_rotation is not None else None,
-          "angles_trained": distill.angle_count(model) if args.lr_rotation is not None else 0,
           "stop_loops": args.stop_loops, "distil_rows": args.distil_rows, "distil_weight": args.distil_weight if distil else None,
           "distil": list(distil[0].shape) if distil else None})
     sites = w2.linears(model)

@@ -1577,8 +1577,9 @@ def test_a_student_on_frozen_code_grids_trains_its_grids_parts_and_saves_held(fi
     """opd on a student held on frozen-code grids: with a rate for each kind the grids' parts move (codebooks, row
     scales, affine scales and minimums, the rotation's angles) and nothing else does: the codes, and every weight
     that is on no grid. The saved student carries the site map, loads held as the start was, with the teacher as
-    its parent, and scores what the run last scored. Negative controls: without --lr-vq there is nothing to train,
-    and a plain 16-bit artifact is not a student."""
+    its parent, and scores what the run last scored. The log counts the rotation's angles among those that train and
+    says how far they have moved. Negative controls: without --lr-vq there is nothing to train, and a plain 16-bit
+    artifact is not a student."""
     records = policy.train(_args(files, tmp_path / "held.jsonl", "opd", student=str(held_start), steps=3, eval_every=3,
                                  lr_vq=["%s=%g" % kv for kv in RATES.items()], save=str(tmp_path / "out")))
     start, evals = records[0], _evals(records)
@@ -1600,10 +1601,39 @@ def test_a_student_on_frozen_code_grids_trains_its_grids_parts_and_saves_held(fi
     again = policy.evaluate(after, manifest["precision"], teacher, "fp32", prompts, count=8, samples=8,
                             max_new_tokens=8, eos_token_id=None, reward=None)
     assert again["reverse_kl"] == pytest.approx(evals[-1]["held_out"]["reverse_kl"], abs=1e-6)
+    angles = [after.get_parameter(n).detach() for n in vq.trained_names(after)["rotation"]]
+    assert start["angles_trained"] == sum(a.numel() for a in angles) > 0 and start["lr_vq_absent"] == []
+    assert evals[0]["rotation_largest_angle"] == 0.0
+    assert all(e["codes_changed"] is None for e in evals)  # no two-bit codes to change: not "none of them changed"
+    assert evals[-1]["rotation_largest_angle"] == pytest.approx(max(float(a.abs().max()) for a in angles))
+    assert evals[-1]["rotation_largest_angle"] >= evals[-1]["rotation_rms_angle"] > 0
     with pytest.raises(ValueError, match="nothing to train"):
         policy.train(_args(files, tmp_path / "none.jsonl", "opd", student=str(held_start), steps=1, eval_every=1))
     with pytest.raises(ValueError, match="not a quantized student"):
         policy.train(_args(files, tmp_path / "plain.jsonl", "opd", student=str(files["teacher"]), steps=1, eval_every=1))
+
+
+def test_a_trainer_with_nothing_to_train_is_refused_before_it_claims_its_folder(files, held_start, tmp_path):
+    """A student on frozen-code grids alone and no rate for any part it has: the trainer stops before it reads a prompt,
+    writes a log or claims its --rollouts folder, so no writer spends a round on a run that will not train. Before,
+    it wrote the run's record and its start line first. Positive control: with a rate the folder is claimed."""
+    folder, log = tmp_path / "rollouts", tmp_path / "none.jsonl"
+    trainer = dict(student=str(held_start), rollouts=str(folder), steps=1, eval_every=1, refresh=1, lag=0, wait_minutes=0.001)
+    absent = dict(trainer, prompts=str(tmp_path / "no-such-prompts"))
+    for rates in (None, []):
+        with pytest.raises(ValueError, match="nothing to train"):
+            policy.train(_args(files, log, "opd", lr_vq=rates, **absent))
+    assert not folder.exists() and not log.exists()
+    with pytest.raises(TimeoutError):  # no writer here
+        policy.train(_args(files, log, "opd", lr_vq=["codebook=1e-2"], **trainer))
+    start = json.loads(log.read_text(encoding="utf-8").splitlines()[0])
+    assert policy.run_file(folder).exists() and start["lr_vq"] == {"codebook": 1e-2}
+
+
+def test_a_two_bit_student_given_a_frozen_code_rate_logs_that_it_has_no_such_part(files, tmp_path):
+    start = policy.train(_args(files, tmp_path / "absent.jsonl", "opd", steps=1, eval_every=1, eval_samples=2, samples=4,
+                               lr_vq=["codebook=1e-2"]))[0]
+    assert start["lr_vq"] is None and start["lr_vq_absent"] == ["codebook"] and start["angles_trained"] == 0
 
 
 def test_a_gathered_student_on_frozen_code_grids_reads_back_and_assembles_held(files, held_start, tmp_path):
@@ -1643,18 +1673,22 @@ def test_the_rates_of_the_frozen_code_kinds_are_read_from_the_command_line():
     assert distill.vq_rates(args.lr_vq) == {"codebook": 1e-3, "rotation": 1e-4}
 
 
-def test_a_writer_holds_a_frozen_code_student_for_good_and_writes_its_steps(files, held_start, tmp_path):
+def test_a_writer_holds_a_frozen_code_student_for_good_and_writes_its_steps(files, held_start, tmp_path, monkeypatch):
     """A writer (--rollouts) starts from a student on frozen-code grids: it decodes each held parameter once for the
-    model's life (`hold_for_good`), and the steps it writes carry, as the record each token was drawn with, the
-    log-probabilities the plain forward of the start gives those tokens."""
+    model's life (`hold_for_good`), however many continuations and readings it writes from it, and the steps it writes
+    carry, as the record each token was drawn with, the log-probabilities the plain forward of the start gives those
+    tokens."""
     folder = tmp_path / "rollouts"
     args = _args(files, tmp_path / "w.jsonl", "opd", student=str(held_start), rollouts=str(folder), steps=2, refresh=2,
                  writer=0, writers=1, wait_minutes=0.02, lag=0, prompts_per_step=4, samples=4, eval_prompts=2,
                  eval_samples=2)
     model, manifest = ck.load(held_start)
     policy._claim(folder, manifest["digest"], policy._written_under(args, policy.read_prompts(files["prompts"])), None)
-    with pytest.raises(TimeoutError, match="no student version"):
+    decoded, real = [], vq.FrozenCodes.forward
+    with monkeypatch.context() as patch, pytest.raises(TimeoutError, match="no student version"):
+        patch.setattr(vq.FrozenCodes, "forward", lambda self, dtype=None: decoded.append(1) or real(self, dtype))
         policy.write(args)  # no trainer here publishes the run's end
+    assert len(decoded) == len(vq.frozen(model)) == 16
     records = [json.loads(line) for line in (tmp_path / "w.jsonl").read_text(encoding="utf-8").splitlines()]
     assert [r["version"] for r in records if r["event"] == "loaded"] == [0]
     assert [r["step"] for r in records if r["event"] == "written"] == [0, 1]
@@ -1663,6 +1697,79 @@ def test_a_writer_holds_a_frozen_code_student_for_good_and_writes_its_steps(file
             plain = kr.logprobs_of(model, batch, precision=manifest["precision"])
             gap = (batch.fields["sampler_logprobs"] - plain)[batch.loss_mask].abs()
             assert gap.numel() and float(gap.max()) < 1e-5
+
+
+@pytest.mark.parametrize("what,refusal", [
+    ("as it was published", None),
+    ("nothing held", "version 1 is not a quantized student"),
+    ("another teacher's", "version 1 is not a student of the teacher"),
+    ("a start of another teacher's", "version 0 is not a student of the teacher")])
+def test_a_writer_writes_from_no_version_that_is_not_a_student_of_its_teacher(files, held_start, tmp_path, what, refusal):
+    """What a writer finds in the run's folder is checked before a row is written from it: a published version with no
+    two-bit linears and no frozen codes, a version of another teacher than the writer's, and a start of another teacher
+    are refused. Positive control: the version as a trainer publishes it is loaded and its step written."""
+    folder, teacher_dir = tmp_path / "rollouts", files["teacher"]
+    model, manifest = ck.load(held_start)
+    recorded = {"precision": manifest["precision"], "step": 1, "trainable": [], "parent": manifest["lineage"]["parent"],
+                "sites": [], "config": model.config.to_dict(), "sign_latents": False, "rotation": None,
+                "frozen_codes": frozen_code_sites().to_record(), "held_dtypes": vq.held_dtypes(model)}
+    if what == "nothing held":
+        model, recorded = ck.load(files["teacher"])[0], {**recorded, "frozen_codes": None, "held_dtypes": None}
+    elif what == "another teacher's":
+        recorded["parent"] = "0" * 64
+    elif what == "a start of another teacher's":
+        teacher_dir = tmp_path / "other"
+        ck.save(km.build(tiny_config(), seed=3), teacher_dir, precision="fp32")
+    args = _args(files, tmp_path / "w.jsonl", "opd", student=str(held_start), teacher=str(teacher_dir), rollouts=str(folder),
+                 steps=2, refresh=1, writer=0, writers=1, wait_minutes=0.001, lag=0, prompts_per_step=4, samples=2,
+                 eval_prompts=2, eval_samples=2, max_new_tokens=2)
+    policy._claim(folder, manifest["digest"], policy._written_under(args, policy.read_prompts(files["prompts"])), None)
+    state = {n: t.detach().clone() for n, t in km.stored_state(model).items()}
+    distill.write_gathered(policy.version_folder(folder, 1), state, recorded)
+    with pytest.raises(ValueError if refusal else TimeoutError, match=refusal or "no student version"):
+        policy.write(args)  # without a refusal it stops at version 2, which no trainer here publishes
+    records = [json.loads(line) for line in (tmp_path / "w.jsonl").read_text(encoding="utf-8").splitlines()]
+    good = {None: [0, 1]}.get(refusal, [0] if "version 1" in str(refusal) else [])
+    assert [r["version"] for r in records if r["event"] == "loaded"] == good
+    assert [r["step"] for r in records if r["event"] == "written"] == good
+
+
+@pytest.mark.parametrize("held", ["frozen codes", "two-bit linears"])
+def test_a_start_that_names_no_teacher_is_refused_before_the_run_claims_its_folder(files, held_start, tmp_path, held):
+    """A quantized artifact without a parent: nothing says which teacher its run distils from, or which its saves would
+    name. Each stage refuses it as it refuses a plain one, a trainer before it claims its folder. Positive control:
+    the same artifact with its parent is a start (`quantized_start`)."""
+    source = held_start if held == "frozen codes" else files["student"]
+    sites = frozen_code_sites().to_record() if held == "frozen codes" else None
+    model, manifest = ck.load(source)
+    assert distill.quantized_start(source, manifest) == (manifest["lineage"]["parent"], sites)
+    orphan, folder = tmp_path / "orphan", tmp_path / "rollouts"
+    ck.save(model, orphan, precision=manifest["precision"], step=0, **({"frozen_codes": sites} if sites else {}))
+    shared = dict(student=str(orphan), lr_vq=["codebook=1e-2"])
+    with pytest.raises(ValueError, match="whose parent is its teacher's digest"):
+        policy.train(_args(files, tmp_path / "opd.jsonl", "opd", teacher=None, rollouts=str(folder), refresh=1, lag=0,
+                           wait_minutes=0.001, **shared))
+    with pytest.raises(ValueError, match="whose parent is its teacher's digest"):
+        sft.train(argparse.Namespace(**_sft_args(tmp_path / "sft.jsonl", rows="none", mask="none", targets="none",
+                                                 **{**shared, "compute": "fp32"})))
+    assert not folder.exists() and not (tmp_path / "opd.jsonl").exists() and not (tmp_path / "sft.jsonl").exists()
+
+
+def test_a_stage_runs_a_student_under_the_contract_it_was_saved_under_in_the_runs_dtype():
+    """`run_precision`: a student on frozen-code grids keeps the plain contract it was saved under where that computes in
+    bf16 already, its fp32 islands as narrow as they were, and a two-bit one takes its sibling. A plain contract no
+    stage can run is refused: one a caller registered with its vocabulary tables on a grid, or with bf16 masters."""
+    expected = {("fp32", "fp32"): "fp32", ("fp32", "bf16"): "bf16", ("bf16", "bf16"): "bf16", ("bf16", "fp32"): "fp32",
+                ("bf16-narrow", "bf16"): "bf16-narrow", ("bf16-narrow", "fp32"): "fp32",
+                ("w2-h32-fp32", "bf16"): "w2-h32-bf16", ("w2-h32-bf16", "fp32"): "w2-h32-fp32"}
+    assert {asked: distill.run_precision(*asked) for asked in expected} == expected
+    with testing.isolated_contracts():
+        kp.register_contract("example-tables", kp.Contract(torch.float32, None, tables=kp.contract("w2-h32-v4-fp32").tables), by="tests")
+        kp.register_contract("example-bf16-masters", kp.Contract(torch.bfloat16, None), by="tests")
+        for name in ("example-tables", "example-bf16-masters"):
+            for compute in ("fp32", "bf16"):
+                with pytest.raises(ValueError, match=f"'{name}' is not a plain contract with fp32 masters"):
+                    distill.run_precision(name, compute)
 
 
 # --- a base kept in bf16, and a student saved from it ----------------------------------------------------------------
@@ -1943,10 +2050,22 @@ def _went_on_as_the_whole_run(student_dir, whole, resumed, step):
         assert distill.read_gathered(folder)[1]["held_dtypes"] == vq.held_dtypes(start)
 
 
+def _refused_under_other_rates(stage, values, tmp_path):
+    """A resume with one `--lr-vq` rate changed is refused by every rank, before the run writes a line."""
+    log = tmp_path / "other-rates.jsonl"
+    other = {**values, "log": str(log), "save": str(tmp_path / "other"), "checkpoint": str(tmp_path / "other-ck"),
+             "lr_vq": ["%s=%g" % kv for kv in {**RATES, "rotation": 2 * RATES["rotation"]}.items()]}
+    results = testing.ranks(_process(stage, other), 2)
+    for code, _, err in results:
+        assert code != 0 and "was written by a run with other settings" in err and "lr_vq" in err, err[-2000:]
+    assert not log.exists()
+
+
 def test_sharded_sft_on_a_student_kept_in_bf16_goes_on_from_its_checkpoint(kept_bf16, tmp_path):
     """The SFT stage on a student kept in bf16, on two ranks: the checkpoint and the gathered student carry each held
     parameter's dtype (without them the resume, and `w2_pilot assemble`, would be refused after the training), and
-    the run started again from the checkpoint, its rates named in another order, ends with the unbroken run's student."""
+    the run started again from the checkpoint, its rates named in another order, ends with the unbroken run's student.
+    With another rate it is another run, and is refused."""
     teacher_dir, student_dir, _ = kept_bf16
     chat = _chat_rows(tmp_path, teacher_dir)
     shared = dict(chat, mesh=True, checkpoint_every=2, batch_rows=4)
@@ -1958,11 +2077,19 @@ def test_sharded_sft_on_a_student_kept_in_bf16_goes_on_from_its_checkpoint(kept_
         results = testing.ranks(_process("sft", values), 2)
         assert [code for code, _, _ in results] == [0, 0], results
     _went_on_as_the_whole_run(student_dir, tmp_path / "whole", tmp_path / "again", tmp_path / "ck" / "step-2")
+    _refused_under_other_rates("sft", again, tmp_path)
+    # How far the log says the frozen-code rotations have moved, each rank holding its part, is how far they are.
+    last = _evals([json.loads(line) for line in (tmp_path / "whole.jsonl").read_text(encoding="utf-8").splitlines()])[-1]
+    student, _ = distill.read_gathered(tmp_path / "whole")
+    angles = torch.cat([student.get_parameter(n).detach().double().flatten() for n in vq.trained_names(student)["rotation"]])
+    assert last["rotation_largest_angle"] == pytest.approx(float(angles.abs().max()), rel=1e-6) and float(angles.abs().max()) > 0
+    assert last["rotation_rms_angle"] == pytest.approx(float(angles.square().mean().sqrt()), rel=1e-6)
 
 
 def test_sharded_trainers_kept_in_bf16_go_on_from_their_checkpoint(files, kept_bf16, tmp_path):
     """opd on a student and a teacher kept in bf16, two trainer ranks and a writer: started again from their checkpoint
-    on the steps already written, their rates named in another order, the trainers end with the unbroken run's student."""
+    on the steps already written, their rates named in another order, the trainers end with the unbroken run's student.
+    With another rate it is another run, and is refused."""
     teacher_dir, student_dir, _ = kept_bf16
     shared = dict(compute="bf16", steps=4, refresh=2, eval_every=2, writer=0, writers=1, wait_minutes=1.0, lag=0, prune=False,
                   recompute=0, prompts_per_step=4, samples=4, pass_rows=4, eval_prompts=2, eval_samples=2,
@@ -1986,6 +2113,7 @@ def test_sharded_trainers_kept_in_bf16_go_on_from_their_checkpoint(files, kept_b
     again = vars(_args(files, tmp_path / "again.jsonl", "opd", student=None, rollouts=str(tmp_path / "again-steps"),
                        resume=str(tmp_path / "ck" / "step-2"), checkpoint=str(tmp_path / "again-ck"),
                        save=str(tmp_path / "again"), **{**trainer, "lr_vq": BACKWARDS}))
+    _refused_under_other_rates("policy", again, tmp_path)
     results = testing.ranks(_process("policy", again), 2)
     assert [code for code, _, _ in results] == [0, 0], results
     _went_on_as_the_whole_run(student_dir, tmp_path / "whole", tmp_path / "again", tmp_path / "ck" / "step-2")
